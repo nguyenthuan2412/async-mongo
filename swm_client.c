@@ -292,6 +292,17 @@ static zend_string *url_decode(const char *s, size_t len)
     return r;
 }
 
+/* every '%' must start a %XX escape */
+static zend_bool pct_valid(const char *s, size_t len)
+{
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] != '%') continue;
+        if (i + 2 >= len || !isxdigit((unsigned char) s[i + 1]) || !isxdigit((unsigned char) s[i + 2])) return 0;
+        i += 2;
+    }
+    return 1;
+}
+
 static zval *opt(swm_client *c, const char *key)
 {
     return zend_hash_str_find_deref(Z_ARRVAL(c->options), key, strlen(key));
@@ -319,7 +330,12 @@ static zend_long opt_long(swm_client *c, const char *key, zend_long def)
     if (!v) return def;
     if (Z_TYPE_P(v) == IS_LONG) return Z_LVAL_P(v);
     if (Z_TYPE_P(v) == IS_DOUBLE) return zval_get_long(v);
-    if (Z_TYPE_P(v) == IS_STRING && Z_STRLEN_P(v)) return ZEND_STRTOL(Z_STRVAL_P(v), NULL, 10);
+    if (Z_TYPE_P(v) == IS_STRING) {
+        zend_long l;
+        if (Z_STRLEN_P(v) && is_numeric_string(Z_STRVAL_P(v), Z_STRLEN_P(v), &l, NULL, 0) == IS_LONG
+            && (isdigit((unsigned char) Z_STRVAL_P(v)[0]) || Z_STRVAL_P(v)[0] == '-')) return l;
+        return def;
+    }
     return def;
 }
 
@@ -383,7 +399,7 @@ static void set_option(swm_client *c, zend_string *key, zval *val)
     zend_string_release(lk);
 }
 
-static void parse_query(swm_client *c, const char *q, size_t len)
+static int parse_query(swm_client *c, const char *q, size_t len)
 {
     const char *p = q, *end = q + len;
     while (p < end) {
@@ -391,6 +407,8 @@ static void parse_query(swm_client *c, const char *q, size_t len)
         const char *eq;
         while (amp < end && *amp != '&' && *amp != ';') amp++;
         eq = memchr(p, '=', amp - p);
+        if (!eq && amp > p) return FAILURE;
+        if (eq && eq + 1 == amp) { p = amp + 1; continue; } /* empty value: ignored */
         if (eq) {
             zend_string *k = url_decode(p, eq - p);
             zval v;
@@ -401,6 +419,7 @@ static void parse_query(swm_client *c, const char *q, size_t len)
         }
         p = amp + 1;
     }
+    return SUCCESS;
 }
 
 static swm_server *server_new(zend_string *host, int port, zend_bool is_unix)
@@ -465,6 +484,19 @@ static swm_server *find_server(swm_client *c, zend_string *address)
     return NULL;
 }
 
+static int parse_port(const char *p, size_t len, int *port)
+{
+    long v = 0;
+    if (len == 0 || len > 5) return FAILURE;
+    for (size_t i = 0; i < len; i++) {
+        if (p[i] < '0' || p[i] > '9') return FAILURE;
+        v = v * 10 + (p[i] - '0');
+    }
+    if (v < 1 || v > 65535) return FAILURE;
+    *port = (int) v;
+    return SUCCESS;
+}
+
 static int parse_host(const char *h, size_t len, zend_string **host, int *port, zend_bool *is_unix)
 {
     zend_string *dec = url_decode(h, len);
@@ -473,7 +505,7 @@ static int parse_host(const char *h, size_t len, zend_string **host, int *port, 
     *port = 27017;
     *is_unix = 0;
     if (l == 0) { zend_string_release(dec); return FAILURE; }
-    if (l > 5 && strcmp(s + l - 5, ".sock") == 0) {
+    if (l > 5 && strcmp(s + l - 5, ".sock") == 0 && memchr(s, '/', l)) {
         *is_unix = 1;
         *port = 0;
         *host = dec;
@@ -484,14 +516,17 @@ static int parse_host(const char *h, size_t len, zend_string **host, int *port, 
         if (!rb) { zend_string_release(dec); return FAILURE; }
         *host = zend_string_init(s + 1, rb - s - 1, 0);
         if (rb + 1 < s + l) {
-            if (rb[1] != ':') { zend_string_release(*host); zend_string_release(dec); return FAILURE; }
-            *port = atoi(rb + 2);
+            if (rb[1] != ':' || parse_port(rb + 2, s + l - rb - 2, port) == FAILURE) {
+                zend_string_release(*host); zend_string_release(dec); return FAILURE;
+            }
         }
     } else {
-        const char *colon = zend_memrchr(s, ':', l);
+        const char *colon = memchr(s, ':', l);
+        if (colon && zend_memrchr(s, ':', l) != colon) { zend_string_release(dec); return FAILURE; } /* "host::port" */
+        if (memchr(s, '/', l) || memchr(s, '@', l) || memchr(s, '[', l) || memchr(s, ']', l)) { zend_string_release(dec); return FAILURE; }
         if (colon) {
+            if (parse_port(colon + 1, s + l - colon - 1, port) == FAILURE) { zend_string_release(dec); return FAILURE; }
             *host = zend_string_init(s, colon - s, 0);
-            *port = atoi(colon + 1);
         } else {
             *host = zend_string_init(s, l, 0);
         }
@@ -610,7 +645,7 @@ static int resolve_srv(swm_client *c, zend_string *host, swm_error *err)
                 zval saved;
                 ZVAL_COPY(&saved, &c->options);
                 SEPARATE_ARRAY(&c->options);
-                parse_query(c, Z_STRVAL_P(txt), Z_STRLEN_P(txt));
+                (void) parse_query(c, Z_STRVAL_P(txt), Z_STRLEN_P(txt));
                 /* explicit URI options win over TXT options */
                 zend_hash_merge(Z_ARRVAL(c->options), Z_ARRVAL(saved), zval_add_ref, 1);
                 zval_ptr_dtor(&saved);
@@ -690,7 +725,7 @@ static int interpret_options(swm_client *c, zend_bool srv, swm_error *err)
         const char *m = ZSTR_VAL(c->auth_mechanism);
         if (strcasecmp(m, "SCRAM-SHA-1") && strcasecmp(m, "SCRAM-SHA-256") && strcasecmp(m, "PLAIN") && strcasecmp(m, "MONGODB-X509")
             && strcasecmp(m, "MONGODB-AWS") && strcasecmp(m, "MONGODB-OIDC") && strcasecmp(m, "GSSAPI")) {
-            swm_error_set(err, SWM_ERR_ARG, 0, "Unsupported authMechanism \"%s\"", m);
+            swm_error_set(err, SWM_ERR_ARG, 0, "Unsupported authMechanism (expected SCRAM-SHA-1, SCRAM-SHA-256, PLAIN, MONGODB-X509, MONGODB-AWS, MONGODB-OIDC or GSSAPI)");
             return FAILURE;
         }
     }
@@ -759,11 +794,21 @@ static int interpret_options(swm_client *c, zend_bool srv, swm_error *err)
             ZVAL_STR(&z, s); php_stream_context_set_option(c->ctx, "ssl", "cafile", &z); zval_ptr_dtor(&z);
         }
         if ((s = opt_str(c, "tlscertificatekeyfile"))) {
-            ZVAL_STR(&z, s); php_stream_context_set_option(c->ctx, "ssl", "local_cert", &z); zval_ptr_dtor(&z);
+            /* PHP streams read the key from local_cert, Swoole's hooked TLS from local_pk */
+            ZVAL_STR(&z, s);
+            php_stream_context_set_option(c->ctx, "ssl", "local_cert", &z);
+            php_stream_context_set_option(c->ctx, "ssl", "local_pk", &z);
+            zval_ptr_dtor(&z);
         }
         if ((s = opt_str(c, "tlscertificatekeyfilepassword"))) {
             ZVAL_STR(&z, s); php_stream_context_set_option(c->ctx, "ssl", "passphrase", &z); zval_ptr_dtor(&z);
         }
+        /* Verification is set explicitly: PHP streams verify by default but Swoole's hooked TLS does not */
+        ZVAL_TRUE(&z);
+        php_stream_context_set_option(c->ctx, "ssl", "verify_peer", &z);
+        php_stream_context_set_option(c->ctx, "ssl", "verify_peer_name", &z);
+        ZVAL_FALSE(&z);
+        php_stream_context_set_option(c->ctx, "ssl", "allow_self_signed", &z);
         if (opt_bool(c, "tlsinsecure", 0) || opt_bool(c, "tlsallowinvalidcertificates", 0)) {
             ZVAL_FALSE(&z);
             php_stream_context_set_option(c->ctx, "ssl", "verify_peer", &z);
@@ -824,37 +869,52 @@ static int interpret_options(swm_client *c, zend_bool srv, swm_error *err)
 
 static int parse_uri(swm_client *c, zend_string *uri, zval *uri_options, swm_error *err)
 {
-    const char *s = ZSTR_VAL(uri), *end = ZSTR_VAL(uri) + ZSTR_LEN(uri), *hostend, *at = NULL, *hp;
+    const char *s = ZSTR_VAL(uri), *end = ZSTR_VAL(uri) + ZSTR_LEN(uri), *hostend, *at = NULL, *hp, *q;
     zend_bool srv = 0;
 
+    /* Error messages name the faulty component but never include text from the URI: any part of it may be a
+     * credential (connection string spec, "Disclosure of Sensitive Values"). */
+#define URI_ERR(msg) do { swm_error_set(err, SWM_ERR_ARG, 0, "Invalid URI: %s", msg); return FAILURE; } while (0)
     if (ZSTR_LEN(uri) >= 10 && strncmp(s, "mongodb://", 10) == 0) {
         s += 10;
     } else if (ZSTR_LEN(uri) >= 14 && strncmp(s, "mongodb+srv://", 14) == 0) {
         s += 14;
         srv = 1;
     } else {
-        swm_error_set(err, SWM_ERR_ARG, 0, "Invalid URI scheme, expected mongodb:// or mongodb+srv://");
-        return FAILURE;
+        URI_ERR("expected scheme mongodb:// or mongodb+srv://");
     }
-    hostend = s;
-    while (hostend < end && *hostend != '/' && *hostend != '?') hostend++;
-    for (const char *p = s; p < hostend; p++) if (*p == '@') at = p;
+    q = memchr(s, '?', end - s);
+    if (!q) q = end;
+    /* userinfo ends at the last '@' before the options; it may not contain an unescaped '@', '/' or second ':' */
+    for (const char *p = s; p < q; p++) if (*p == '@') at = p;
     if (at) {
         const char *colon = memchr(s, ':', at - s);
+        for (const char *p = s; p < at; p++) {
+            if (*p == '@' || *p == '/' || *p == '?' || *p == '[' || *p == ']') URI_ERR("the userinfo contains an unescaped delimiter");
+        }
+        if (colon && memchr(colon + 1, ':', at - colon - 1)) URI_ERR("the password contains an unescaped ':'");
+        if (!pct_valid(s, at - s)) URI_ERR("the userinfo contains an invalid percent-escape");
+        if ((colon ? colon : at) == s) URI_ERR("the username is empty");
         c->username = url_decode(s, (colon ? colon : at) - s);
         if (colon) c->password = url_decode(colon + 1, at - colon - 1);
         hp = at + 1;
     } else {
         hp = s;
     }
-    if (hostend < end && *hostend == '/') {
-        const char *q = memchr(hostend + 1, '?', end - hostend - 1);
-        const char *dbend = q ? q : end;
-        if (dbend > hostend + 1) c->default_db = url_decode(hostend + 1, dbend - hostend - 1);
-        if (q) parse_query(c, q + 1, end - q - 1);
-    } else if (hostend < end && *hostend == '?') {
-        parse_query(c, hostend + 1, end - hostend - 1);
+    hostend = hp;
+    while (hostend < q && *hostend != '/') hostend++;
+    if (hostend < q) {
+        /* auth database: may not contain / \ space " $ (after decoding) */
+        const char *db = hostend + 1;
+        if (q > db) {
+            if (!pct_valid(db, q - db)) URI_ERR("the auth database contains an invalid percent-escape");
+            c->default_db = url_decode(db, q - db);
+            if (strpbrk(ZSTR_VAL(c->default_db), "/\\ \"$") || memchr(ZSTR_VAL(c->default_db), 0, ZSTR_LEN(c->default_db))) {
+                URI_ERR("the auth database contains an invalid character");
+            }
+        }
     }
+    if (q < end && parse_query(c, q + 1, end - q - 1) == FAILURE) URI_ERR("an option is missing its '=' sign");
     if (uri_options) {
         zend_string *k;
         zval *v;
@@ -872,29 +932,30 @@ static int parse_uri(swm_client *c, zend_string *uri, zval *uri_options, swm_err
             swm_error_set(err, SWM_ERR_ARG, 0, "mongodb+srv URI must contain exactly one host and no port");
             return FAILURE;
         }
-        if (parse_host(hp, hostend - hp, &host, &port, &is_unix) == FAILURE) {
-            swm_error_set(err, SWM_ERR_ARG, 0, "Invalid host in URI");
-            return FAILURE;
-        }
+        if (parse_host(hp, hostend - hp, &host, &port, &is_unix) == FAILURE) URI_ERR("the host identifier is invalid");
         if (resolve_srv(c, host, err) == FAILURE) { zend_string_release(host); return FAILURE; }
         zend_string_release(host);
         c->nseeds = c->nservers;
     } else {
         const char *p = hp;
-        while (p < hostend) {
+        int n = 0;
+        if (hp == hostend) URI_ERR("no host identifier");
+        while (p <= hostend) {
             const char *comma = memchr(p, ',', hostend - p);
             const char *e = comma ? comma : hostend;
             zend_string *host;
             int port;
             zend_bool is_unix;
+            n++;
             if (parse_host(p, e - p, &host, &port, &is_unix) == FAILURE) {
-                swm_error_set(err, SWM_ERR_ARG, 0, "Invalid host \"%.*s\" in URI", (int) (e - p), p);
+                swm_error_set(err, SWM_ERR_ARG, 0, "Invalid URI: host identifier #%d is invalid", n);
                 return FAILURE;
             }
             add_server(c, host, port, is_unix);
             zend_string_release(host);
             c->nseeds++;
-            p = comma ? comma + 1 : hostend;
+            if (!comma) break;
+            p = comma + 1;
         }
     }
     if (c->nservers == 0) {
@@ -902,6 +963,7 @@ static int parse_uri(swm_client *c, zend_string *uri, zval *uri_options, swm_err
         return FAILURE;
     }
     return interpret_options(c, srv, err);
+#undef URI_ERR
 }
 
 /* ============================================================ read prefs */
@@ -939,7 +1001,7 @@ static int parse_read_pref(zval *v, readpref *rp, swm_error *err)
             if (strcasecmp(Z_STRVAL_P(mode), rp_names[i]) == 0) { rp->mode = (rp_mode) i; found = 1; break; }
         }
         if (!found) {
-            swm_error_set(err, SWM_ERR_ARG, 0, "Invalid readPreference mode \"%s\"", Z_STRVAL_P(mode));
+            swm_error_set(err, SWM_ERR_ARG, 0, "Invalid readPreference mode (expected primary, primaryPreferred, secondary, secondaryPreferred or nearest)");
             return FAILURE;
         }
     }
@@ -2272,6 +2334,8 @@ static void build_hello(swm_client *c, zval *cmd, zend_bool legacy, zend_bool ha
 }
 
 /* RFC 1928 SOCKS5 CONNECT (+ RFC 1929 username/password), then optional TLS */
+static php_stream_context *conn_tls_ctx(swm_client *c, swm_server *s);
+
 static int socks5_connect(swm_client *c, swm_conn *conn, swm_server *s, swm_error *err)
 {
     zend_string *user = opt_str(c, "proxyusername"), *pass = opt_str(c, "proxypassword");
@@ -2307,17 +2371,9 @@ static int socks5_connect(swm_client *c, swm_conn *conn, swm_server *s, swm_erro
         if (read_all(conn, (char *) buf, skip + 2, err) == FAILURE) goto out;
     }
     if (c->tls) {
-        php_stream_context *ctx = php_stream_context_alloc();
-        zval peer, *opts;
-        if (c->ctx && (opts = zend_hash_str_find(Z_ARRVAL(c->ctx->options), ZEND_STRL("ssl")))) {
-            zend_string *k;
-            zval *v;
-            ZEND_HASH_FOREACH_STR_KEY_VAL(Z_ARRVAL_P(opts), k, v) { if (k) php_stream_context_set_option(ctx, "ssl", ZSTR_VAL(k), v); } ZEND_HASH_FOREACH_END();
-        }
-        ZVAL_STR_COPY(&peer, s->host);
-        php_stream_context_set_option(ctx, "ssl", "peer_name", &peer);
-        zval_ptr_dtor(&peer);
+        php_stream_context *ctx = conn_tls_ctx(c, s);
         php_stream_context_set(conn->stream, ctx);
+        zend_list_delete(ctx->res);
         if (php_stream_xport_crypto_setup(conn->stream, STREAM_CRYPTO_METHOD_TLS_CLIENT, NULL) < 0
             || php_stream_xport_crypto_enable(conn->stream, 1) < 0) {
             conn->broken = 1;
@@ -2332,6 +2388,28 @@ out:
     return rc;
 }
 
+/* A TLS context for one connection: the client's ssl options plus peer_name = the host being dialled (the shared
+ * context cannot carry it: concurrent connects to different hosts would race). The caller releases it with
+ * zend_list_delete() once the stream holds its own reference. */
+static php_stream_context *conn_tls_ctx(swm_client *c, swm_server *s)
+{
+    php_stream_context *ctx = php_stream_context_alloc();
+    zval peer, *opts;
+    if (c->ctx && (opts = zend_hash_str_find(Z_ARRVAL(c->ctx->options), ZEND_STRL("ssl")))) {
+        zend_string *k;
+        zval *v;
+        ZEND_HASH_FOREACH_STR_KEY_VAL(Z_ARRVAL_P(opts), k, v) { if (k) php_stream_context_set_option(ctx, "ssl", ZSTR_VAL(k), v); } ZEND_HASH_FOREACH_END();
+    }
+    /* Swoole checks the host name whenever peer_name is set and ignores verify_peer_name, so leave it unset when
+     * host name verification is disabled (tlsAllowInvalidHostnames / tlsInsecure) */
+    if (!opt_bool(c, "tlsinsecure", 0) && !opt_bool(c, "tlsallowinvalidcertificates", 0) && !opt_bool(c, "tlsallowinvalidhostnames", 0)) {
+        ZVAL_STR_COPY(&peer, s->host);
+        php_stream_context_set_option(ctx, "ssl", "peer_name", &peer);
+        zval_ptr_dtor(&peer);
+    }
+    return ctx;
+}
+
 static swm_conn *conn_open(swm_client *c, swm_server *s, zend_bool do_auth, zval *hello_out, swm_error *err)
 {
     zend_string *target, *errstr = NULL;
@@ -2342,6 +2420,7 @@ static swm_conn *conn_open(swm_client *c, swm_server *s, zend_bool do_auth, zval
     zval cmd, reply;
 
     zend_string *proxy = s->is_unix ? NULL : opt_str(c, "proxyhost");
+    zend_bool proxy_used = proxy != NULL;
     if (s->is_unix) {
         target = zend_strpprintf(0, "unix://%s", ZSTR_VAL(s->host));
     } else if (proxy) {
@@ -2354,10 +2433,21 @@ static swm_conn *conn_open(swm_client *c, swm_server *s, zend_bool do_auth, zval
     check_hooks(c, s->is_unix);
     tv.tv_sec = (time_t) (c->connect_timeout / 1000000);
     tv.tv_usec = (suseconds_t) (c->connect_timeout % 1000000);
-    stream = php_stream_xport_create(ZSTR_VAL(target), ZSTR_LEN(target), 0,
-                                     STREAM_XPORT_CLIENT | STREAM_XPORT_CONNECT, NULL, &tv, c->ctx, &errstr, &errcode);
+    {
+        php_stream_context *ctx = c->tls && !proxy_used && !s->is_unix ? conn_tls_ctx(c, s) : c->ctx;
+        stream = php_stream_xport_create(ZSTR_VAL(target), ZSTR_LEN(target), 0,
+                                         STREAM_XPORT_CLIENT | STREAM_XPORT_CONNECT, NULL, &tv, ctx, &errstr, &errcode);
+        if (ctx != c->ctx) zend_list_delete(ctx->res);
+    }
     zend_string_release(target);
     if (!stream) {
+        if (c->tls && !proxy_used && zend_hash_str_exists(&module_registry, ZEND_STRL("swoole")) && !zend_get_constant_str(ZEND_STRL("SWOOLE_SSL"))) {
+            /* Swoole's hooked tls:// transport needs Swoole itself built with OpenSSL; otherwise it fails without a reason */
+            swm_error_set(err, SWM_ERR_NETWORK, errcode, "Failed to connect to %s: TLS requires Swoole built with OpenSSL "
+                          "(pecl install -D 'enable-openssl=\"yes\"' swoole)", ZSTR_VAL(s->address));
+            if (errstr) zend_string_release(errstr);
+            return NULL;
+        }
         swm_error_set(err, SWM_ERR_NETWORK, errcode, "Failed to connect to %s: %s", ZSTR_VAL(s->address),
                       errstr ? ZSTR_VAL(errstr) : "unknown error");
         if (errstr) zend_string_release(errstr);
@@ -3276,6 +3366,78 @@ void swm_client_close(swm_client *c)
         server_clear_pool(s);
         if (s->monitor) { conn_close(s->monitor); s->monitor = NULL; }
     }
+}
+
+/* Parsed connection string, for tests (Manager::__swmParseUri): hosts, credentials and normalized options */
+void swm_client_uri_info(swm_client *c, zval *out)
+{
+    zval hosts;
+    array_init(out);
+    array_init(&hosts);
+    for (int i = 0; i < c->nservers; i++) {
+        zval h;
+        array_init(&h);
+        add_assoc_str(&h, "host", zend_string_copy(c->servers[i]->host));
+        if (c->servers[i]->is_unix) add_assoc_null(&h, "port"); else add_assoc_long(&h, "port", c->servers[i]->port);
+        add_assoc_bool(&h, "unix", c->servers[i]->is_unix);
+        add_next_index_zval(&hosts, &h);
+    }
+    add_assoc_zval(out, "hosts", &hosts);
+    if (c->username) add_assoc_str(out, "username", zend_string_copy(c->username)); else add_assoc_null(out, "username");
+    if (c->password) add_assoc_str(out, "password", zend_string_copy(c->password)); else add_assoc_null(out, "password");
+    if (c->default_db) add_assoc_str(out, "db", zend_string_copy(c->default_db)); else add_assoc_null(out, "db");
+    Z_ADDREF(c->options);
+    add_assoc_zval(out, "options", &c->options);
+    if (Z_TYPE(c->auth_props) == IS_ARRAY) { Z_ADDREF(c->auth_props); add_assoc_zval(out, "authMechanismProperties", &c->auth_props); }
+}
+
+/* Connection string rebuilt from the parsed components, with credentials replaced by a fixed marker and only
+ * known, non-sensitive options kept (connection string spec, "Disclosure of Sensitive Values"). */
+zend_string *swm_client_redacted_uri(swm_client *c)
+{
+    static const char *keep[] = {"appname", "authmechanism", "authsource", "compressors", "connecttimeoutms", "directconnection",
+        "heartbeatfrequencyms", "journal", "loadbalanced", "localthresholdms", "maxidletimems", "maxpoolsize",
+        "maxstalenessseconds", "readconcernlevel", "readpreference", "replicaset", "retryreads", "retrywrites",
+        "serverselectiontimeoutms", "sockettimeoutms", "srvmaxhosts", "srvservicename", "ssl", "timeoutms", "tls",
+        "tlsallowinvalidcertificates", "tlsallowinvalidhostnames", "tlscafile", "tlsinsecure", "w", "waitqueuetimeoutms",
+        "wtimeoutms", "zlibcompressionlevel", NULL};
+    smart_str s = {0};
+    char sep = '?';
+    smart_str_appends(&s, "mongodb://");
+    if (c->username) smart_str_appends(&s, c->password ? "<redacted>:<redacted>@" : "<redacted>@");
+    for (int i = 0, n = 0; i < c->nservers; i++) {
+        if (c->servers[i]->removed) continue;
+        if (n++) smart_str_appendc(&s, ',');
+        if (c->servers[i]->is_unix) {
+            zend_string *e = php_raw_url_encode(ZSTR_VAL(c->servers[i]->address), ZSTR_LEN(c->servers[i]->address));
+            smart_str_append(&s, e);
+            zend_string_release(e);
+        } else {
+            smart_str_append(&s, c->servers[i]->address);
+        }
+    }
+    smart_str_appendc(&s, '/');
+    if (c->default_db) {
+        zend_string *e = php_raw_url_encode(ZSTR_VAL(c->default_db), ZSTR_LEN(c->default_db));
+        smart_str_append(&s, e);
+        zend_string_release(e);
+    }
+    for (int i = 0; keep[i]; i++) {
+        zval *v = opt(c, keep[i]);
+        zend_string *str, *e;
+        if (!v || (Z_TYPE_P(v) != IS_STRING && Z_TYPE_P(v) != IS_LONG && Z_TYPE_P(v) != IS_TRUE && Z_TYPE_P(v) != IS_FALSE)) continue;
+        str = Z_TYPE_P(v) == IS_TRUE ? zend_string_init("true", 4, 0) : Z_TYPE_P(v) == IS_FALSE ? zend_string_init("false", 5, 0) : zval_get_string(v);
+        e = php_raw_url_encode(ZSTR_VAL(str), ZSTR_LEN(str));
+        smart_str_appendc(&s, sep);
+        sep = '&';
+        smart_str_appends(&s, keep[i]);
+        smart_str_appendc(&s, '=');
+        smart_str_append(&s, e);
+        zend_string_release(e);
+        zend_string_release(str);
+    }
+    smart_str_0(&s);
+    return s.s;
 }
 
 void swm_client_release(swm_client *c)

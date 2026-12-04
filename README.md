@@ -61,7 +61,7 @@ connection handling and cursors. Sockets are opened with PHP streams, so Swoole'
 |---|---|
 | PHP | 8.1 or newer, NTS (ZTS is not supported). CI runs PHP 8.3 |
 | OS | Linux, macOS (x86_64 and arm64) |
-| Swoole | 5.x for non-blocking I/O (optional) |
+| Swoole | 5.1 or 6.x for non-blocking I/O (optional). For TLS connections Swoole must be built with OpenSSL: `pecl install -D 'enable-openssl="yes"' swoole` |
 | zlib | required |
 | Optional | `ext-intl` (SASLprep for non-ASCII passwords), `ext-zstd` (zstd compression), MIT Kerberos (GSSAPI), libmongocrypt ≥ 1.8 (CSFLE / Queryable Encryption) |
 
@@ -335,7 +335,8 @@ docker compose up --build --exit-code-from tests --abort-on-container-exit tests
 ```
 
 This command starts a full test environment:
-- MongoDB 7 and 8 replica sets and a server with authentication;
+- MongoDB 7 and 8 replica sets, a three-node replica set for failover, and a server with authentication;
+- a `requireTLS` server with a self-signed CA and client certificates;
 - a sharded cluster behind HAProxy (load-balanced mode) and a SOCKS5 proxy;
 - a Kerberos KDC with MongoDB Enterprise, and mongocryptd.
 
@@ -344,9 +345,21 @@ This command starts a full test environment:
 | `testsuite/run.php` | CRUD, BSON, transactions, change streams, GridFS, coroutines, authentication |
 | `testsuite/features.php` | Stable API, `w:0`, `timeoutMS`, snapshot, SDAM, MongoDB 8 bulkWrite, load balancer, SOCKS5 |
 | `testsuite/security.php` | Kerberos, CSFLE and Queryable Encryption (crypt_shared and mongocryptd) |
+| `testsuite/tls.php` | TLS: CA and host name verification, large messages, concurrency, MONGODB-X509 |
+| `testsuite/failover.php` | Repeated primary step downs under load from 50 coroutines: no failed or duplicated operation |
+| `testsuite/bson_corpus.php` | The official [BSON corpus](https://github.com/mongodb/specifications/tree/master/source/bson-corpus) (3,800+ checks) |
+| `testsuite/uri_spec.php` | The official [connection string tests](https://github.com/mongodb/specifications/tree/master/source/connection-string), including credential disclosure |
+| `testsuite/fuzz_bson.php` | Mutation fuzzer for the BSON and Extended JSON decoders |
 | `testsuite/leak.php`, `compression.php` | Memory and cursor leaks, wire compression |
 
-GitHub Actions runs the same command on Linux x86_64 for every push.
+Pick the versions with environment variables, and set `SANITIZE=asan` to build the extension with AddressSanitizer and UndefinedBehaviorSanitizer:
+
+```sh
+PHP_VERSION=8.4 SWOOLE_VERSION=6.2.7 MONGO_IMAGE=mongo:8 docker compose up --build --exit-code-from tests --abort-on-container-exit tests
+SANITIZE=asan docker compose up --build --exit-code-from tests --abort-on-container-exit tests
+```
+
+GitHub Actions runs every suite on Linux x86_64 for each push, across PHP 8.1–8.5, Swoole 5.1 and 6.2 and MongoDB 6, 7 and 8, plus one run under ASan/UBSan.
 
 ## Limitations
 

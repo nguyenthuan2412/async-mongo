@@ -83,7 +83,7 @@ These are results from one machine, a laptop talking to a Docker container.
 | Driver | Settings |
 |---|---|
 | swoole-mongo | OPcache enabled with the tracing JIT (`opcache.jit=tracing`, 128 MB buffer); `typeMap` returns plain PHP arrays (the cheapest representation) |
-| Node.js | `NODE_ENV=production`; `enableUtf8Validation: false` (swoole-mongo does not validate UTF-8 on decode either, so both do the same work) |
+| Node.js | `NODE_ENV=production`; `enableUtf8Validation: false` (its fastest setting; swoole-mongo 0.2.0, measured here, did not validate UTF-8 on decode either. From 0.3.0 swoole-mongo always validates, with an ASCII fast path, so this setting now favours Node) |
 | Java | Fixed 2 GB heap (`-Xms2g -Xmx2g`), `-XX:+UseParallelGC` (throughput collector), `-XX:+AlwaysPreTouch`; concurrency on `Executors.newVirtualThreadPerTaskExecutor()`, plus a run on a 100 platform thread pool |
 | All | `maxPoolSize=100`, no compression, same 250-byte documents, 2000 insert+find warm-up operations before measuring (warms the JIT of Node, Java and PHP), same order of workloads, `fsync` + 5 s idle before each driver, driver order rotated every round |
 

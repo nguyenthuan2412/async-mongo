@@ -35,7 +35,6 @@ class Client
     private Manager $manager;
     private ReadConcern $readConcern;
     private ReadPreference $readPreference;
-    private string $uri;
     private array $typeMap;
     private WriteConcern $writeConcern;
 
@@ -45,13 +44,12 @@ class Client
         if (!is_array($driverOptions['typeMap'])) {
             throw InvalidArgumentException::invalidType('"typeMap" driver option', $driverOptions['typeMap'], 'array');
         }
-        $this->uri = $uri ?? self::DEFAULT_URI;
         $this->typeMap = $driverOptions['typeMap'];
         unset($driverOptions['typeMap'], $driverOptions['builderEncoder'], $driverOptions['codec']);
         if (isset($driverOptions['autoEncryption']['keyVaultClient']) && $driverOptions['autoEncryption']['keyVaultClient'] instanceof self) {
             $driverOptions['autoEncryption']['keyVaultClient'] = $driverOptions['autoEncryption']['keyVaultClient']->getManager();
         }
-        $this->manager = new Manager($this->uri, $uriOptions, $driverOptions);
+        $this->manager = new Manager($uri ?? self::DEFAULT_URI, $uriOptions, $driverOptions);
         $this->readConcern = $this->manager->getReadConcern();
         $this->readPreference = $this->manager->getReadPreference();
         $this->writeConcern = $this->manager->getWriteConcern();
@@ -59,7 +57,8 @@ class Client
 
     public function __debugInfo(): array
     {
-        return ['manager' => $this->manager, 'uri' => $this->uri, 'typeMap' => $this->typeMap];
+        /* credentials are redacted (connection string spec, "Disclosure of Sensitive Values") */
+        return ['manager' => $this->manager, 'uri' => (string) $this->manager, 'typeMap' => $this->typeMap];
     }
 
     public function __get(string $databaseName): Database
@@ -67,9 +66,10 @@ class Client
         return $this->selectDatabase($databaseName);
     }
 
+    /** The connection string with credentials redacted. */
     public function __toString(): string
     {
-        return $this->uri;
+        return (string) $this->manager;
     }
 
     public function addSubscriber(Subscriber $subscriber): void

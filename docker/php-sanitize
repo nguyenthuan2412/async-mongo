@@ -1,0 +1,13 @@
+#!/bin/sh
+# php, plus the sanitizer runtime when swoole_mongo.so was built with -fsanitize=address,undefined.
+# libtool links the extension without libasan, so the runtime is preloaded here (it must be the first library loaded).
+so="$(php-config --extension-dir)/swoole_mongo.so"
+if [ -f "$so" ] && grep -q __asan_init "$so" 2>/dev/null; then
+  asan=$(gcc -print-file-name=libasan.so)
+  ubsan=$(gcc -print-file-name=libubsan.so)
+  export LD_PRELOAD="/usr/local/lib/nodeepbind.so $asan $ubsan"
+  export USE_ZEND_ALLOC=0 ZEND_DONT_UNLOAD_MODULES=1
+  export ASAN_OPTIONS="${ASAN_OPTIONS:-verify_asan_link_order=0:detect_leaks=0:detect_stack_use_after_return=0:abort_on_error=1:halt_on_error=1:symbolize=1}"
+  export UBSAN_OPTIONS="${UBSAN_OPTIONS:-print_stacktrace=1:halt_on_error=1}"
+fi
+exec php "$@"

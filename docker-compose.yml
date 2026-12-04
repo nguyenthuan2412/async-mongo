@@ -6,7 +6,7 @@ x-primary-check: &primary
 
 services:
   mongo-rs:
-    image: mongo:7
+    image: ${MONGO_IMAGE:-mongo:7}
     command: mongod --replSet rs0 --bind_ip_all --port 27017
     healthcheck:
       <<: *primary
@@ -84,6 +84,39 @@ services:
       <<: *primary
       test: ["CMD", "mongosh", "-u", "root", "-p", "secret", "--quiet", "--eval", "quit(db.adminCommand({ping: 1}).ok ? 0 : 1)"]
 
+  # TLS: self-signed CA + server/client certificates, mongod with requireTLS (also reachable under a name not in the cert)
+  tls-certs:
+    image: alpine:3.20
+    volumes: ["tls-certs:/certs", "./docker/tls/gen.sh:/gen.sh:ro"]
+    command: ["sh", "/gen.sh"]
+  mongo-tls:
+    image: ${MONGO_IMAGE:-mongo:7}
+    depends_on:
+      tls-certs: { condition: service_completed_successfully }
+    volumes: ["tls-certs:/certs:ro"]
+    networks:
+      default:
+        aliases: [mongo-tls-alias]
+    command: mongod --bind_ip_all --port 27017 --tlsMode requireTLS --tlsCertificateKeyFile /certs/server.pem --tlsCAFile /certs/ca.pem --tlsAllowConnectionsWithoutCertificates
+    healthcheck:
+      <<: *primary
+      test: ["CMD", "mongosh", "--quiet", "--tls", "--tlsCAFile", "/certs/ca.pem", "--host", "localhost", "--eval", "const e = db.getSiblingDB('$$external'); if (!e.getUser('CN=swmclient,OU=clients,O=swm')) e.createUser({user: 'CN=swmclient,OU=clients,O=swm', roles: [{role: 'readWrite', db: 'swm_tls'}]}); quit(0)"]
+
+  # three-node replica set for failover tests (stepDown under load)
+  rs3a:
+    image: ${MONGO_IMAGE:-mongo:7}
+    command: mongod --replSet rs3 --bind_ip_all --port 27017 --wiredTigerCacheSizeGB 0.25
+    depends_on: [rs3b, rs3c]
+    healthcheck:
+      <<: *primary
+      test: ["CMD", "mongosh", "--quiet", "--eval", "try { const s = rs.status(); quit(s.members.some(m => m.stateStr === 'PRIMARY') && s.members.filter(m => m.stateStr === 'SECONDARY').length === 2 ? 0 : 1) } catch (e) { rs.initiate({_id: 'rs3', members: [{_id: 0, host: 'rs3a:27017'}, {_id: 1, host: 'rs3b:27017'}, {_id: 2, host: 'rs3c:27017'}]}); quit(1) }"]
+  rs3b:
+    image: ${MONGO_IMAGE:-mongo:7}
+    command: mongod --replSet rs3 --bind_ip_all --port 27017 --wiredTigerCacheSizeGB 0.25
+  rs3c:
+    image: ${MONGO_IMAGE:-mongo:7}
+    command: mongod --replSet rs3 --bind_ip_all --port 27017 --wiredTigerCacheSizeGB 0.25
+
   # mongocryptd for automatic encryption without crypt_shared
   mongocryptd:
     image: mongodb/mongodb-enterprise-server:8.0-ubuntu2204
@@ -91,7 +124,12 @@ services:
     entrypoint: ["mongocryptd", "--port", "27020", "--idleShutdownTimeoutSecs", "0", "--pidfilepath", "/tmp/mongocryptd.pid"]
 
   tests:
-    build: .
+    build:
+      context: .
+      args:
+        PHP_VERSION: ${PHP_VERSION:-8.3}
+        SWOOLE_VERSION: ${SWOOLE_VERSION:-5.1.7}
+        SANITIZE: ${SANITIZE:-}
     network_mode: "service:mongocryptd"
     depends_on:
       mongo-rs: { condition: service_healthy }
@@ -101,25 +139,26 @@ services:
       socks: { condition: service_started }
       krb-mongo: { condition: service_healthy }
       mongocryptd: { condition: service_started }
+      mongo-tls: { condition: service_healthy }
+      rs3a: { condition: service_healthy }
     volumes:
       - ./docker/krb5.conf:/etc/krb5.conf:ro
+      - tls-certs:/certs:ro
     environment:
       SWM_GSSAPI_URI: mongodb://swmuser%40EXAMPLE.COM:swmpass@krb-mongo:27017/?authMechanism=GSSAPI
       SWM_GSSAPI_KINIT: swmuser@EXAMPLE.COM:swmpass
       SWM_CRYPT_SHARED: /opt/crypt/mongo_crypt_v1.so
       SWM_MONGOCRYPTD_URI: mongodb://127.0.0.1:27020
+      FUZZ_ITER: ${FUZZ_ITER:-20000}
+      SWM_TLS_HOST: mongo-tls
+      SWM_RS3_URI: mongodb://rs3a:27017,rs3b:27017,rs3c:27017/?replicaSet=rs3
       SWM_RS_URI: mongodb://mongo-rs:27017/?replicaSet=rs0
       SWM_AUTH_URI: mongodb://root:secret@mongo-auth:27017/?authSource=admin
       SWM_RS8_URI: mongodb://mongo-rs8:27017/?replicaSet=rs8
       SWM_LB_URI: mongodb://lb:27200/?loadBalanced=true
       SWM_SOCKS_URI: mongodb://mongo-rs:27017/?directConnection=true&proxyHost=socks&proxyPort=1080&proxyUsername=pu&proxyPassword=pp
-    command: >
-      sh -c "php -v | head -1 && uname -m &&
-             php testsuite/run.php &&
-             php testsuite/features.php &&
-             php testsuite/leak.php &&
-             php testsuite/compression.php &&
-             php testsuite/security.php"
+    command: ["sh", "docker/run-tests.sh"]
 
 volumes:
   krb-keytab:
+  tls-certs:

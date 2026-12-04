@@ -83,7 +83,7 @@ Giờ script đổi thứ tự driver qua từng vòng, và trước mỗi drive
 | Driver | Cấu hình |
 |---|---|
 | swoole-mongo | Bật OPcache kèm JIT tracing (`opcache.jit=tracing`, buffer 128 MB); `typeMap` trả về mảng PHP thuần (cách biểu diễn rẻ nhất) |
-| Node.js | `NODE_ENV=production`; `enableUtf8Validation: false` (swoole-mongo cũng không validate UTF-8 khi decode, nên hai bên làm cùng một lượng việc) |
+| Node.js | `NODE_ENV=production`; `enableUtf8Validation: false` (cấu hình nhanh nhất của Node; swoole-mongo 0.2.0, bản được đo ở đây, cũng không validate UTF-8 khi decode. Từ 0.3.0 swoole-mongo luôn validate, có đường đi nhanh cho ASCII, nên cấu hình này giờ có lợi cho Node) |
 | Java | Heap cố định 2 GB (`-Xms2g -Xmx2g`), `-XX:+UseParallelGC` (GC tối ưu throughput), `-XX:+AlwaysPreTouch`; phần đồng thời chạy trên `Executors.newVirtualThreadPerTaskExecutor()`, thêm một lượt với pool 100 platform thread |
 | Chung | `maxPoolSize=100`, không nén, cùng document 250 byte, 2000 thao tác insert+find để warm-up trước khi đo (làm nóng JIT của Node, Java và PHP), cùng thứ tự workload, `fsync` + nghỉ 5 giây trước mỗi driver, đổi thứ tự driver qua từng vòng |
 

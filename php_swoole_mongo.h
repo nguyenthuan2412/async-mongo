@@ -298,6 +298,8 @@ typedef struct {
 swm_client *swm_client_create(zend_string *uri, zval *uri_options, zval *driver_options, swm_error *err);
 void swm_client_addref(swm_client *c);
 void swm_client_release(swm_client *c);
+void swm_client_uri_info(swm_client *c, zval *out);
+zend_string *swm_client_redacted_uri(swm_client *c);
 void swm_client_close(swm_client *c);
 void swm_client_close_all(void);
 

@@ -61,7 +61,7 @@ Socket được mở bằng PHP stream, nên runtime hook của Swoole biến ch
 |---|---|
 | PHP | 8.1 trở lên, bản NTS (không hỗ trợ ZTS). CI chạy PHP 8.3 |
 | Hệ điều hành | Linux, macOS (x86_64 và arm64) |
-| Swoole | 5.x để có I/O non-blocking (không bắt buộc) |
+| Swoole | 5.1 hoặc 6.x để có I/O non-blocking (không bắt buộc). Muốn kết nối TLS thì Swoole phải được build kèm OpenSSL: `pecl install -D 'enable-openssl="yes"' swoole` |
 | zlib | bắt buộc |
 | Tuỳ chọn | `ext-intl` (SASLprep cho mật khẩu có ký tự ngoài ASCII), `ext-zstd` (nén zstd), MIT Kerberos (GSSAPI), libmongocrypt ≥ 1.8 (CSFLE / Queryable Encryption) |
 
@@ -335,7 +335,8 @@ docker compose up --build --exit-code-from tests --abort-on-container-exit tests
 ```
 
 Lệnh trên dựng đủ môi trường test:
-- replica set MongoDB 7 và 8, cùng một server có xác thực;
+- replica set MongoDB 7 và 8, một replica set 3 node để test failover, cùng một server có xác thực;
+- một server bắt buộc TLS (`requireTLS`), dùng CA tự ký và có certificate cho client;
 - sharded cluster sau HAProxy (chế độ load balanced) và một SOCKS5 proxy;
 - KDC Kerberos kèm MongoDB Enterprise, và mongocryptd.
 
@@ -344,9 +345,21 @@ Lệnh trên dựng đủ môi trường test:
 | `testsuite/run.php` | CRUD, BSON, transaction, change stream, GridFS, coroutine, xác thực |
 | `testsuite/features.php` | Stable API, `w:0`, `timeoutMS`, snapshot, SDAM, bulkWrite của MongoDB 8, load balancer, SOCKS5 |
 | `testsuite/security.php` | Kerberos, CSFLE và Queryable Encryption (crypt_shared và mongocryptd) |
+| `testsuite/tls.php` | TLS: kiểm tra CA và tên host, message lớn, chạy đồng thời, MONGODB-X509 |
+| `testsuite/failover.php` | Step down primary nhiều lần trong khi 50 coroutine đang chạy tải: không thao tác nào lỗi hay bị ghi trùng |
+| `testsuite/bson_corpus.php` | Bộ [BSON corpus](https://github.com/mongodb/specifications/tree/master/source/bson-corpus) chính thức (hơn 3.800 phép kiểm tra) |
+| `testsuite/uri_spec.php` | Bộ [test connection string](https://github.com/mongodb/specifications/tree/master/source/connection-string) chính thức, gồm cả phần chống lộ mật khẩu |
+| `testsuite/fuzz_bson.php` | Fuzzer đột biến dữ liệu cho bộ decode BSON và Extended JSON |
 | `testsuite/leak.php`, `compression.php` | Rò rỉ bộ nhớ và cursor, nén dữ liệu |
 
-GitHub Actions chạy cùng lệnh này trên Linux x86_64 mỗi lần push.
+Chọn phiên bản bằng biến môi trường. Đặt `SANITIZE=asan` để build extension kèm AddressSanitizer và UndefinedBehaviorSanitizer:
+
+```sh
+PHP_VERSION=8.4 SWOOLE_VERSION=6.2.7 MONGO_IMAGE=mongo:8 docker compose up --build --exit-code-from tests --abort-on-container-exit tests
+SANITIZE=asan docker compose up --build --exit-code-from tests --abort-on-container-exit tests
+```
+
+Mỗi lần push, GitHub Actions chạy toàn bộ các bộ test trên Linux x86_64 với PHP 8.1–8.5, Swoole 5.1 và 6.2, MongoDB 6, 7 và 8, thêm một lượt chạy dưới ASan/UBSan.
 
 ## Hạn chế
 

@@ -7,9 +7,27 @@ on:
 
 jobs:
   test:
-    name: Build & test (Linux x86_64, Docker)
+    name: PHP ${{ matrix.php }} · Swoole ${{ matrix.swoole }} · MongoDB ${{ matrix.mongo }}${{ matrix.sanitize && ' · ASan/UBSan' || '' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { php: '8.1', swoole: '5.1.7', mongo: '6' }
+          - { php: '8.2', swoole: '5.1.7', mongo: '7' }
+          - { php: '8.3', swoole: '5.1.7', mongo: '7' }
+          - { php: '8.3', swoole: '6.2.7', mongo: '8' }
+          - { php: '8.4', swoole: '6.2.7', mongo: '8' }
+          - { php: '8.5', swoole: '6.2.7', mongo: '8' }
+          # every suite (including the BSON fuzzer) with AddressSanitizer + UndefinedBehaviorSanitizer
+          - { php: '8.3', swoole: '5.1.7', mongo: '7', sanitize: asan }
+    env:
+      PHP_VERSION: ${{ matrix.php }}
+      SWOOLE_VERSION: ${{ matrix.swoole }}
+      MONGO_IMAGE: mongo:${{ matrix.mongo }}
+      SANITIZE: ${{ matrix.sanitize }}
+      FUZZ_ITER: ${{ matrix.sanitize && '200000' || '20000' }}
     steps:
       - uses: actions/checkout@v4
       - name: Build image and run all test suites

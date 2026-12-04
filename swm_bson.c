@@ -33,6 +33,10 @@ zend_class_entry *swm_ce_MaxKey;
 zend_class_entry *swm_ce_Javascript;
 zend_class_entry *swm_ce_Document;
 zend_class_entry *swm_ce_PackedArray;
+/* deprecated BSON types (0x0E symbol, 0x06 undefined, 0x0C DBPointer): decoded so they round trip, not constructible */
+static zend_class_entry *swm_ce_Symbol;
+static zend_class_entry *swm_ce_Undefined;
+static zend_class_entry *swm_ce_DBPointer;
 
 #define SWM_BSON_MAX_DEPTH 100
 #define PROP(o, n) OBJ_PROP_NUM((o), (n))
@@ -61,6 +65,40 @@ static inline void prop_set_zval(zend_object *o, int n, zval *v)
     zval *p = PROP(o, n);
     zval_ptr_dtor(p);
     ZVAL_COPY(p, v);
+}
+
+/* ------------------------------------------------------------ UTF-8 */
+/* Strict UTF-8 (no overlongs, surrogates or code points above U+10FFFF); NUL is allowed, as in BSON strings.
+ * ASCII runs are checked 8 bytes at a time, so typical documents cost close to a memchr. */
+static zend_bool utf8_valid(const char *str, size_t n)
+{
+    const unsigned char *s = (const unsigned char *) str;
+    size_t i = 0;
+    while (i < n) {
+        unsigned char c;
+        if (n - i >= 8) {
+            uint64_t w;
+            memcpy(&w, s + i, 8);
+            if (!(w & 0x8080808080808080ULL)) { i += 8; continue; }
+        }
+        c = s[i];
+        if (c < 0x80) { i++; continue; }
+        if (c >= 0xC2 && c <= 0xDF) {
+            if (n - i < 2 || (s[i + 1] & 0xC0) != 0x80) return 0;
+            i += 2;
+        } else if (c >= 0xE0 && c <= 0xEF) {
+            if (n - i < 3 || (s[i + 1] & 0xC0) != 0x80 || (s[i + 2] & 0xC0) != 0x80) return 0;
+            if ((c == 0xE0 && s[i + 1] < 0xA0) || (c == 0xED && s[i + 1] > 0x9F)) return 0;
+            i += 3;
+        } else if (c >= 0xF0 && c <= 0xF4) {
+            if (n - i < 4 || (s[i + 1] & 0xC0) != 0x80 || (s[i + 2] & 0xC0) != 0x80 || (s[i + 3] & 0xC0) != 0x80) return 0;
+            if ((c == 0xF0 && s[i + 1] < 0x90) || (c == 0xF4 && s[i + 1] > 0x8F)) return 0;
+            i += 4;
+        } else {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 /* ------------------------------------------------------------ little endian */
@@ -889,6 +927,66 @@ PHP_METHOD(SwooleMongo_BSON_MaxKey, jsonSerialize)
     add_assoc_long(return_value, "$maxKey", 1);
 }
 
+/* ===================================================== deprecated types */
+static void new_symbol(zval *out, const char *s, size_t len)
+{
+    object_init_ex(out, swm_ce_Symbol);
+    prop_set_str(Z_OBJ_P(out), 0, zend_string_init(s, len, 0));
+}
+static void new_dbpointer(zval *out, const char *ref, size_t rlen, const uint8_t oid[12])
+{
+    char hex[25];
+    bin2hex(oid, 12, hex);
+    object_init_ex(out, swm_ce_DBPointer);
+    prop_set_str(Z_OBJ_P(out), 0, zend_string_init(ref, rlen, 0));
+    prop_set_str(Z_OBJ_P(out), 1, zend_string_init(hex, 24, 0));
+}
+PHP_METHOD(SwooleMongo_BSON_Deprecated, __construct) { ZEND_PARSE_PARAMETERS_NONE(); }
+PHP_METHOD(SwooleMongo_BSON_Symbol, __toString)
+{
+    ZEND_PARSE_PARAMETERS_NONE();
+    RETURN_COPY(PROP(Z_OBJ_P(ZEND_THIS), 0));
+}
+PHP_METHOD(SwooleMongo_BSON_Symbol, jsonSerialize)
+{
+    ZEND_PARSE_PARAMETERS_NONE();
+    array_init(return_value);
+    Z_TRY_ADDREF_P(PROP(Z_OBJ_P(ZEND_THIS), 0));
+    add_assoc_zval(return_value, "$symbol", PROP(Z_OBJ_P(ZEND_THIS), 0));
+}
+PHP_METHOD(SwooleMongo_BSON_Undefined, __toString)
+{
+    ZEND_PARSE_PARAMETERS_NONE();
+    RETURN_EMPTY_STRING();
+}
+PHP_METHOD(SwooleMongo_BSON_Undefined, jsonSerialize)
+{
+    ZEND_PARSE_PARAMETERS_NONE();
+    array_init(return_value);
+    add_assoc_bool(return_value, "$undefined", 1);
+}
+PHP_METHOD(SwooleMongo_BSON_DBPointer, __toString)
+{
+    zend_object *o = Z_OBJ_P(ZEND_THIS);
+    ZEND_PARSE_PARAMETERS_NONE();
+    RETURN_STR(zend_strpprintf(0, "[%s/%s]", Z_STRVAL_P(PROP(o, 0)), Z_STRVAL_P(PROP(o, 1))));
+}
+PHP_METHOD(SwooleMongo_BSON_DBPointer, jsonSerialize)
+{
+    zend_object *o = Z_OBJ_P(ZEND_THIS);
+    zval inner, id;
+    ZEND_PARSE_PARAMETERS_NONE();
+    array_init(&inner);
+    Z_TRY_ADDREF_P(PROP(o, 0));
+    add_assoc_zval(&inner, "$ref", PROP(o, 0));
+    array_init(&id);
+    Z_TRY_ADDREF_P(PROP(o, 1));
+    add_assoc_zval(&id, "$oid", PROP(o, 1));
+    add_assoc_zval(&inner, "$id", &id);
+    array_init(return_value);
+    add_assoc_zval(return_value, "$dbPointer", &inner);
+}
+
 /* ============================================================== Javascript */
 PHP_METHOD(SwooleMongo_BSON_Javascript, __construct)
 {
@@ -943,6 +1041,10 @@ static int put_cstring(smart_str *s, const char *str, size_t len, const char *wh
 {
     if (memchr(str, 0, len)) {
         swm_error_set(err, SWM_ERR_BSON, 0, "%s cannot contain null bytes", what);
+        return FAILURE;
+    }
+    if (!utf8_valid(str, len)) {
+        swm_error_set(err, SWM_ERR_BSON, 0, "Detected invalid UTF-8 in %s", what);
         return FAILURE;
     }
     smart_str_appendl(s, str, len);
@@ -1073,6 +1175,11 @@ static int encode_element(smart_str *s, const char *key, size_t klen, zval *v, i
             break;
         }
         case IS_STRING:
+            if (!utf8_valid(Z_STRVAL_P(v), Z_STRLEN_P(v))) {
+                swm_error_set(err, SWM_ERR_BSON, 0, "Detected invalid UTF-8 for field path \"%.*s\"", (int) klen, key);
+                rc = FAILURE;
+                break;
+            }
             type = 0x02;
             put_string(s, Z_STRVAL_P(v), Z_STRLEN_P(v));
             break;
@@ -1134,6 +1241,21 @@ static int encode_element(smart_str *s, const char *key, size_t klen, zval *v, i
                 }
                 put_i64(s, (int64_t) lo);
                 put_i64(s, (int64_t) hi);
+            } else if (ce == swm_ce_Symbol) {
+                type = 0x0E;
+                put_string(s, Z_STRVAL_P(PROP(o, 0)), Z_STRLEN_P(PROP(o, 0)));
+            } else if (ce == swm_ce_Undefined) {
+                type = 0x06;
+            } else if (ce == swm_ce_DBPointer) {
+                uint8_t b[12];
+                type = 0x0C;
+                if (hex2bin(Z_STRVAL_P(PROP(o, 1)), 24, b) == FAILURE) {
+                    swm_error_set(err, SWM_ERR_BSON, 0, "Invalid DBPointer instance");
+                    rc = FAILURE;
+                    break;
+                }
+                put_string(s, Z_STRVAL_P(PROP(o, 0)), Z_STRLEN_P(PROP(o, 0)));
+                smart_str_appendl(s, (char *) b, 12);
             } else if (ce == swm_ce_MinKey) {
                 type = 0xFF;
             } else if (ce == swm_ce_MaxKey) {
@@ -1473,9 +1595,12 @@ static int decode_doc(dctx *ctx, const char *data, size_t avail, size_t *used, z
                 NEED(4);
                 sl = rd_i32(data + pos);
                 if (sl < 1 || (size_t) sl > end - pos - 4 || data[pos + 4 + sl - 1] != '\0') CORRUPT("invalid string length");
+                if (!utf8_valid(data + pos + 4, (size_t) sl - 1)) CORRUPT("invalid UTF-8 string");
                 if (t == 0x0D) {
                     object_init_ex(&v, swm_ce_Javascript);
                     prop_set_str(Z_OBJ(v), 0, zend_string_init(data + pos + 4, sl - 1, 0));
+                } else if (t == 0x0E) {
+                    new_symbol(&v, data + pos + 4, (size_t) sl - 1);
                 } else {
                     ZVAL_STRINGL(&v, data + pos + 4, sl - 1);
                 }
@@ -1524,7 +1649,10 @@ static int decode_doc(dctx *ctx, const char *data, size_t avail, size_t *used, z
                 pos += 5 + (size_t) bl;
                 break;
             }
-            case 0x06: case 0x0A:
+            case 0x06:
+                object_init_ex(&v, swm_ce_Undefined);
+                break;
+            case 0x0A:
                 ZVAL_NULL(&v);
                 break;
             case 0x07:
@@ -1534,6 +1662,7 @@ static int decode_doc(dctx *ctx, const char *data, size_t avail, size_t *used, z
                 break;
             case 0x08:
                 NEED(1);
+                if ((uint8_t) data[pos] > 1) CORRUPT("invalid boolean value");
                 ZVAL_BOOL(&v, data[pos] != 0);
                 pos += 1;
                 break;
@@ -1555,14 +1684,11 @@ static int decode_doc(dctx *ctx, const char *data, size_t avail, size_t *used, z
             }
             case 0x0C: {
                 int32_t sl;
-                zval id;
                 NEED(4);
                 sl = rd_i32(data + pos);
-                if (sl < 1 || (size_t) sl + 12 > end - pos - 4) CORRUPT("invalid DBPointer");
-                array_init(&v);
-                add_assoc_stringl(&v, "$ref", data + pos + 4, sl - 1);
-                new_oid(&id, (const uint8_t *) data + pos + 4 + sl);
-                add_assoc_zval(&v, "$id", &id);
+                if (sl < 1 || (size_t) sl + 12 > end - pos - 4 || data[pos + 4 + sl - 1] != '\0') CORRUPT("invalid DBPointer");
+                if (!utf8_valid(data + pos + 4, (size_t) sl - 1)) CORRUPT("invalid UTF-8 string");
+                new_dbpointer(&v, data + pos + 4, (size_t) sl - 1, (const uint8_t *) data + pos + 4 + sl);
                 pos += 4 + (size_t) sl + 12;
                 break;
             }
@@ -1577,6 +1703,7 @@ static int decode_doc(dctx *ctx, const char *data, size_t avail, size_t *used, z
                 if (total < 14 || (size_t) total > end - pos) CORRUPT("invalid code with scope");
                 sl = rd_i32(data + pos + 4);
                 if (sl < 1 || (size_t) sl > (size_t) total - 8 || data[pos + 8 + sl - 1] != '\0') CORRUPT("invalid code string");
+                if (!utf8_valid(data + pos + 8, (size_t) sl - 1)) CORRUPT("invalid UTF-8 string");
                 if (decode_doc(&sub, data + pos + 8 + sl, (size_t) total - 8 - (size_t) sl, &u, &scope, 0, NULL, err) == FAILURE) goto fail;
                 object_init_ex(&v, swm_ce_Javascript);
                 prop_set_str(Z_OBJ(v), 0, zend_string_init(data + pos + 8, sl - 1, 0));
@@ -1875,8 +2002,12 @@ static void ej_value(smart_str *s, uint8_t t, const char *v, zend_bool canonical
             size_t pl = strlen(v);
             smart_str_appends(s, "{ \"$regularExpression\" : { \"pattern\" : ");
             ej_string(s, v, pl);
-            smart_str_appends(s, ", \"options\" : ");
-            ej_string(s, v + pl + 1, strlen(v + pl + 1));
+            {
+                zend_string *fl = sort_flags(v + pl + 1, strlen(v + pl + 1));
+                smart_str_appends(s, ", \"options\" : ");
+                ej_string(s, ZSTR_VAL(fl), ZSTR_LEN(fl));
+                zend_string_release(fl);
+            }
             smart_str_appends(s, " } }");
             break;
         }
@@ -2017,21 +2148,74 @@ static int parse_iso_date(const char *s, size_t len, int64_t *ms)
 }
 
 /* Converts an Extended JSON wrapper object into a BSON value zval. 1 = converted, 0 = not a wrapper, -1 = error */
+/* Type wrapper keys of Extended JSON v2; an object holding one of them must be exactly that wrapper */
+static zend_bool ej_keyword(zend_string *k)
+{
+    static const char *kw[] = {"$oid", "$date", "$numberLong", "$numberInt", "$numberDouble", "$numberDecimal", "$binary",
+                               "$uuid", "$timestamp", "$regularExpression", "$code", "$scope", "$symbol", "$undefined",
+                               "$minKey", "$maxKey", "$dbPointer", NULL};
+    if (ZSTR_LEN(k) < 2 || ZSTR_VAL(k)[0] != '$') return 0;
+    for (int i = 0; kw[i]; i++) if (zend_string_equals_cstr(k, kw[i], strlen(kw[i]))) return 1;
+    return 0;
+}
+
+static uint32_t ej_nprops(zval *o) { return zend_hash_num_elements(Z_OBJPROP_P(o)); }
+
+/* decimal integer string, no sign other than a leading '-', within [min, max] */
+static int ej_parse_int(zval *v, int64_t min, int64_t max, int64_t *out)
+{
+    const char *p;
+    size_t n, i = 0;
+    uint64_t acc = 0, lim;
+    zend_bool neg;
+    if (Z_TYPE_P(v) != IS_STRING) return FAILURE;
+    p = Z_STRVAL_P(v);
+    n = Z_STRLEN_P(v);
+    neg = n > 0 && p[0] == '-';
+    if (neg) i = 1;
+    if (i == n) return FAILURE;
+    lim = neg ? (uint64_t) 0 - (uint64_t) min : (uint64_t) max;
+    for (; i < n; i++) {
+        if (p[i] < '0' || p[i] > '9') return FAILURE;
+        if (acc > (lim - (uint64_t) (p[i] - '0')) / 10) return FAILURE;
+        acc = acc * 10 + (uint64_t) (p[i] - '0');
+    }
+    *out = neg ? (int64_t) ((uint64_t) 0 - acc) : (int64_t) acc;
+    return SUCCESS;
+}
+
+/* canonical hyphenated UUID: 8-4-4-4-12 hex digits */
+static int ej_parse_uuid(const char *s, size_t len, uint8_t b[16])
+{
+    char hex[32];
+    size_t n = 0;
+    if (len != 36) return FAILURE;
+    for (size_t i = 0; i < 36; i++) {
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (s[i] != '-') return FAILURE;
+            continue;
+        }
+        hex[n++] = s[i];
+    }
+    return hex2bin(hex, 32, b);
+}
+
 static int ej_wrapper(zval *o, zval *out, swm_error *err)
 {
     HashTable *props = Z_OBJPROP_P(o);
     uint32_t n = zend_hash_num_elements(props);
-    zend_string *k1 = NULL;
+    zend_string *k1 = NULL, *k;
     zval *v1 = NULL, *x;
-    if (n == 0 || n > 2) return 0;
+    zend_bool has_kw = 0;
+    if (n == 0) return 0;
+    ZEND_HASH_FOREACH_STR_KEY(props, k) { if (k && ej_keyword(k)) { has_kw = 1; break; } } ZEND_HASH_FOREACH_END();
     ZEND_HASH_FOREACH_STR_KEY_VAL(props, k1, v1) { break; } ZEND_HASH_FOREACH_END();
-    if (!k1 || ZSTR_LEN(k1) == 0 || ZSTR_VAL(k1)[0] != '$') return 0;
 #define BAD(msg) do { swm_error_set(err, SWM_ERR_BSON, 0, "Invalid Extended JSON %s", msg); return -1; } while (0)
-    if (n == 2) {
+    if (n >= 2) {
         zval *code = objprop(o, "$code"), *scope = objprop(o, "$scope");
         zval *bin = objprop(o, "$binary"), *type = objprop(o, "$type");
         zval *re = objprop(o, "$regex"), *opts = objprop(o, "$options");
-        if (code && scope) {
+        if (n == 2 && code && scope) {
             smart_str sc = {0};
             zval d;
             if (Z_TYPE_P(code) != IS_STRING || Z_TYPE_P(scope) != IS_OBJECT) BAD("$code/$scope");
@@ -2044,19 +2228,22 @@ static int ej_wrapper(zval *o, zval *out, swm_error *err)
             smart_str_free(&sc);
             return 1;
         }
-        if (bin && type && Z_TYPE_P(bin) == IS_STRING && Z_TYPE_P(type) == IS_STRING) {
+        /* legacy (v1) forms */
+        if (n == 2 && bin && type && Z_TYPE_P(bin) == IS_STRING && Z_TYPE_P(type) == IS_STRING) {
             zend_string *raw = php_base64_decode((unsigned char *) Z_STRVAL_P(bin), Z_STRLEN_P(bin));
             if (!raw) BAD("$binary");
             swm_new_binary(out, ZSTR_VAL(raw), ZSTR_LEN(raw), ZEND_STRTOL(Z_STRVAL_P(type), NULL, 16));
             zend_string_release(raw);
             return 1;
         }
-        if (re && opts && Z_TYPE_P(re) == IS_STRING && Z_TYPE_P(opts) == IS_STRING) {
+        if (n == 2 && re && opts && Z_TYPE_P(re) == IS_STRING && Z_TYPE_P(opts) == IS_STRING) {
             new_regex(out, Z_STRVAL_P(re), Z_STRLEN_P(re), Z_STRVAL_P(opts), Z_STRLEN_P(opts));
             return 1;
         }
+        if (has_kw) BAD("type wrapper: unexpected extra field");
         return 0;
     }
+    if (!k1 || !has_kw) return 0;
     if (zend_string_equals_literal(k1, "$oid")) {
         uint8_t b[12];
         if (Z_TYPE_P(v1) != IS_STRING || Z_STRLEN_P(v1) != 24 || hex2bin(Z_STRVAL_P(v1), 24, b) == FAILURE) BAD("$oid");
@@ -2067,10 +2254,8 @@ static int ej_wrapper(zval *o, zval *out, swm_error *err)
         int64_t ms;
         if (Z_TYPE_P(v1) == IS_STRING) {
             if (parse_iso_date(Z_STRVAL_P(v1), Z_STRLEN_P(v1), &ms) == FAILURE) BAD("$date");
-        } else if (Z_TYPE_P(v1) == IS_LONG) {
-            ms = Z_LVAL_P(v1);
-        } else if (Z_TYPE_P(v1) == IS_OBJECT && (x = objprop(v1, "$numberLong")) && Z_TYPE_P(x) == IS_STRING) {
-            ms = ZEND_STRTOL(Z_STRVAL_P(x), NULL, 10);
+        } else if (Z_TYPE_P(v1) == IS_OBJECT && ej_nprops(v1) == 1 && (x = objprop(v1, "$numberLong"))) {
+            if (ej_parse_int(x, INT64_MIN, INT64_MAX, &ms) == FAILURE) BAD("$date");
         } else {
             BAD("$date");
         }
@@ -2078,13 +2263,15 @@ static int ej_wrapper(zval *o, zval *out, swm_error *err)
         return 1;
     }
     if (zend_string_equals_literal(k1, "$numberLong")) {
-        if (Z_TYPE_P(v1) != IS_STRING) BAD("$numberLong");
-        swm_new_int64(out, ZEND_STRTOL(Z_STRVAL_P(v1), NULL, 10));
+        int64_t l;
+        if (ej_parse_int(v1, INT64_MIN, INT64_MAX, &l) == FAILURE) BAD("$numberLong");
+        swm_new_int64(out, l);
         return 1;
     }
     if (zend_string_equals_literal(k1, "$numberInt")) {
-        if (Z_TYPE_P(v1) != IS_STRING) BAD("$numberInt");
-        ZVAL_LONG(out, ZEND_STRTOL(Z_STRVAL_P(v1), NULL, 10));
+        int64_t l;
+        if (ej_parse_int(v1, INT32_MIN, INT32_MAX, &l) == FAILURE) BAD("$numberInt");
+        ZVAL_LONG(out, (zend_long) l);
         return 1;
     }
     if (zend_string_equals_literal(k1, "$numberDouble")) {
@@ -2105,29 +2292,35 @@ static int ej_wrapper(zval *o, zval *out, swm_error *err)
     if (zend_string_equals_literal(k1, "$binary")) {
         zval *b64, *st;
         zend_string *raw;
-        if (Z_TYPE_P(v1) != IS_OBJECT || !(b64 = objprop(v1, "base64")) || !(st = objprop(v1, "subType"))
-            || Z_TYPE_P(b64) != IS_STRING || Z_TYPE_P(st) != IS_STRING) BAD("$binary");
+        char *endp;
+        long sub;
+        if (Z_TYPE_P(v1) != IS_OBJECT || ej_nprops(v1) != 2 || !(b64 = objprop(v1, "base64")) || !(st = objprop(v1, "subType"))
+            || Z_TYPE_P(b64) != IS_STRING || Z_TYPE_P(st) != IS_STRING || Z_STRLEN_P(st) < 1 || Z_STRLEN_P(st) > 2) BAD("$binary");
+        sub = strtol(Z_STRVAL_P(st), &endp, 16);
+        if (*endp) BAD("$binary");
         raw = php_base64_decode((unsigned char *) Z_STRVAL_P(b64), Z_STRLEN_P(b64));
         if (!raw) BAD("$binary");
-        swm_new_binary(out, ZSTR_VAL(raw), ZSTR_LEN(raw), ZEND_STRTOL(Z_STRVAL_P(st), NULL, 16));
+        swm_new_binary(out, ZSTR_VAL(raw), ZSTR_LEN(raw), sub);
         zend_string_release(raw);
         return 1;
     }
     if (zend_string_equals_literal(k1, "$uuid")) {
         uint8_t b[16];
-        if (Z_TYPE_P(v1) != IS_STRING || parse_uuid(Z_STRVAL_P(v1), Z_STRLEN_P(v1), b) == FAILURE) BAD("$uuid");
+        if (Z_TYPE_P(v1) != IS_STRING || ej_parse_uuid(Z_STRVAL_P(v1), Z_STRLEN_P(v1), b) == FAILURE) BAD("$uuid");
         swm_new_binary(out, (char *) b, 16, 4);
         return 1;
     }
     if (zend_string_equals_literal(k1, "$timestamp")) {
         zval *t, *i;
-        if (Z_TYPE_P(v1) != IS_OBJECT || !(t = objprop(v1, "t")) || !(i = objprop(v1, "i")) || Z_TYPE_P(t) != IS_LONG || Z_TYPE_P(i) != IS_LONG) BAD("$timestamp");
+        if (Z_TYPE_P(v1) != IS_OBJECT || ej_nprops(v1) != 2 || !(t = objprop(v1, "t")) || !(i = objprop(v1, "i"))
+            || Z_TYPE_P(t) != IS_LONG || Z_TYPE_P(i) != IS_LONG
+            || Z_LVAL_P(t) < 0 || Z_LVAL_P(t) > UINT32_MAX || Z_LVAL_P(i) < 0 || Z_LVAL_P(i) > UINT32_MAX) BAD("$timestamp");
         swm_new_timestamp(out, (uint32_t) Z_LVAL_P(i), (uint32_t) Z_LVAL_P(t));
         return 1;
     }
     if (zend_string_equals_literal(k1, "$regularExpression")) {
         zval *p, *op;
-        if (Z_TYPE_P(v1) != IS_OBJECT || !(p = objprop(v1, "pattern")) || !(op = objprop(v1, "options"))
+        if (Z_TYPE_P(v1) != IS_OBJECT || ej_nprops(v1) != 2 || !(p = objprop(v1, "pattern")) || !(op = objprop(v1, "options"))
             || Z_TYPE_P(p) != IS_STRING || Z_TYPE_P(op) != IS_STRING) BAD("$regularExpression");
         new_regex(out, Z_STRVAL_P(p), Z_STRLEN_P(p), Z_STRVAL_P(op), Z_STRLEN_P(op));
         return 1;
@@ -2140,14 +2333,35 @@ static int ej_wrapper(zval *o, zval *out, swm_error *err)
     }
     if (zend_string_equals_literal(k1, "$symbol")) {
         if (Z_TYPE_P(v1) != IS_STRING) BAD("$symbol");
-        ZVAL_COPY(out, v1);
+        new_symbol(out, Z_STRVAL_P(v1), Z_STRLEN_P(v1));
         return 1;
     }
-    if (zend_string_equals_literal(k1, "$undefined")) { ZVAL_NULL(out); return 1; }
-    if (zend_string_equals_literal(k1, "$minKey")) { object_init_ex(out, swm_ce_MinKey); return 1; }
-    if (zend_string_equals_literal(k1, "$maxKey")) { object_init_ex(out, swm_ce_MaxKey); return 1; }
+    if (zend_string_equals_literal(k1, "$dbPointer")) {
+        zval *ref, *id, *hex;
+        uint8_t b[12];
+        if (Z_TYPE_P(v1) != IS_OBJECT || ej_nprops(v1) != 2 || !(ref = objprop(v1, "$ref")) || !(id = objprop(v1, "$id"))
+            || Z_TYPE_P(ref) != IS_STRING || Z_TYPE_P(id) != IS_OBJECT || ej_nprops(id) != 1 || !(hex = objprop(id, "$oid"))
+            || Z_TYPE_P(hex) != IS_STRING || Z_STRLEN_P(hex) != 24 || hex2bin(Z_STRVAL_P(hex), 24, b) == FAILURE) BAD("$dbPointer");
+        new_dbpointer(out, Z_STRVAL_P(ref), Z_STRLEN_P(ref), b);
+        return 1;
+    }
+    if (zend_string_equals_literal(k1, "$undefined")) {
+        if (Z_TYPE_P(v1) != IS_TRUE) BAD("$undefined");
+        object_init_ex(out, swm_ce_Undefined);
+        return 1;
+    }
+    if (zend_string_equals_literal(k1, "$minKey")) {
+        if (Z_TYPE_P(v1) != IS_LONG || Z_LVAL_P(v1) != 1) BAD("$minKey");
+        object_init_ex(out, swm_ce_MinKey);
+        return 1;
+    }
+    if (zend_string_equals_literal(k1, "$maxKey")) {
+        if (Z_TYPE_P(v1) != IS_LONG || Z_LVAL_P(v1) != 1) BAD("$maxKey");
+        object_init_ex(out, swm_ce_MaxKey);
+        return 1;
+    }
+    BAD("type wrapper"); /* $scope alone */
 #undef BAD
-    return 0;
 }
 
 static int ej_write_value(smart_str *s, const char *k, size_t kl, zval *v, int depth, swm_error *err)
@@ -2630,6 +2844,24 @@ static const zend_function_entry maxkey_methods[] = {
     M(MaxKey, jsonSerialize, arginfo_json, ZEND_ACC_PUBLIC)
     PHP_FE_END
 };
+static const zend_function_entry symbol_methods[] = {
+    M(Deprecated, __construct, arginfo_one_opt, ZEND_ACC_PRIVATE)
+    M(Symbol, __toString, arginfo_tostring, ZEND_ACC_PUBLIC)
+    M(Symbol, jsonSerialize, arginfo_json, ZEND_ACC_PUBLIC)
+    PHP_FE_END
+};
+static const zend_function_entry undefined_methods[] = {
+    M(Deprecated, __construct, arginfo_one_opt, ZEND_ACC_PRIVATE)
+    M(Undefined, __toString, arginfo_tostring, ZEND_ACC_PUBLIC)
+    M(Undefined, jsonSerialize, arginfo_json, ZEND_ACC_PUBLIC)
+    PHP_FE_END
+};
+static const zend_function_entry dbpointer_methods[] = {
+    M(Deprecated, __construct, arginfo_one_opt, ZEND_ACC_PRIVATE)
+    M(DBPointer, __toString, arginfo_tostring, ZEND_ACC_PUBLIC)
+    M(DBPointer, jsonSerialize, arginfo_json, ZEND_ACC_PUBLIC)
+    PHP_FE_END
+};
 static const zend_function_entry js_methods[] = {
     M(Javascript, __construct, arginfo_one_two, ZEND_ACC_PUBLIC)
     M(Javascript, getCode, arginfo_ret_string, ZEND_ACC_PUBLIC)
@@ -2714,6 +2946,8 @@ void swm_bson_minit(void)
     static const char *p_i64[] = {"integer", NULL};
     static const char *p_dec[] = {"dec", NULL};
     static const char *p_js[] = {"code", "scope", NULL};
+    static const char *p_sym[] = {"symbol", NULL};
+    static const char *p_dbp[] = {"ref", "id", NULL};
 
     swm_typemap_init(&default_tm);
 
@@ -2738,6 +2972,9 @@ void swm_bson_minit(void)
     swm_ce_MinKey = reg_type("SwooleMongo\\BSON\\MinKey", minkey_methods, NULL);
     swm_ce_MaxKey = reg_type("SwooleMongo\\BSON\\MaxKey", maxkey_methods, NULL);
     swm_ce_Javascript = reg_type("SwooleMongo\\BSON\\Javascript", js_methods, p_js);
+    swm_ce_Symbol = reg_type("SwooleMongo\\BSON\\Symbol", symbol_methods, p_sym);
+    swm_ce_Undefined = reg_type("SwooleMongo\\BSON\\Undefined", undefined_methods, NULL);
+    swm_ce_DBPointer = reg_type("SwooleMongo\\BSON\\DBPointer", dbpointer_methods, p_dbp);
     swm_ce_Document = reg_raw("SwooleMongo\\BSON\\Document", document_methods);
     swm_ce_PackedArray = reg_raw("SwooleMongo\\BSON\\PackedArray", packed_methods);
 
