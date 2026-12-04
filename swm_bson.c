@@ -2155,7 +2155,7 @@ static zend_bool ej_keyword(zend_string *k)
                                "$uuid", "$timestamp", "$regularExpression", "$code", "$scope", "$symbol", "$undefined",
                                "$minKey", "$maxKey", "$dbPointer", NULL};
     if (ZSTR_LEN(k) < 2 || ZSTR_VAL(k)[0] != '$') return 0;
-    for (int i = 0; kw[i]; i++) if (zend_string_equals_cstr(k, kw[i], strlen(kw[i]))) return 1;
+    for (int i = 0; kw[i]; i++) if (ZSTR_LEN(k) == strlen(kw[i]) && !memcmp(ZSTR_VAL(k), kw[i], ZSTR_LEN(k))) return 1;
     return 0;
 }
 

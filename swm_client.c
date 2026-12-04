@@ -14,7 +14,6 @@
 #include <netinet/tcp.h>
 #include "ext/standard/base64.h"
 #include "ext/standard/url.h"
-#include "ext/standard/php_mt_rand.h"
 #include <zlib.h>
 #ifdef SWM_HAVE_GSSAPI
 # ifdef SWM_GSSAPI_APPLE
@@ -35,6 +34,7 @@
 #include "ext/random/php_random.h"
 #else
 #include "ext/standard/php_random.h"
+#include "ext/standard/php_mt_rand.h"
 #endif
 
 #define OP_COMPRESSED 2012
