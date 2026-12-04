@@ -129,6 +129,9 @@ Swoole\Coroutine\run(function () {
 
         t('Queryable Encryption: createEncryptedCollection + equality query', 'SWM_CRYPT_SHARED', function () use ($RS, $kms, $ce, $plain) {
             $db = $plain->selectDatabase('swm_enc');
+            /* Queryable Encryption (protocol v2) needs MongoDB 7.0+; 6.0 only had the incompatible preview */
+            $version = $db->command(['buildInfo' => 1])->toArray()[0]['version'];
+            if (version_compare($version, '7.0', '<')) { echo "    (server $version < 7.0: Queryable Encryption not supported, check skipped)\n"; return; }
             [, $ef] = $db->createEncryptedCollection('qe', $ce, 'local', null, ['encryptedFields' => ['fields' => [
                 ['path' => 'card', 'bsonType' => 'string', 'keyId' => null, 'queries' => ['queryType' => 'equality']]]]]);
             ok($ef['fields'][0]['keyId'] instanceof Binary);
