@@ -107,6 +107,7 @@ typedef struct _swm_conn {
     zend_bool interrupted;       /* its socket was shut down by a pool clear (interruptInUseConnections) */
     zend_bool abandon;           /* inherited through fork(): close without touching the peer */
     zend_string *persist_id;     /* persistent stream id (kept across requests), NULL otherwise */
+    int rt_kind;                 /* runtime that opened the socket (SWM_RT_*) */
 } swm_conn;
 
 /* a connection being established (CMAP "pending"): counted in total, not yet usable */
@@ -1154,6 +1155,16 @@ static void conn_close(swm_conn *conn)
     if (conn->server) server_release(conn->server);
     zval_ptr_dtor(&conn->service_id);
     efree(conn);
+}
+
+/* Swoole / OpenSwoole hook a socket when it is opened: one opened outside their coroutines is a plain blocking
+ * socket (it would stall the whole worker inside a coroutine), and a hooked one cannot be used outside them. Such a
+ * connection is closed instead of reused. The other runtimes switch any socket's mode on use. */
+static zend_bool conn_fits_runtime(swm_conn *conn)
+{
+    int now = swm_rt_current();
+    zend_bool hooked = conn->rt_kind == SWM_RT_SWOOLE || conn->rt_kind == SWM_RT_OPENSWOOLE;
+    return hooked == (now == SWM_RT_SWOOLE || now == SWM_RT_OPENSWOOLE);
 }
 
 static void io_error(swm_conn *conn, const char *what, swm_error *err)
@@ -2679,6 +2690,7 @@ static swm_conn *conn_open(swm_client *c, swm_server *s, zend_bool do_auth, zval
     conn = ecalloc(1, sizeof(*conn));
     conn->stream = stream;
     conn->persist_id = persist_id;
+    conn->rt_kind = kind;
     conn->nonblock = polling_connect; /* the actual socket mode; swm_io_prepare() switches it for the runtime in use */
     conn_set_timeout(conn, c->socket_timeout);
     conn->server = s;
@@ -2962,6 +2974,7 @@ static void server_check(swm_client *c, swm_server *s)
     ZVAL_UNDEF(&reply);
     ZVAL_UNDEF(&prev);
     check_fork(c);
+    if (s->monitor && !conn_fits_runtime(s->monitor)) { conn_close(s->monitor); s->monitor = NULL; }
     if (!s->monitor) s->monitor = persist_take_monitor(c, s);
     if (sdam) {
         zval ev;
@@ -3608,6 +3621,7 @@ static const char *conn_perished(swm_client *c, swm_server *s, swm_conn *conn)
     int64_t idle = swm_now_us() - conn->last_used;
     if (conn->generation != s->generation) return "stale";
     if (conn->broken || conn->interrupted) return "error";
+    if (!conn_fits_runtime(conn)) return "stale"; /* opened before / outside the Swoole coroutines */
     if (c->max_idle > 0 && idle > c->max_idle) return "idle";
     /* a connection the server (or a proxy) dropped while it sat in the pool: cheaper to notice here than on use */
     if (idle > 1000000 && !conn_alive(conn)) return "error";
@@ -4177,6 +4191,7 @@ static swm_conn *parked_take(swm_client *c, swm_server *s, swm_parked_conn *p)
     conn->compressor = p->compressor;
     conn->server_conn_id = p->server_conn_id;
     conn->legacy_hello = p->legacy_hello;
+    conn->rt_kind = SWM_RT_BLOCKING;
     ZVAL_UNDEF(&conn->service_id);
     conn_set_timeout(conn, c->socket_timeout);
     if ((c->max_idle > 0 && swm_now_us() - conn->last_used > c->max_idle) || !conn_alive(conn)) {

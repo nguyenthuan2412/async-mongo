@@ -343,7 +343,8 @@ which the official drivers follow too. It passes all 33 of the specification's t
 
 The rule is the same everywhere: **create one client per process and share it**. A client is safe to use from any
 number of coroutines or fibers at the same time. Each operation borrows a connection from the pool and gives it back
-when it is done.
+when it is done, even when it fails: there is no `release()` to call, and a cursor or a transaction holds no connection
+between its round trips (details and recipes: [guide, section 18](docs/guide.md#18-connection-pools-in-practice)).
 
 **Swoole, OpenSwoole, Swow.** Create the client when the worker starts and keep it for the worker's lifetime:
 

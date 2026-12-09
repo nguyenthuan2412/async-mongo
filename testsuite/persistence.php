@@ -1,6 +1,6 @@
 <?php
 /**
- * Connections kept across requests (PHP-FPM style): runs a php -S server (the cli-server SAPI serves every request
+ * Process lifecycle. Connections kept across requests (PHP-FPM style): runs a php -S server (the cli-server SAPI serves every request
  * from one process, like an FPM worker) and checks that requests reuse the parked socket, that
  * disableClientPersistence opens fresh ones, and that a client closed explicitly does not park anything.
  *   php -d extension=modules/async_mongo.so testsuite/persistence.php
@@ -101,6 +101,26 @@ check('pcntl_fork(): the child opens its own connection, the parent keeps workin
     pcntl_waitpid($pid, $st);
     same(pcntl_wexitstatus($st), 0, 'child exit status (1: reused the parent socket, 2: failed)');
     same($you(), $before, 'parent connection after the child exited');
+});
+
+check('Swoole: a client used before Coroutine\run() runs concurrently inside it', function () use ($uri) {
+    if (!function_exists('Swoole\Coroutine\run')) { echo "    (skipped: no Swoole)\n"; return; }
+    $client = new AsyncMongo\Client($uri);
+    $col = $client->selectCollection('test', 'lifecycle');
+    $col->findOne();                                   // connections opened outside any coroutine
+    $elapsed = 0.0;
+    Swoole\Coroutine\run(function () use ($col, &$elapsed) {
+        $t = microtime(true);
+        $wg = new Swoole\Coroutine\WaitGroup();
+        for ($i = 0; $i < 10; $i++) {
+            $wg->add();
+            go(function () use ($col, $wg) { $col->findOne(['$where' => 'sleep(200) || true']); $wg->done(); });
+        }
+        $wg->wait();
+        $elapsed = microtime(true) - $t;
+    });
+    if ($elapsed > 1.0) throw new RuntimeException(sprintf('10 x 200ms took %.2fs: the pre-run() connection blocked the worker', $elapsed));
+    same($col->countDocuments() >= 0, true, 'client usable again after run()');
 });
 
 proc_terminate($proc);

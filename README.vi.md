@@ -342,7 +342,9 @@ của MongoDB, cũng là đặc tả mà các driver chính thức làm theo. Po
 ### Thiết lập
 
 Ở môi trường nào cũng chung một nguyên tắc: **mỗi process tạo một client rồi dùng chung**. Client dùng an toàn từ bao
-nhiêu coroutine hay fiber cùng lúc cũng được. Mỗi thao tác mượn một connection từ pool và trả lại khi xong.
+nhiêu coroutine hay fiber cùng lúc cũng được. Mỗi thao tác mượn một connection từ pool và trả lại khi xong, kể cả khi
+lỗi: không có hàm `release()` nào phải gọi, và cursor hay transaction không giữ connection giữa các round trip (chi tiết
+và công thức: [hướng dẫn, mục 18](docs/guide.vi.md#18-dùng-connection-pool-trong-thực-tế)).
 
 **Swoole, OpenSwoole, Swow.** Tạo client khi worker khởi động và giữ nó suốt vòng đời của worker:
 
