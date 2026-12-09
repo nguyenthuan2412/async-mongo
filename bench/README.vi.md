@@ -1,11 +1,79 @@
-# Benchmark: async-mongo (Swoole, AMPHP) so với Node.js và Java
+# Benchmark: async-mongo trên mọi runtime PHP so với Node.js và Java
 
 [English](README.md) · **Tiếng Việt** · [Về README](../README.vi.md)
 
-Cùng một workload, chạy trên cùng một server MongoDB, với async-mongo ở hai runtime (coroutine Swoole và AMPHP v3 trên PHP Fiber), driver Node.js chính thức và driver Java chính thức; bên nào cũng dùng cấu hình nhanh nhất của mình.
-Mọi con số dưới đây là **trung vị của 3 vòng chạy**. Thứ tự driver đổi qua từng vòng, và trước mỗi driver server đều được flush rồi cho nghỉ.
+Hai môi trường, cùng một workload:
+1. **[Mọi runtime, trong Linux container](#mọi-runtime-trong-linux-container)** (mới nhất): async-mongo chạy với Swoole, OpenSwoole, Swow, AMPHP, ReactPHP và ở chế độ blocking, cùng driver Node.js và driver Java chính thức. Mỗi driver chạy trong container riêng, chung một mạng Docker, cùng một container MongoDB.
+2. **[Máy macOS](#máy-macos-swoole-và-amphp)**: async-mongo với Swoole và AMPHP, Node.js và Java chạy thẳng trên máy Mac, MongoDB chạy trong Docker Desktop.
 
-## Kết quả
+Mọi con số là **trung vị của 3 vòng chạy**. Thứ tự driver đổi qua từng vòng, và trước mỗi driver server đều được flush rồi cho nghỉ.
+
+## Mọi runtime, trong Linux container
+
+Số thao tác mỗi giây (càng cao càng tốt; số **in đậm** là nhanh nhất của từng dòng):
+
+| Workload | Swoole | OpenSwoole | Swow | AMPHP | ReactPHP | blocking | Node.js | Java (virtual thread) | Java (platform thread) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| insertOne, tuần tự | 1,375 | 1,751 | 1,557 | 1,500 | **1,871** | 1,760 | 1,406 | 1,348 | |
+| findOne không index, tuần tự | 1,591 | 1,713 | 1,651 | 1,654 | 1,542 | 1,654 | 1,470 | **1,714** | |
+| findOne có index, tuần tự | 8,134 | **9,613** | 9,384 | 6,701 | 8,367 | 8,758 | 4,541 | 6,787 | |
+| updateOne có index, tuần tự | 977 | 932 | **1,015** | 927 | 953 | 908 | 861 | 927 | |
+| find 100 doc → mảng | 4,314 | 4,062 | 3,436 | 3,288 | **4,384** | 4,221 | 2,316 | 2,144 | |
+| find + duyệt 5000 doc | 142 | 137 | 145 | 114 | 125 | 137 | 35 | **160** | |
+| insertMany 1000 doc | 132 | 118 | **154** | 104 | 137 | 122 | 101 | 88 | |
+| aggregate `$match` + `$group` | **98** | 85 | 86 | 88 | 89 | 80 | 87 | 77 | |
+| findOne, 100 đồng thời | 47,023 | 44,084 | **54,073** | 45,515 | 41,057 | 8,209 | 10,025 | 21,882 | 30,360 |
+| insertOne, 100 đồng thời | 16,839 | 14,305 | **18,772** | 15,261 | 15,513 | 1,635 | 9,349 | 10,640 | 12,540 |
+
+"blocking" là async-mongo không dùng runtime nào (giống php-fpm). Ở các dòng "đồng thời", nó chạy lần lượt từng thao tác, và có mặt ở đây để làm mốc so sánh.
+Độ trễ (p50 / p99) của mọi dòng và kết quả từng vòng nằm trong [results-2026-12-runtimes/](results-2026-12-runtimes/).
+
+### Kết quả nói lên điều gì
+
+- **Chạy đồng thời: runtime PHP nào cũng bỏ xa.**
+  - findOne với 100 thao tác đồng thời: 41k–54k ops/s ở cả năm runtime. Tức là gấp 4–5 lần Node.js, 1,9–2,5 lần Java dùng virtual thread, 1,4–1,8 lần Java dùng platform thread, và 5–6,6 lần async-mongo ở chế độ blocking.
+  - insertOne với 100 thao tác đồng thời: 14,3k–18,8k ops/s, trong khi Node.js đạt 9,3k và Java 10,6k / 12,5k.
+  - Phần chờ I/O nằm trong C, và việc chuyển sang coroutine hay fiber kế tiếp đều rẻ ở cả năm runtime.
+- **Năm runtime chênh nhau không nhiều.** Trên máy này, một dòng có thể dao động tới ±20% giữa các vòng, lớn hơn phần lớn khoảng cách giữa các runtime.
+  - Swow có trung vị cao nhất ở cả hai dòng đồng thời; bốn runtime còn lại chậm hơn không quá 1,3 lần, và thứ tự giữa chúng đổi qua từng vòng.
+  - AMPHP và ReactPHP chạy trên event loop mặc định dùng `stream_select()`. Cài extension `ev` / `uv` sẽ cho chúng event loop nhanh hơn.
+  - Hãy chọn runtime theo ứng dụng của bạn, không phải theo driver.
+- **Thao tác tuần tự: async-mongo nhanh hơn Node.js, ngang Java.** Round trip mạng giữa các container chỉ khoảng 0,1 ms, nên phần việc của chính client lộ rõ.
+  - findOne có index: 6,7k–9,6k ops/s, so với 4,5k của Node.js và 6,8k của Java.
+  - find 100 doc: gấp 1,4–2 lần Node.js và Java.
+  - find + duyệt 5000 doc: Java nhanh nhất (160), async-mongo 114–145, Node.js 35.
+  - Các dòng phụ thuộc vào server (findOne không index, updateOne, aggregate) thì ai cũng ngang nhau.
+- **Runtime gần như không tốn thêm gì cho mỗi thao tác.** Ở các dòng tuần tự, chế độ blocking nhanh ngang các runtime: runtime chỉ tạo khác biệt khi các thao tác chạy chồng lên nhau.
+- **Java: platform thread lại thắng virtual thread**, nhanh hơn 39% với findOne và 18% với insertOne.
+
+### Môi trường
+
+| | |
+|---|---|
+| Máy | Apple M4 (10 nhân), RAM 16 GB; VM Linux của Docker Desktop (aarch64, 8 CPU, 7,7 GB) |
+| MongoDB | 7.0.50 (`mongo:7`), replica set một node, cache WiredTiger 0,25 GB, giới hạn container 1 GB |
+| async-mongo | 1.0.0 trên PHP 8.3.37 (`php:8.3-cli`), OPcache + JIT tracing, `typeMap` mảng |
+| Runtime | Swoole 6.2.7, OpenSwoole 26.11.1, Swow 2.2.0, AMPHP 3.1.3 (Revolt 1.1.0), ReactPHP (react/async 4.3.0, event-loop 1.6.0) |
+| Node.js | v22.23.5 + `mongodb` 6.22.0, `NODE_ENV=production`, `enableUtf8Validation: false` |
+| Java | OpenJDK 25.0.5 (Temurin) + `mongodb-driver-sync` 5.15.0, `-Xms768m -Xmx768m -XX:+UseParallelGC -XX:+AlwaysPreTouch` |
+| Giới hạn | 768 MB cho mỗi container PHP / Node, 1,2 GB cho Java; mỗi lúc chỉ chạy một driver |
+
+Mỗi lượt chạy PHP chỉ nạp extension của runtime cần đo (Swoole, OpenSwoole và Swow xung đột nhau) và đặt `async_mongo.runtime` theo runtime đó.
+Heap Java nhỏ hơn khi chạy trên máy Mac (768 MB thay vì 2 GB) để vừa VM; workload này cần ít hơn thế nhiều.
+
+### Tự chạy lại
+
+```sh
+ROUNDS=3 bench/docker/run.sh    # build image, khởi động MongoDB, in bảng kết quả
+docker rm -f amb-mongo && docker network rm amb-net    # dọn dẹp
+```
+
+`DRIVERS="swoole amp node"` để chỉ chạy một phần. `BENCH_N`, `BENCH_CONC`, `BENCH_WARMUP` và `BENCH_SETTLE` dùng giống như bên dưới.
+
+## Máy macOS: Swoole và AMPHP
+
+async-mongo với Swoole và AMPHP, Node.js và Java chạy trên máy Mac; MongoDB chạy trong Docker Desktop, nên thao tác nào cũng phải đi qua ranh giới VM (round trip khoảng 0,3–1,1 ms).
+
 
 Số thao tác mỗi giây (càng cao càng tốt; số **in đậm** là nhanh nhất của từng dòng):
 
@@ -36,7 +104,7 @@ Số thao tác mỗi giây (càng cao càng tốt; số **in đậm** là nhanh 
 
 Dữ liệu gốc (đủ mọi dòng, p50 và p99) nằm trong [results-2026-12/](results-2026-12/). Lần chạy trước (0.2.0, chỉ có Swoole) nằm trong [results-2026-11/](results-2026-11/).
 
-## Kết quả nói lên điều gì
+### Kết quả nói lên điều gì (máy macOS)
 
 - **Chạy đồng thời: async-mongo nhanh nhất khi đọc, và dẫn trước khi ghi.**
   - findOne với 100 thao tác đồng thời: 24,2k ops/s với AMPHP và 21,9k với Swoole. Tức là gấp 1,5–1,6 lần Node.js, khoảng 2 lần Java dùng virtual thread và 1,2–1,3 lần Java dùng platform thread; p99 cũng thấp nhất.
@@ -55,7 +123,7 @@ Dữ liệu gốc (đủ mọi dòng, p50 và p99) nằm trong [results-2026-12/
   - Hãy chọn runtime theo ứng dụng của bạn, không phải theo driver.
 - **Java: virtual thread so với platform thread.** Với findOne, virtual thread *chậm hơn* 36% so với pool 100 thread (11,8k so với 18,4k ops/s), với insertOne chậm hơn khoảng 11%. Khi connection pool là 100, virtual thread chỉ thêm phần lập lịch quanh I/O socket blocking chứ không bỏ được round trip.
 
-### Vì sao các thao tác tuần tự trông giống nhau
+#### Vì sao ở đây các thao tác tuần tự trông giống nhau
 
 Khi đo riêng, phần việc phía client của async-mongo chỉ tốn **5–18 µs mỗi thao tác**.
 - Driver C chiếm 5–7 µs: dựng và encode lệnh, ghi ra socket, đọc và decode phản hồi.
@@ -71,7 +139,7 @@ Giờ script đổi thứ tự driver qua từng vòng, và trước mỗi drive
 - Các dòng tuần tự dao động khoảng ±15% giữa các lần chạy.
 - Hãy chạy lại trên phần cứng của bạn trước khi kết luận (xem bên dưới).
 
-## Môi trường
+### Môi trường (máy macOS)
 
 | | |
 |---|---|
@@ -103,7 +171,7 @@ Các workload (mỗi dòng tuần tự là 5000 thao tác):
 | aggregate | 200 lần `$match` + `$group` với `$sum` / `$avg` |
 | đồng thời | 20 000 lệnh findOne hoặc insertOne, chia cho 100 coroutine / promise / thread |
 
-## Tự chạy lại
+### Tự chạy lại (máy macOS)
 
 ```sh
 # 1. MongoDB
@@ -130,5 +198,7 @@ Lần đầu chạy, `run.sh` tự cài dependency cho Node, Java và AMPHP (`np
 
 Các file:
 - `bench.php` (async-mongo), `node/bench.mjs` và `java/src/main/java/Bench.java` là các bản benchmark.
+- `bench.php` nhận `BENCH_RUNTIME=swoole|openswoole|swow|amp|react|blocking`.
+- `docker/run.sh` và `docker/*.Dockerfile` chạy phần so sánh trong Linux container.
 - `settle.php` flush server và chờ giữa các driver.
 - `median.php` gộp các vòng chạy, còn `compare.php` in bảng so sánh.

@@ -401,20 +401,18 @@ Tham số trong connection string theo [đặc tả URI của MongoDB](https://w
 
 Phần nặng đều chạy bằng C: BSON, socket, OP_MSG, nén, xác thực, chia batch cho bulk, cursor và topology. Tầng PHP nhúng chỉ tốn khoảng 1–1,5 µs mỗi thao tác.
 
-Benchmark so với driver chính thức của Node.js và Java (bản mới nhất, mỗi bên dùng cấu hình nhanh nhất, cùng một server MongoDB, trung vị của 3 vòng có đổi thứ tự):
+Benchmark async-mongo trên mọi runtime được hỗ trợ, so với driver chính thức của Node.js và Java (mỗi bên dùng cấu hình nhanh nhất, chạy trong Linux container riêng với cùng một container MongoDB, trung vị của 3 vòng có đổi thứ tự):
 
-| Workload (ops/s, càng cao càng tốt) | async-mongo | Node.js 22 | Java 26 (virtual thread) |
-|---|---:|---:|---:|
-| findOne, 100 đồng thời | **27,475** | 15,636 | 12,379 |
-| insertOne, 100 đồng thời | **12,868** | 10,241 | 9,530 |
-| find + duyệt 5000 doc | **52** | 32 | 43 |
-| insertMany 1000 doc | **84** | 53 | 41 |
-| find 100 doc → mảng | **1,078** | 676 | 904 |
-| findOne có index, tuần tự | **1,771** | 1,767 | 1,623 |
-| insertOne, tuần tự | **710** | 680 | 586 |
-| updateOne, tuần tự | 633 | **669** | 549 |
+| Workload (ops/s, càng cao càng tốt) | Swoole | OpenSwoole | Swow | AMPHP | ReactPHP | Node.js 22 | Java 25 (virtual thread) | Java 25 (platform thread) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| findOne, 100 đồng thời | 47,023 | 44,084 | **54,073** | 45,515 | 41,057 | 10,025 | 21,882 | 30,360 |
+| insertOne, 100 đồng thời | 16,839 | 14,305 | **18,772** | 15,261 | 15,513 | 9,349 | 10,640 | 12,540 |
+| findOne có index, tuần tự | 8,134 | **9,613** | 9,384 | 6,701 | 8,367 | 4,541 | 6,787 | |
+| find 100 doc → mảng | 4,314 | 4,062 | 3,436 | 3,288 | **4,384** | 2,316 | 2,144 | |
+| find + duyệt 5000 doc | 142 | 137 | 145 | 114 | 125 | 35 | **160** | |
+| insertMany 1000 doc | 132 | 118 | **154** | 104 | 137 | 101 | 88 | |
 
-async-mongo nhanh nhất khi chạy đồng thời (gấp 1,6–2,2 lần với findOne) và khi xử lý nhiều document (gấp 1,2–2 lần). Thao tác tuần tự đơn lẻ gần như ngang nhau vì thời gian chủ yếu nằm ở round trip mạng; phần việc phía client của async-mongo chỉ tốn 5–18 µs mỗi thao tác.
+Với 100 thao tác đồng thời, runtime nào cũng gấp 4–5 lần Node.js và 1,4–2,5 lần Java ở findOne. Năm runtime chênh nhau không quá 1,3 lần, ít hơn mức dao động giữa các vòng chạy. Thao tác tuần tự nhanh hơn Node.js và ngang Java.
 
 Chi tiết cấu hình và script để tự chạy lại nằm trong [bench/README.vi.md](bench/README.vi.md).
 

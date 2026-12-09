@@ -401,20 +401,18 @@ Connection string options follow the [MongoDB URI specification](https://www.mon
 
 The heavy work runs in C: BSON, sockets, OP_MSG, compression, authentication, bulk splitting, cursors and topology. The embedded PHP layer adds about 1–1.5 µs per operation.
 
-Benchmark against the official drivers for Node.js and Java (latest versions, each tuned for speed, same MongoDB server, median of 3 rounds with rotating order):
+Benchmark of async-mongo under every supported runtime against the official drivers for Node.js and Java (each tuned for speed, each in its own Linux container against the same MongoDB container, median of 3 rounds with rotating order):
 
-| Workload (ops/s, higher is better) | async-mongo | Node.js 22 | Java 26 (virtual threads) |
-|---|---:|---:|---:|
-| findOne, 100 concurrent | **27,475** | 15,636 | 12,379 |
-| insertOne, 100 concurrent | **12,868** | 10,241 | 9,530 |
-| find + iterate 5000 docs | **52** | 32 | 43 |
-| insertMany 1000 docs | **84** | 53 | 41 |
-| find 100 docs → array | **1,078** | 676 | 904 |
-| findOne with index, sequential | **1,771** | 1,767 | 1,623 |
-| insertOne, sequential | **710** | 680 | 586 |
-| updateOne, sequential | 633 | **669** | 549 |
+| Workload (ops/s, higher is better) | Swoole | OpenSwoole | Swow | AMPHP | ReactPHP | Node.js 22 | Java 25 (virtual threads) | Java 25 (platform threads) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| findOne, 100 concurrent | 47,023 | 44,084 | **54,073** | 45,515 | 41,057 | 10,025 | 21,882 | 30,360 |
+| insertOne, 100 concurrent | 16,839 | 14,305 | **18,772** | 15,261 | 15,513 | 9,349 | 10,640 | 12,540 |
+| findOne with index, sequential | 8,134 | **9,613** | 9,384 | 6,701 | 8,367 | 4,541 | 6,787 | |
+| find 100 docs → array | 4,314 | 4,062 | 3,436 | 3,288 | **4,384** | 2,316 | 2,144 | |
+| find + iterate 5000 docs | 142 | 137 | 145 | 114 | 125 | 35 | **160** | |
+| insertMany 1000 docs | 132 | 118 | **154** | 104 | 137 | 101 | 88 | |
 
-async-mongo is fastest for concurrent work (1.6–2.2× on findOne) and for bulk document processing (1.2–2×). Single sequential operations are practically a tie, because the network round trip dominates; the client-side work of async-mongo is only 5–18 µs per operation.
+With 100 concurrent operations, every runtime is 4–5× Node.js and 1.4–2.5× Java on findOne. The five runtimes are within 1.3× of each other, less than the variation between rounds. Sequential operations are ahead of Node.js and level with Java.
 
 Details, settings and the scripts to reproduce it are in [bench/README.md](bench/README.md).
 

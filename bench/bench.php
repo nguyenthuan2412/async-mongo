@@ -1,33 +1,75 @@
 <?php
 /**
  * Same workload as bench/node/bench.mjs, using async-mongo. Prints a JSON array.
- *   BENCH_RUNTIME=swoole (default): Swoole coroutines
- *   BENCH_RUNTIME=amp:              PHP Fibers on the Revolt event loop (AMPHP v3, bench/amp/vendor)
+ * BENCH_RUNTIME picks how the concurrent rows run (the sequential rows are the same code everywhere):
+ *   swoole (default)  Swoole coroutines
+ *   openswoole        OpenSwoole coroutines
+ *   swow              Swow coroutines
+ *   amp               PHP Fibers on the Revolt event loop (AMPHP v3)
+ *   react             PHP Fibers on the ReactPHP loop (react/async 4)
+ *   blocking          no runtime: plain blocking I/O, the "concurrent" rows run one operation at a time
+ * amp / react load the composer autoloader from BENCH_VENDOR (default: amp/vendor/autoload.php).
  */
 use AsyncMongo\Client;
 use AsyncMongo\BSON\UTCDateTime;
 
 $runtime = getenv('BENCH_RUNTIME') ?: 'swoole';
-if ($runtime === 'amp') {
-    require __DIR__ . '/amp/vendor/autoload.php';
-    $main = fn (callable $f) => Amp\async($f)->await();
-    // runs $workers tasks concurrently and waits for all of them
-    $spawn = function (int $workers, callable $task): void {
-        $futures = [];
-        for ($w = 0; $w < $workers; $w++) $futures[] = Amp\async($task);
-        Amp\Future\await($futures);
-    };
-} else {
-    Swoole\Runtime::enableCoroutine(SWOOLE_HOOK_ALL);
-    $main = fn (callable $f) => Swoole\Coroutine\run($f);
-    $spawn = function (int $workers, callable $task): void {
-        $wg = new Swoole\Coroutine\WaitGroup();
-        for ($w = 0; $w < $workers; $w++) {
-            $wg->add();
-            go(function () use ($task, $wg) { $task(); $wg->done(); });
-        }
-        $wg->wait();
-    };
+if ($runtime === 'amp' || $runtime === 'react') {
+    require getenv('BENCH_VENDOR') ?: __DIR__ . '/amp/vendor/autoload.php';
+}
+// $main runs the benchmark inside the runtime; $spawn runs $workers copies of $task concurrently and waits for all
+switch ($runtime) {
+    case 'amp':
+        $main = fn (callable $f) => Amp\async($f)->await();
+        $spawn = function (int $workers, callable $task): void {
+            $futures = [];
+            for ($w = 0; $w < $workers; $w++) $futures[] = Amp\async($task);
+            Amp\Future\await($futures);
+        };
+        break;
+    case 'react':
+        $main = fn (callable $f) => React\Async\await(React\Async\async($f)());
+        $spawn = function (int $workers, callable $task): void {
+            $promises = [];
+            for ($w = 0; $w < $workers; $w++) $promises[] = React\Async\async($task)();
+            React\Async\await(React\Promise\all($promises));
+        };
+        break;
+    case 'swow':
+        $main = fn (callable $f) => $f(); // the main program already runs in a Swow coroutine
+        $spawn = function (int $workers, callable $task): void {
+            $wg = new Swow\Sync\WaitGroup();
+            for ($w = 0; $w < $workers; $w++) {
+                $wg->add();
+                Swow\Coroutine::run(function () use ($task, $wg) { $task(); $wg->done(); });
+            }
+            $wg->wait();
+        };
+        break;
+    case 'openswoole':
+        OpenSwoole\Runtime::enableCoroutine(OpenSwoole\Runtime::HOOK_ALL);
+        $main = fn (callable $f) => OpenSwoole\Coroutine::run($f);
+        $spawn = function (int $workers, callable $task): void {
+            $done = new OpenSwoole\Coroutine\Channel($workers);
+            for ($w = 0; $w < $workers; $w++) OpenSwoole\Coroutine::create(function () use ($task, $done) { $task(); $done->push(1); });
+            for ($w = 0; $w < $workers; $w++) $done->pop();
+        };
+        break;
+    case 'blocking':
+        $main = fn (callable $f) => $f();
+        $spawn = fn (int $workers, callable $task) => $task(); // one worker takes every operation
+        break;
+    default:
+        Swoole\Runtime::enableCoroutine(SWOOLE_HOOK_ALL);
+        $main = fn (callable $f) => Swoole\Coroutine\run($f);
+        $spawn = function (int $workers, callable $task): void {
+            $wg = new Swoole\Coroutine\WaitGroup();
+            for ($w = 0; $w < $workers; $w++) {
+                $wg->add();
+                go(function () use ($task, $wg) { $task(); $wg->done(); });
+            }
+            $wg->wait();
+        };
 }
 $uri = getenv('BENCH_URI') ?: 'mongodb://127.0.0.1:27119/?replicaSet=rs0';
 $N = (int) (getenv('BENCH_N') ?: 5000);

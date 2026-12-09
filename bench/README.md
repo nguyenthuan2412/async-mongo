@@ -1,11 +1,79 @@
-# Benchmark: async-mongo (Swoole, AMPHP) vs Node.js vs Java
+# Benchmark: async-mongo on every PHP runtime vs Node.js vs Java
 
 **English** · [Tiếng Việt](README.vi.md) · [Back to README](../README.md)
 
-The same workload was run against the same MongoDB server with async-mongo under two runtimes (Swoole coroutines and AMPHP v3 on PHP Fibers), the official Node.js driver and the official Java driver, each tuned for speed.
-Every number below is the **median of 3 rounds**. The order of the drivers rotates every round, and the server is flushed and left idle before each driver.
+Two setups, the same workload:
+1. **[All runtimes, Linux containers](#all-runtimes-linux-containers)** (latest): async-mongo under Swoole, OpenSwoole, Swow, AMPHP, ReactPHP and in blocking mode, the official Node.js driver and the official Java driver. Each runs in its own container on one Docker network, against one MongoDB container.
+2. **[macOS host](#macos-host-swoole-and-amphp)**: async-mongo under Swoole and AMPHP, Node.js and Java running on the Mac, against MongoDB in Docker Desktop.
 
-## Results
+Every number is the **median of 3 rounds**. The order of the drivers rotates every round, and the server is flushed and left idle before each driver.
+
+## All runtimes, Linux containers
+
+Operations per second (higher is better; the best of each row is **bold**):
+
+| Workload | Swoole | OpenSwoole | Swow | AMPHP | ReactPHP | blocking | Node.js | Java (virtual threads) | Java (platform threads) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| insertOne, sequential | 1,375 | 1,751 | 1,557 | 1,500 | **1,871** | 1,760 | 1,406 | 1,348 | |
+| findOne without index, sequential | 1,591 | 1,713 | 1,651 | 1,654 | 1,542 | 1,654 | 1,470 | **1,714** | |
+| findOne with index, sequential | 8,134 | **9,613** | 9,384 | 6,701 | 8,367 | 8,758 | 4,541 | 6,787 | |
+| updateOne with index, sequential | 977 | 932 | **1,015** | 927 | 953 | 908 | 861 | 927 | |
+| find 100 docs → array | 4,314 | 4,062 | 3,436 | 3,288 | **4,384** | 4,221 | 2,316 | 2,144 | |
+| find + iterate 5000 docs | 142 | 137 | 145 | 114 | 125 | 137 | 35 | **160** | |
+| insertMany 1000 docs | 132 | 118 | **154** | 104 | 137 | 122 | 101 | 88 | |
+| aggregate `$match` + `$group` | **98** | 85 | 86 | 88 | 89 | 80 | 87 | 77 | |
+| findOne, 100 concurrent | 47,023 | 44,084 | **54,073** | 45,515 | 41,057 | 8,209 | 10,025 | 21,882 | 30,360 |
+| insertOne, 100 concurrent | 16,839 | 14,305 | **18,772** | 15,261 | 15,513 | 1,635 | 9,349 | 10,640 | 12,540 |
+
+"blocking" is async-mongo with no runtime (php-fpm style): its "concurrent" rows run one operation at a time and are there as the baseline.
+Latency (p50 / p99) for every row and the result of each round are in [results-2026-12-runtimes/](results-2026-12-runtimes/).
+
+### What the numbers say
+
+- **Concurrency: every PHP runtime is far ahead.**
+  - findOne with 100 concurrent operations: 41k–54k ops/s across the five runtimes. That is 4–5× Node.js, 1.9–2.5× Java on virtual threads, 1.4–1.8× Java on platform threads, and 5–6.6× async-mongo in blocking mode.
+  - insertOne with 100 concurrent operations: 14.3k–18.8k ops/s, against 9.3k for Node.js and 10.6k / 12.5k for Java.
+  - The I/O wait is in C, and the switch to the next coroutine or fiber is cheap in all five runtimes.
+- **The five runtimes are close.** Between rounds a row varies by up to ±20% on this machine, more than most of the gaps between runtimes.
+  - Swow had the best median on both concurrent rows; the other four are within 1.3× of it, in an order that changes from round to round.
+  - AMPHP and ReactPHP ran on their default `stream_select()` loops. The `ev` / `uv` extensions give them a faster loop.
+  - Choose the runtime for your application, not for the driver.
+- **Sequential operations: async-mongo is ahead of Node.js, level with Java.** The network round trip between containers is ~0.1 ms, so the client's own work shows.
+  - findOne with index: 6.7k–9.6k ops/s against 4.5k for Node.js and 6.8k for Java.
+  - find 100 docs: 1.4–2× Node.js and Java.
+  - find + iterate 5000 docs: Java is fastest (160), async-mongo 114–145, Node.js 35.
+  - Rows that are bound by the server (findOne without index, updateOne, aggregate) are level for everyone.
+- **A runtime costs almost nothing per operation.** Blocking mode is as fast as the runtimes on the sequential rows: the runtime only matters once operations overlap.
+- **Java: platform threads beat virtual threads again**, by 39% on findOne and 18% on insertOne.
+
+### Environment
+
+| | |
+|---|---|
+| Machine | Apple M4 (10 cores), 16 GB RAM; Docker Desktop Linux VM (aarch64, 8 CPUs, 7.7 GB) |
+| MongoDB | 7.0.50 (`mongo:7`), single-node replica set, WiredTiger cache 0.25 GB, container limit 1 GB |
+| async-mongo | 1.0.0 on PHP 8.3.37 (`php:8.3-cli`), OPcache + tracing JIT, array `typeMap` |
+| Runtimes | Swoole 6.2.7, OpenSwoole 26.11.1, Swow 2.2.0, AMPHP 3.1.3 (Revolt 1.1.0), ReactPHP (react/async 4.3.0, event-loop 1.6.0) |
+| Node.js | v22.23.5 + `mongodb` 6.22.0, `NODE_ENV=production`, `enableUtf8Validation: false` |
+| Java | OpenJDK 25.0.5 (Temurin) + `mongodb-driver-sync` 5.15.0, `-Xms768m -Xmx768m -XX:+UseParallelGC -XX:+AlwaysPreTouch` |
+| Limits | 768 MB per PHP / Node container, 1.2 GB for Java; one driver runs at a time |
+
+Each PHP run loads only its own runtime extension (Swoole, OpenSwoole and Swow conflict) and sets `async_mongo.runtime` to it.
+The Java heap is smaller than on the host (768 MB instead of 2 GB) to fit the VM; the workload needs far less.
+
+### Reproduce
+
+```sh
+ROUNDS=3 bench/docker/run.sh    # builds the images, starts MongoDB, prints the table
+docker rm -f amb-mongo && docker network rm amb-net    # clean up
+```
+
+`DRIVERS="swoole amp node"` runs a subset. `BENCH_N`, `BENCH_CONC`, `BENCH_WARMUP` and `BENCH_SETTLE` work as below.
+
+## macOS host: Swoole and AMPHP
+
+async-mongo under Swoole and AMPHP, Node.js and Java run on the Mac; MongoDB runs in Docker Desktop, so every operation crosses the VM boundary (~0.3–1.1 ms round trip).
+
 
 Operations per second (higher is better; the best of each row is **bold**):
 
@@ -36,7 +104,7 @@ Latency in milliseconds (p50 / p99, lower is better):
 
 The raw data (every row, p50 and p99) is in [results-2026-12/](results-2026-12/). The previous run (0.2.0, Swoole only) is in [results-2026-11/](results-2026-11/).
 
-## What the numbers say
+### What the numbers say (macOS host)
 
 - **Concurrency: async-mongo is fastest on reads, and ahead on writes.**
   - findOne with 100 concurrent operations: 24.2k ops/s under AMPHP and 21.9k under Swoole. That is 1.5–1.6× Node.js, about 2× Java on virtual threads and 1.2–1.3× Java on platform threads, with the lowest p99.
@@ -55,7 +123,7 @@ The raw data (every row, p50 and p99) is in [results-2026-12/](results-2026-12/)
   - Choose the runtime for your application, not for the driver.
 - **Java: virtual threads vs platform threads.** Virtual threads were 36% *slower* than a 100-thread pool for findOne (11.8k vs 18.4k ops/s), and about 11% slower for insertOne. With a connection pool of 100, virtual threads add scheduling around blocking socket I/O and do not remove the round trip.
 
-### Why sequential operations look the same
+#### Why sequential operations look the same here
 
 Measured on its own, the client-side work of async-mongo is **5–18 µs per operation**.
 - The C driver accounts for 5–7 µs: building and encoding the command, writing to the socket, reading and decoding the reply.
@@ -71,7 +139,7 @@ These are results from one machine, a laptop talking to a Docker container.
 - Sequential rows vary by about ±15% between runs.
 - Run the benchmark on your own hardware before drawing conclusions (see below).
 
-## Environment
+### Environment (macOS host)
 
 | | |
 |---|---|
@@ -103,7 +171,7 @@ Workloads (5000 operations for each sequential row):
 | aggregate | 200 runs of `$match` + `$group` with `$sum` / `$avg` |
 | concurrent | 20 000 findOne or insertOne calls by 100 coroutines, promises or threads |
 
-## Reproduce
+### Reproduce (macOS host)
 
 ```sh
 # 1. MongoDB
@@ -130,5 +198,7 @@ ROUNDS=3 ./run.sh
 
 Files:
 - `bench.php` (async-mongo), `node/bench.mjs` and `java/src/main/java/Bench.java` run the benchmarks.
+- `bench.php` takes `BENCH_RUNTIME=swoole|openswoole|swow|amp|react|blocking`.
+- `docker/run.sh` and `docker/*.Dockerfile` run the Linux container comparison.
 - `settle.php` flushes the server and waits between drivers.
 - `median.php` merges the rounds, and `compare.php` prints the table.
