@@ -153,6 +153,7 @@ PHP_MINIT_FUNCTION(async_mongo)
 
 PHP_MSHUTDOWN_FUNCTION(async_mongo)
 {
+    swm_client_persist_free();
     UNREGISTER_INI_ENTRIES();
     return SUCCESS;
 }

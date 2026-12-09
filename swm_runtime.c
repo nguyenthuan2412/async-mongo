@@ -254,6 +254,56 @@ static const char loop_glue[] =
     "    public static function reactSpawn(callable $fn, mixed ...$args): void {\n"
     "        \\React\\EventLoop\\Loop::futureTick(fn () => \\React\\Async\\async($fn)(...$args));\n"
     "    }\n"
+    "}\n"
+    "final class Parker {\n"
+    "    private bool $permit = false;\n"
+    "    private bool $armed = false;\n"
+    "    private $ch = null;\n"
+    "    private $impl = null;\n"
+    "    public function __construct(private int $kind) {\n"
+    "        if ($kind === 2) $this->ch = new \\Swoole\\Coroutine\\Channel(1);\n"
+    "        elseif ($kind === 3) $this->ch = \\class_exists(\\OpenSwoole\\Coroutine\\Channel::class) ? new \\OpenSwoole\\Coroutine\\Channel(1) : new \\Swoole\\Coroutine\\Channel(1);\n"
+    "        elseif ($kind === 4) $this->ch = new \\Swow\\Channel(1);\n"
+    "    }\n"
+    "    public function park(int $timeoutUs): bool {\n"
+    "        switch ($this->kind) {\n"
+    "            case 2: case 3:\n"
+    "                return $this->ch->pop($timeoutUs > 0 ? $timeoutUs / 1e6 : -1) === true;\n"
+    "            case 4:\n"
+    "                try { return $this->ch->pop($timeoutUs > 0 ? \\max(1, \\intdiv($timeoutUs + 999, 1000)) : -1) === true; }\n"
+    "                catch (\\Swow\\ChannelException $e) { return false; }\n"
+    "            case 5:\n"
+    "                if ($this->permit) { $this->permit = false; return true; }\n"
+    "                $s = \\Revolt\\EventLoop::getSuspension();\n"
+    "                $this->impl = $s;\n"
+    "                $this->armed = true;\n"
+    "                $t = $timeoutUs > 0 ? \\Revolt\\EventLoop::delay($timeoutUs / 1e6, function () use ($s) { if ($this->armed) { $this->armed = false; $s->resume(false); } }) : null;\n"
+    "                try { return $s->suspend() === true; }\n"
+    "                finally { $this->armed = false; $this->impl = null; if ($t !== null) \\Revolt\\EventLoop::cancel($t); }\n"
+    "            case 6:\n"
+    "                if ($this->permit) { $this->permit = false; return true; }\n"
+    "                $d = new \\React\\Promise\\Deferred();\n"
+    "                $this->impl = $d;\n"
+    "                $this->armed = true;\n"
+    "                $t = $timeoutUs > 0 ? \\React\\EventLoop\\Loop::addTimer($timeoutUs / 1e6, function () use ($d) { if ($this->armed) { $this->armed = false; $d->resolve(false); } }) : null;\n"
+    "                try { return \\React\\Async\\await($d->promise()) === true; }\n"
+    "                finally { $this->armed = false; $this->impl = null; if ($t !== null) \\React\\EventLoop\\Loop::cancelTimer($t); }\n"
+    "        }\n"
+    "        return false;\n"
+    "    }\n"
+    "    public function unpark(): void {\n"
+    "        switch ($this->kind) {\n"
+    "            case 2: case 3:\n"
+    "                if ($this->ch->isEmpty()) $this->ch->push(true);\n"
+    "                return;\n"
+    "            case 4:\n"
+    "                if ($this->ch->getLength() === 0) $this->ch->push(true);\n"
+    "                return;\n"
+    "        }\n"
+    "        if (!$this->armed) { $this->permit = true; return; }\n"
+    "        $this->armed = false;\n"
+    "        if ($this->kind === 5) $this->impl->resume(true); else $this->impl->resolve(true);\n"
+    "    }\n"
     "}\n";
 
 static zend_class_entry *loop_ce(void)
@@ -431,6 +481,67 @@ int swm_rt_wait(int kind, php_stream *stream, zend_bool write, int64_t timeout_u
     rc = zend_is_true(&ret) ? 1 : 0;
     zval_ptr_dtor(&ret);
     return rc;
+}
+
+/* ------------------------------------------------------------------ park / unpark (connection pool wait queue) */
+int swm_rt_parker_new(zval *out)
+{
+    int kind = swm_rt_current();
+    zend_class_entry *ce;
+    zval k;
+    exc_park_t st;
+    ZVAL_UNDEF(out);
+    if (kind == SWM_RT_BLOCKING) return FAILURE;
+    exc_park(&st);
+    ce = loop_ce() ? find_class(ZEND_STRL("asyncmongo\\internal\\parker")) : NULL;
+    if (ce && object_init_ex(out, ce) == SUCCESS) {
+        ZVAL_LONG(&k, kind);
+        zend_call_known_instance_method_with_1_params(ce->constructor, Z_OBJ_P(out), NULL, &k);
+    }
+    if (EG(exception)) {
+        zend_clear_exception();
+        zval_ptr_dtor(out);
+        ZVAL_UNDEF(out);
+    }
+    exc_unpark(&st);
+    return Z_TYPE_P(out) == IS_OBJECT ? SUCCESS : FAILURE;
+}
+
+int swm_rt_park(zval *parker, int64_t timeout_us)
+{
+    zval a, r;
+    int rc;
+    exc_park_t st;
+    exc_park(&st);
+    ZVAL_LONG(&a, timeout_us > 0 ? (zend_long) timeout_us : 0);
+    zend_call_method(Z_OBJ_P(parker), Z_OBJCE_P(parker), NULL, ZEND_STRL("park"), &r, 1, &a, NULL);
+    if (EG(exception)) {
+        if (exc_is_unwind()) {
+            if (st.ex) OBJ_RELEASE(st.ex);
+            zval_ptr_dtor(&r);
+            return -1;
+        }
+        /* e.g. the loop cannot suspend in this context: the caller falls back to polling */
+        zend_clear_exception();
+        rc = -2;
+    } else {
+        rc = zend_is_true(&r) ? 1 : 0;
+    }
+    zval_ptr_dtor(&r);
+    exc_unpark(&st);
+    return rc;
+}
+
+void swm_rt_unpark(zval *parker)
+{
+    zval r;
+    exc_park_t st;
+    if (Z_TYPE_P(parker) != IS_OBJECT) return;
+    exc_park(&st);
+    zend_call_method(Z_OBJ_P(parker), Z_OBJCE_P(parker), NULL, ZEND_STRL("unpark"), &r, 0, NULL, NULL);
+    zval_ptr_dtor(&r);
+    if (EG(exception)) zend_clear_exception();
+    exc_unpark(&st);
 }
 
 /* Switches the stream between blocking and non blocking mode to match the runtime. Returns the runtime. */

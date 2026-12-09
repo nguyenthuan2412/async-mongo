@@ -108,11 +108,17 @@ $client = new Client('mongodb://localhost', [
 ```
 
 Kết nối diễn ra "lười": chưa có gì được gửi đi cho tới thao tác đầu tiên. Một `Client` giữ lâu không tốn gì và dùng chung giữa các coroutine an toàn,
-nên hãy tạo một lần rồi tái sử dụng. Đừng tạo mới cho mỗi request.
+nên với worker chạy lâu (Swoole, Swow, AMPHP, ReactPHP) hãy tạo một lần rồi tái sử dụng. Với php-fpm thì tạo ở mỗi request
+cũng được: connection và topology được giữ lại trong worker process giữa các request (xem
+[PHP-FPM và các web server khác](../README.vi.md#php-fpm-và-các-web-server-khác)).
 
 | URI option hay dùng | Mặc định | Ý nghĩa |
 |---|---|---|
 | `maxPoolSize` | 100 | Số connection tối đa tới mỗi server (= số thao tác đồng thời tối đa trên mỗi server) |
+| `minPoolSize` | 0 | Số connection mỗi server được giữ sẵn ở nền (runtime coroutine / fiber) |
+| `maxConnecting` | 2 | Số connection mỗi server được mở cùng lúc |
+| `maxIdleTimeMS` | 0 (không) | Đóng connection rảnh lâu hơn mức này |
+| `waitQueueTimeoutMS` | `serverSelectionTimeoutMS` | Thời gian chờ connection khi pool đầy |
 | `serverSelectionTimeoutMS` | 30000 | Thời gian chờ tìm được server phù hợp |
 | `connectTimeoutMS` | 10000 | Timeout khi mở kết nối TCP / TLS |
 | `socketTimeoutMS` | 0 (không giới hạn) | Timeout cho mỗi lần đọc/ghi |
@@ -615,8 +621,10 @@ $server->on('request', function ($req, $res) {
 $server->start();
 ```
 
-- Tạo client trong `workerStart`, **không** tạo trước `$server->start()`. Không được dùng chung connection giữa các process đã fork.
+- Tạo client trong `workerStart`, **không** tạo trước `$server->start()`. Client tạo trước khi fork vẫn chạy được ở mọi
+  worker (mỗi worker bỏ các connection thừa hưởng rồi tự mở connection riêng), nhưng chẳng được lợi gì.
 - Tổng số connection tới MongoDB ≈ `worker_num × maxPoolSize` trên mỗi server. Hãy giữ con số này trong giới hạn connection của server.
+- Cách pool hoạt động, event và `Server::getPoolStats()`: xem [Connection pool](../README.vi.md#connection-pool).
 
 **Dùng thư viện pool bên ngoài** (ví dụ connection pool của framework): cho mỗi client trong pool đúng một connection, và để pool giới hạn số thao tác đồng thời:
 

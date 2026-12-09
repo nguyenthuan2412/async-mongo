@@ -25,7 +25,7 @@ at the same time. The runtime is detected automatically:
 | **Swow** 1.x / 2.x | Swow's stream hooks (always on) |
 | **AMPHP v3** (Revolt event loop) | non-blocking sockets + `EventLoop::onReadable/onWritable`, fiber suspension |
 | **ReactPHP** with `react/async` 4 | non-blocking sockets + `Loop::addReadStream/addWriteStream`, `React\Async\await()` |
-| none (php-fpm, CLI) | plain blocking I/O, like ext-mongodb |
+| none (php-fpm, CLI) | plain blocking I/O, like ext-mongodb; under php-fpm connections are kept across requests |
 
 The API mirrors the official PHP stack class for class. If you know `ext-mongodb` and `mongodb/mongodb`, you already know async-mongo.
 
@@ -44,6 +44,8 @@ One `async_mongo.so` is all you need. It needs no ext-mongodb, no libmongoc/libb
 - [Quick start](#quick-start)
 - [Async runtimes](#async-runtimes) — [Swoole / OpenSwoole](#swoole-and-openswoole) · [Swow](#swow) · [AMPHP](#amphp-v3-revolt) · [ReactPHP](#reactphp)
 - [Features](#features)
+- [Connection pool](#connection-pool) — [setup](#setting-it-up) · [options](#options) · [pool size](#choosing-the-pool-size) · [failures](#when-the-pool-is-full-or-a-server-fails) · [monitoring](#monitoring-the-pool)
+- [PHP-FPM and other web servers](#php-fpm-and-other-web-servers)
 - [Authentication](#authentication)
 - [Client-side field level encryption](#client-side-field-level-encryption)
 - [Configuration](#configuration)
@@ -63,7 +65,8 @@ connection handling and cursors. Sockets are PHP streams: coroutine runtimes hoo
 (AMPHP, ReactPHP) the driver switches them to non-blocking mode and waits through the loop.
 
 - **Inside a coroutine or fiber**, I/O is non-blocking and background work (server monitoring) runs as separate tasks.
-- **Without a runtime** (php-fpm, CLI scripts), it behaves like a normal synchronous driver.
+- **Without a runtime** (php-fpm, CLI scripts), it behaves like a normal synchronous driver, and under php-fpm it keeps
+  its connections from one request to the next.
 
 ## Requirements
 
@@ -306,7 +309,7 @@ Set it when both AMPHP and ReactPHP are installed and you use ReactPHP: `ini_set
 - `Manager` and `Server`: `executeCommand`, `executeRead/Write/ReadWriteCommand`, `executeQuery`, `executeBulkWrite`, `executeBulkWriteCommand` (MongoDB 8).
 - `Cursor` with `setTypeMap`, and `Session` with transactions and `withTransaction`.
 - `ReadPreference`, `ReadConcern`, `WriteConcern`, `ServerApi`, `ServerDescription`, `TopologyDescription`.
-- Monitoring with `CommandSubscriber`, `SDAMSubscriber` and every event, plus the exception hierarchy under `AsyncMongo\Driver\Exception\*`.
+- Monitoring with `CommandSubscriber`, `SDAMSubscriber`, `ConnectionPoolSubscriber` and every event, plus the exception hierarchy under `AsyncMongo\Driver\Exception\*`.
 
 **BSON (C)**
 - All BSON types (`ObjectId`, `UTCDateTime`, `Binary`, `Decimal128`, `Int64`, `Timestamp`, `Regex`, `Javascript`, `MinKey`, `MaxKey`) and `Document` / `PackedArray`.
@@ -324,6 +327,277 @@ Set it when both AMPHP and ReactPHP are installed and you use ReactPHP: `ini_set
 - Retryable reads and writes, causal consistency, snapshot sessions, `timeoutMS` (CSOT), Stable API and unacknowledged writes with `moreToCome`.
 - zlib, zstd and snappy compression, TLS, and SOCKS5 proxies.
 - Topology monitoring in background coroutines, so requests never wait for a heartbeat.
+- A [connection pool](#connection-pool) per server following the CMAP spec: `maxPoolSize`, `minPoolSize`, `maxConnecting`, `maxIdleTimeMS`, `waitQueueTimeoutMS`, a fair wait queue and pool events.
+- [Connections kept across requests](#php-fpm-and-other-web-servers) under php-fpm, Apache and `php -S`.
+
+## Connection pool
+
+async-mongo keeps a pool of open connections to each MongoDB server and reuses them from one operation to the next.
+You do not create or manage the pool yourself: it is part of the client. This section explains how to set it up for your
+environment, how to choose its size, what happens when it runs out of connections, and how to monitor it.
+
+The pool follows the MongoDB [Connection Monitoring and Pooling specification](https://github.com/mongodb/specifications/blob/master/source/connection-monitoring-and-pooling/connection-monitoring-and-pooling.md),
+which the official drivers follow too. It passes all 33 of the specification's tests.
+
+### Setting it up
+
+The rule is the same everywhere: **create one client per process and share it**. A client is safe to use from any
+number of coroutines or fibers at the same time. Each operation borrows a connection from the pool and gives it back
+when it is done.
+
+**Swoole, OpenSwoole, Swow.** Create the client when the worker starts and keep it for the worker's lifetime:
+
+```php
+$server = new Swoole\Http\Server('0.0.0.0', 9501);
+$server->set(['worker_num' => 8, 'hook_flags' => SWOOLE_HOOK_ALL]);
+
+$server->on('workerStart', function () {
+    $GLOBALS['mongo'] = new AsyncMongo\Client(getenv('MONGODB_URI'), [
+        'maxPoolSize' => 50,   // at most 50 connections per MongoDB server in this worker
+        'minPoolSize' => 5,    // keep 5 open so the first requests do not wait for a handshake
+    ]);
+});
+
+$server->on('request', function ($request, $response) {
+    $user = $GLOBALS['mongo']->app->users->findOne(['_id' => (int) $request->get['id']]);
+    $response->end(json_encode($user));
+});
+
+$server->start();
+```
+
+**AMPHP and ReactPHP.** Create the client once, before the event loop starts serving requests, and pass it to the code
+that needs it. Every fiber shares the same pool.
+
+**PHP-FPM, Apache `mod_php`.** Create the client wherever it suits you, even in every request. The connections are kept
+in the worker process between requests, see [PHP-FPM and other web servers](#php-fpm-and-other-web-servers).
+
+**Avoid:**
+
+- *A client per coroutine or per request in a long-running server.* Each new client opens its own connections and
+  discovers the topology again, which is slow and leaves connections behind.
+- *A connection pool library around the client* (such as `Swoole\ConnectionPool`). The client already is a pool. If
+  your framework requires one, give each pooled client `maxPoolSize=1`.
+- *Creating the client before `$server->start()`.* It still works (each worker drops what it inherited and opens its
+  own connections), but nothing is gained. Create it in `workerStart`.
+
+### Options
+
+Set them in the connection string (`?maxPoolSize=50`) or in the `$uriOptions` array:
+
+| Option | Default | What it does | When to change it |
+|---|---|---|---|
+| `maxPoolSize` | `100` | Maximum connections per server, counting those in use, idle and being opened. `0` means no limit. | See [Choosing the pool size](#choosing-the-pool-size). |
+| `minPoolSize` | `0` | Connections per server opened in advance and kept open. | Set a few (5–10) for latency-sensitive services, so a new worker does not pay for handshakes on its first requests. Only for coroutine and fiber runtimes. |
+| `maxIdleTimeMS` | `0` (never) | Closes connections that have been idle for longer than this. | Set it below the idle timeout of any firewall, NAT gateway or proxy between you and MongoDB (for example `60000`), so the pool never hands out a connection that was silently cut. |
+| `waitQueueTimeoutMS` | `serverSelectionTimeoutMS` (30 s) | How long an operation may wait for a free connection when the pool is full. | Lower it in web services (for example `2000`) to fail fast instead of piling up requests. |
+| `maxConnecting` | `2` | Maximum connections per server being opened at the same time. | Rarely. It protects the server from a flood of handshakes when many requests arrive at once. |
+
+`timeoutMS`, if you use it, limits the whole operation, including the time spent waiting for a connection. When it is
+set, it takes the place of `waitQueueTimeoutMS`.
+
+```php
+$client = new AsyncMongo\Client(
+    'mongodb://db1,db2,db3/?replicaSet=rs0&maxPoolSize=50&minPoolSize=5&maxIdleTimeMS=60000&waitQueueTimeoutMS=2000'
+);
+```
+
+### Choosing the pool size
+
+A connection runs one operation at a time. `maxPoolSize` is therefore the number of operations a process can run on
+one server **at the same moment**. When more operations than that are in flight, the extra ones wait in line until a
+connection is free, and they are served in the order they arrived.
+
+1. **Estimate the concurrency.** How many MongoDB operations does one worker have in flight at its busiest? A Swoole
+   worker serving 200 concurrent requests that each make one query at a time needs up to 200; most real workloads need
+   far fewer, because queries take a millisecond while requests spend most of their time elsewhere.
+2. **Check the total.** The server sees about `processes × maxPoolSize` connections (per replica set member that
+   receives traffic), plus one monitoring connection per process and server. 16 workers with `maxPoolSize=50` can open
+   up to 800 connections to the primary. Keep that well within what your server allows; MongoDB Atlas sets a connection
+   limit for each cluster tier, and every connection uses memory on the server.
+3. **Watch it in production.** If operations often wait (`waitQueue` above zero in [the pool statistics](#monitoring-the-pool))
+   while the server is not busy, raise `maxPoolSize`. If the server is overloaded, a larger pool will not help: lower
+   the concurrency instead.
+
+The default of 100 is a reasonable start for a single coroutine server. With many workers, start lower (20–50) and
+adjust from what you measure.
+
+### When the pool is full or a server fails
+
+| Situation | What you get | Retried automatically? |
+|---|---|---|
+| Every connection stayed busy for `waitQueueTimeoutMS` | `ConnectionTimeoutException`: *Timed out while checking out a connection from connection pool* | No |
+| The server became unreachable while the operation waited for a connection | `ConnectionException` | Yes, once, when retryable reads / writes apply (the default) |
+| The server failed during the operation | `ConnectionException` | Yes, once, likewise |
+| The client was closed with `close()` | `ConnectionException`: *Attempted to check out a connection from closed connection pool* | No |
+
+When a server fails, its pool is emptied right away: operations waiting for a connection are released at once rather
+than left to time out, and are retried against a healthy server (after a replica set failover, the new primary). The
+pool opens no new connections to the failed server until it answers again.
+
+```php
+use AsyncMongo\Driver\Exception\ConnectionTimeoutException;
+
+try {
+    $orders->insertOne($order);
+} catch (ConnectionTimeoutException $e) {
+    // the pool stayed full (or no suitable server was found): shed load rather than retry at once
+    http_response_code(503);
+}
+```
+
+### Monitoring the pool
+
+`getPoolStats()` returns the current state of a server's pool:
+
+```php
+foreach ($client->getManager()->getServers() as $server) {
+    printf("%s:%d %s\n", $server->getHost(), $server->getPort(), json_encode($server->getPoolStats()));
+}
+// db1:27017 {"state":"ready","generation":0,"total":12,"available":9,"pending":0,"inUse":3,"waitQueue":0,
+//            "maxPoolSize":50,"minPoolSize":5,"maxConnecting":2}
+```
+
+| Field | Meaning |
+|---|---|
+| `inUse`, `available`, `pending` | Connections running an operation, idle in the pool, and being opened. `total` is their sum. |
+| `waitQueue` | Operations waiting for a connection right now. Often above zero: the pool is too small, or the server too slow. |
+| `state` | `ready`; `paused` while the server has not been reached yet or after it failed; `closed` after `close()`. |
+| `generation` | How many times the pool was emptied because the server failed. |
+
+For metrics and logs, implement `AsyncMongo\Driver\Monitoring\ConnectionPoolSubscriber` and register it with
+`$client->addSubscriber()`. The interface has a method for each of the 11 pool events; implement the ones you need and
+leave the others empty:
+
+```php
+use AsyncMongo\Driver\Monitoring\{ConnectionPoolSubscriber, ConnectionCheckedOutEvent, ConnectionCheckOutFailedEvent};
+
+final class PoolMetrics implements ConnectionPoolSubscriber
+{
+    // an operation got a connection: how long did it wait?
+    public function connectionCheckedOut(ConnectionCheckedOutEvent $e): void
+    {
+        if ($e->getDurationMicros() > 50_000) {
+            error_log(sprintf('waited %d ms for a connection to %s:%d', $e->getDurationMicros() / 1000, $e->getHost(), $e->getPort()));
+        }
+    }
+
+    // an operation got no connection: "timeout", "connectionError" or "poolClosed"
+    public function connectionCheckOutFailed(ConnectionCheckOutFailedEvent $e): void
+    {
+        error_log("no connection to {$e->getHost()}:{$e->getPort()}: {$e->getReason()}");
+    }
+
+    public function connectionPoolCreated($e): void {}
+    public function connectionPoolReady($e): void {}
+    public function connectionPoolCleared($e): void {}
+    public function connectionPoolClosed($e): void {}
+    public function connectionCreated($e): void {}
+    public function connectionReady($e): void {}
+    public function connectionClosed($e): void {}
+    public function connectionCheckOutStarted($e): void {}
+    public function connectionCheckedIn($e): void {}
+}
+
+$client->addSubscriber(new PoolMetrics());
+```
+
+<details>
+<summary>All pool events</summary>
+
+Every event has `getHost()` and `getPort()`. The classes are in `AsyncMongo\Driver\Monitoring`.
+
+| Subscriber method | Event class | Emitted when | Other getters |
+|---|---|---|---|
+| `connectionPoolCreated` | `ConnectionPoolCreatedEvent` | the pool for a server is created | `getOptions()` |
+| `connectionPoolReady` | `ConnectionPoolReadyEvent` | the server answered and the pool accepts operations | |
+| `connectionPoolCleared` | `ConnectionPoolClearedEvent` | the server failed and the pool was emptied | `getServiceId()`, `getInterruptInUseConnections()` |
+| `connectionPoolClosed` | `ConnectionPoolClosedEvent` | the client was closed or the server left the topology | |
+| `connectionCreated` | `ConnectionCreatedEvent` | a connection starts to be opened | `getConnectionId()` |
+| `connectionReady` | `ConnectionReadyEvent` | it is connected, handshaken and authenticated | `getConnectionId()`, `getDurationMicros()` |
+| `connectionClosed` | `ConnectionClosedEvent` | a connection is closed | `getConnectionId()`, `getReason()`: `stale`, `idle`, `error` or `poolClosed` |
+| `connectionCheckOutStarted` | `ConnectionCheckOutStartedEvent` | an operation asks for a connection | |
+| `connectionCheckOutFailed` | `ConnectionCheckOutFailedEvent` | it did not get one | `getReason()`: `timeout`, `connectionError` or `poolClosed`; `getDurationMicros()` |
+| `connectionCheckedOut` | `ConnectionCheckedOutEvent` | it got one | `getConnectionId()`, `getDurationMicros()` (time spent waiting) |
+| `connectionCheckedIn` | `ConnectionCheckedInEvent` | it gave the connection back | `getConnectionId()` |
+
+</details>
+
+### How it works
+
+For those who want the details:
+
+- **One pool per server.** In a replica set, the primary and each secondary have their own pool and their own `maxPoolSize`.
+- **Fair queue.** When the pool is full, operations wait in a first-come, first-served queue. Waiting suspends only the
+  coroutine or fiber concerned; the rest of the process keeps running.
+- **Opening connections.** At most `maxConnecting` connections per server are opened at a time. An operation that
+  would open one takes a connection that another operation returns in the meantime, if one comes back first.
+- **Health checks.** A connection is not handed out if it has been idle longer than `maxIdleTimeMS`, if it failed
+  earlier, or if the server closed it while it sat idle in the pool.
+- **Failures.** The pool is "paused" until the server answers its first check, and again after the server fails. A
+  failure empties the pool: idle connections are closed, connections in use are closed when they are returned, and
+  waiting operations fail at once with a retryable error. If the server stops answering its monitor altogether,
+  operations still running on it are interrupted too. Errors from connections opened before the failure no longer
+  affect the server's state.
+- **Overload.** A connection that fails while it is being opened, as an overloaded server may cause, is labelled
+  `SystemOverloadedError` / `RetryableError`, and the pool is not emptied for it.
+- **`fork()`.** A child process does not use the connections it inherited from its parent, which still belong to the
+  parent. It closes its copies without touching the sockets and opens its own.
+- **Blocking mode** (no async runtime). A process runs one operation at a time, so each pool normally holds a single
+  connection. `minPoolSize` has no effect there, because nothing runs in the background.
+
+## PHP-FPM and other web servers
+
+PHP-FPM, Apache `mod_php` and `php -S` serve many requests, one after another, in each worker process. Without help,
+every request would start from nothing: a TCP connection, a TLS handshake, the MongoDB handshake, authentication and a
+topology scan, all before the first query. That is several round trips per request.
+
+async-mongo keeps this work in the worker process, as ext-mongodb does. **No code changes are needed.**
+
+```php
+// index.php, served by php-fpm
+$client = new AsyncMongo\Client(getenv('MONGODB_URI'));   // picks up this worker's open connections
+$user = $client->app->users->findOne(['_id' => $id]);
+```
+
+What happens:
+
+1. When a client is no longer used (its last reference goes away, or the request ends), its idle connections are set
+   aside in the worker process instead of being closed. So is what the client learned about the topology: the servers
+   and their roles.
+2. The next client created in the same worker **with the same connection string, URI options and driver options**
+   takes them over. Its first query goes out at once over an authenticated connection.
+3. Before reuse, each connection is checked: still open, and not idle longer than `maxIdleTimeMS`. Connections the
+   server closed in the meantime (for example after a restart) are dropped and replaced, without errors.
+4. Topology information is reused for up to `heartbeatFrequencyMS` (10 s by default). After that, the servers are
+   checked again, over the monitoring connection kept from earlier requests.
+
+To check that it works, run this in a few requests: the address stays the same while the worker serves them.
+
+```php
+$you = $client->getManager()->executeCommand('admin', new AsyncMongo\Driver\Command(['whatsmyuri' => 1]))->toArray()[0]->you;
+error_log("pid " . getmypid() . " uses $you");
+```
+
+Good to know:
+
+- Connections belong to one worker process. In a steady state each worker holds one monitoring connection per server
+  in the topology, plus one connection per server its requests use. With a three-member replica set and reads on the
+  primary, that is 4 per worker: 80 for 20 FPM workers.
+- `close()` (`$client->getManager()->close()`) really closes the connections; nothing is kept.
+- Clients with different credentials or options never share connections.
+- To turn it off for a client, pass the driver option `disableClientPersistence`:
+
+  ```php
+  $client = new AsyncMongo\Client($uri, [], ['disableClientPersistence' => true]);
+  ```
+
+| Environment | Connections kept between requests |
+|---|---|
+| PHP-FPM, Apache `mod_php`, `php -S`, other web SAPIs | yes |
+| CLI scripts (`php script.php`) | no: one script per process, nothing to reuse |
+| Swoole, OpenSwoole, Swow, AMPHP, ReactPHP | not needed: the process lives on, keep the client yourself |
+| `loadBalanced=true`, ZTS builds | no |
 
 ## Authentication
 
@@ -439,6 +713,8 @@ This command starts a full test environment:
 | `testsuite/tls.php` | TLS: CA and host name verification, large messages, concurrency, MONGODB-X509 |
 | `testsuite/failover.php` | Repeated primary step downs under load from 50 coroutines: no failed or duplicated operation |
 | `testsuite/bson_corpus.php` | The official [BSON corpus](https://github.com/mongodb/specifications/tree/master/source/bson-corpus) (3,800+ checks) |
+| `testsuite/cmap.php` | The official [connection pool spec tests](https://github.com/mongodb/specifications/tree/master/source/connection-monitoring-and-pooling/tests/cmap-format) (all 33, failPoint tests included) |
+| `testsuite/persistence.php` | Connections kept across requests: a `php -S` server, reuse, `disableClientPersistence`, `close()` |
 | `testsuite/uri_spec.php` | The official [connection string tests](https://github.com/mongodb/specifications/tree/master/source/connection-string), including credential disclosure |
 | `testsuite/runtimes.php` | The same scenarios under Swoole, OpenSwoole, Swow, AMPHP, ReactPHP and blocking mode: overlapping queries, a timer that keeps ticking, timeouts, pool sharing, cursors, TLS |
 | `testsuite/fuzz_bson.php` | Mutation fuzzer for the BSON and Extended JSON decoders |

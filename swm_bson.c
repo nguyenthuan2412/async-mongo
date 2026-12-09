@@ -167,6 +167,7 @@ void swm_error_init(swm_error *e)
     e->msg = NULL;
     ZVAL_UNDEF(&e->reply);
     ZVAL_UNDEF(&e->labels);
+    e->flags = 0;
 }
 
 void swm_error_clear(swm_error *e)

@@ -7,7 +7,7 @@ uname -m
 rt=$(php-sanitize -r 'foreach (["swoole", "openswoole", "swow"] as $e) if (extension_loaded($e)) { echo $e; exit; } echo "none";' 2>/dev/null)
 echo "coroutine runtime: $rt"
 if [ "$rt" = swoole ]; then
-  suites="run features leak compression security tls failover bson_corpus uri_spec fuzz_bson"
+  suites="run features leak compression security tls failover bson_corpus uri_spec fuzz_bson persistence"
 else
   suites="bson_corpus uri_spec"   # the other suites drive concurrency through Swoole
 fi
@@ -16,6 +16,11 @@ for t in $suites; do
   echo "== testsuite/$t.php"
   php-sanitize "testsuite/$t.php"
 done
+# CMAP spec tests (failPoint tests need enableTestCommands: mongo-rs8)
+if [ "$rt" = swoole ]; then
+  echo "== testsuite/cmap.php"
+  SWM_CMAP_URI="mongodb://mongo-rs8:27017/?directConnection=true" php-sanitize testsuite/cmap.php
+fi
 # the same scenarios under every runtime available in this image
 for r in $rt amp react blocking; do
   [ "$r" = none ] && continue

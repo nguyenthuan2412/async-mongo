@@ -33,7 +33,7 @@
 #include "ext/json/php_json.h"
 #include "ext/date/php_date.h"
 
-#define PHP_ASYNC_MONGO_VERSION "1.0.0"
+#define PHP_ASYNC_MONGO_VERSION "1.1.0"
 #define SWM_DRIVER_NAME "async-mongo"
 
 extern zend_module_entry async_mongo_module_entry;
@@ -125,7 +125,14 @@ typedef struct {
     zend_string *msg;
     zval reply;  /* server reply (array) or UNDEF */
     zval labels; /* array of strings or UNDEF */
+    int flags;   /* SWM_ERRF_* */
 } swm_error;
+
+/* swm_error.flags */
+#define SWM_ERRF_POOL_CLEARED 1 /* the pool was cleared during check out / the connection was interrupted: retryable,
+                                  * but must not change the server description (CMAP PoolClearedError) */
+#define SWM_ERRF_POOL         2 /* the pool itself failed the check out (wait queue timeout, closed): no SDAM update */
+#define SWM_ERRF_HANDSHAKE    4 /* failed while establishing a new connection (connect, TLS, hello, auth) */
 
 void swm_error_init(swm_error *e);
 void swm_error_clear(swm_error *e);
@@ -311,6 +318,7 @@ void swm_client_uri_info(swm_client *c, zval *out);
 zend_string *swm_client_redacted_uri(swm_client *c);
 void swm_client_close(swm_client *c);
 void swm_client_close_all(void);
+void swm_client_persist_free(void); /* MSHUTDOWN: drop the connections / topologies kept across requests */
 
 /* reply: decoded internal array. raw (optional): the reply document bytes */
 int swm_execute(swm_client *c, zend_string *db, zval *cmd, swm_exec_opts *o, zval *reply, zend_string **raw,
@@ -325,7 +333,9 @@ void swm_client_rinit(void);
 PHP_FUNCTION(swm_monitoring_add_subscriber);
 PHP_FUNCTION(swm_monitoring_remove_subscriber);
 void swm_client_remove_subscriber(swm_client *c, zval *sub);
-void swm_client_task(zend_long id, zend_string *address);
+void swm_client_task(zend_long id, zend_string *address, zend_long kind);
+int swm_client_pool_stats(swm_client *c, zend_string *address, zval *out);
+void swm_client_pool_test(swm_client *c, zend_string *op, zval *arg, zval *ret, swm_error *err);
 void swm_conn_unpin(swm_client *c, void *conn, zend_bool close);
 zend_bool swm_client_load_balanced(swm_client *c);
 zend_bool swm_client_can_io(swm_client *c);
@@ -365,6 +375,11 @@ void swm_new_topology_description(zval *out, const char *type, zval *servers);
  *       6 topologyChanged 7 topologyOpening 8 topologyClosed */
 void swm_new_sdam_event(zval *out, int kind, zend_string *host, zend_long port, zval *topology_id, zval *new_desc, zval *prev_desc,
                         int64_t duration_us, zval *reply, swm_error *err);
+extern zend_class_entry *swm_ce_ConnectionPoolSubscriber;
+/* CMAP events. kind: 0 poolCreated 1 poolReady 2 poolCleared 3 poolClosed 4 connectionCreated 5 connectionReady
+ *       6 connectionClosed 7 connectionCheckOutStarted 8 connectionCheckOutFailed 9 connectionCheckedOut 10 connectionCheckedIn */
+void swm_new_cmap_event(zval *out, int kind, zend_string *host, zend_long port, zend_long conn_id, int64_t duration_us,
+                        const char *reason, zval *options, zval *service_id, zend_bool interrupt);
 void swm_driver_minit(void);
 
 /* ----------------------------------------------------------------- helpers */
@@ -386,6 +401,12 @@ int swm_rt_current(void);
 zend_bool swm_rt_polling(int kind);
 int swm_rt_spawn(const char *fn, uint32_t argc, zval *argv);
 int swm_rt_wait(int kind, php_stream *stream, zend_bool write, int64_t timeout_us);
+/* Wake-up handles for the current runtime: a binary semaphore. new: FAILURE when the runtime cannot park (blocking
+ * mode, or no glue). park: 1 woken, 0 timed out (timeout_us <= 0: no timeout), -1 error (the task is being destroyed).
+ * unpark: sets the permit, waking the parked task if any. */
+int swm_rt_parker_new(zval *out);
+int swm_rt_park(zval *parker, int64_t timeout_us);
+void swm_rt_unpark(zval *parker);
 int swm_io_prepare(php_stream *stream, zend_bool *nonblock);
 ssize_t swm_io_read(php_stream *stream, zend_bool *nonblock, char *buf, size_t len, int64_t timeout_us);
 ssize_t swm_io_write(php_stream *stream, zend_bool *nonblock, const char *buf, size_t len, int64_t timeout_us);

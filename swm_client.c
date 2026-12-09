@@ -14,6 +14,9 @@
 #include <netinet/tcp.h>
 #include "ext/standard/base64.h"
 #include "ext/standard/url.h"
+#include "ext/standard/php_var.h"
+#include "ext/standard/md5.h"
+#include "SAPI.h"
 #include <zlib.h>
 #ifdef SWM_HAVE_GSSAPI
 # ifdef SWM_GSSAPI_APPLE
@@ -29,6 +32,8 @@
 #endif
 #include <sys/time.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/socket.h>
 
 #if PHP_VERSION_ID >= 80200
 #include "ext/random/php_random.h"
@@ -94,7 +99,37 @@ typedef struct _swm_conn {
     zend_bool timed_out;         /* the last failed read / write timed out */
     zend_long server_conn_id;    /* hello "connectionId" (0 = unknown) */
     zval service_id;             /* hello "serviceId" (load balanced), UNDEF otherwise */
+    /* connection pool (CMAP) */
+    zend_long id;                /* pool connection id, from 1 per pool; 0 for monitoring connections */
+    struct _swm_conn *lnext, *lprev; /* the server's list of established pool connections */
+    zend_bool listed;
+    zend_bool available;         /* in the server's idle stack */
+    zend_bool interrupted;       /* its socket was shut down by a pool clear (interruptInUseConnections) */
+    zend_bool abandon;           /* inherited through fork(): close without touching the peer */
+    zend_string *persist_id;     /* persistent stream id (kept across requests), NULL otherwise */
 } swm_conn;
+
+/* a connection being established (CMAP "pending"): counted in total, not yet usable */
+typedef struct _swm_pending {
+    struct _swm_pending *next, *prev;
+    zend_long id;
+    uint64_t generation;
+    int64_t created;
+    swm_conn *conn;              /* set by conn_open() once the socket exists */
+    zend_bool interrupted;
+} swm_pending;
+
+/* a task waiting in a pool's wait queue; lives on the waiting task's own stack */
+typedef struct _swm_waiter {
+    struct _swm_waiter *next, *prev;
+    zval parker;                 /* runtime wake-up handle, created on the first wait */
+    zend_bool permit;            /* woken before the handle existed */
+    zend_bool cleared;           /* the pool was cleared or closed while waiting */
+} swm_waiter;
+
+#define POOL_PAUSED 0
+#define POOL_READY  1
+#define POOL_CLOSED 2
 
 struct _swm_server {
     uint32_t refcount;
@@ -120,9 +155,20 @@ struct _swm_server {
     swm_conn **idle;
     int idle_count;
     int idle_cap;
-    int total;
+    int total;            /* pending + available + in use */
     uint64_t generation;
     swm_conn *monitor;
+    /* connection pool (CMAP) */
+    int pool_state;       /* POOL_PAUSED until the first successful check */
+    zend_bool pool_announced; /* PoolCreatedEvent published */
+    int pending;
+    zend_long next_conn_id;
+    swm_waiter *wq_head, *wq_tail;
+    int wq_len;
+    swm_conn *conns;      /* established pool connections */
+    swm_pending *pend;    /* connections being established */
+    int populating;       /* minPoolSize tasks spawned, not started yet */
+    int pending_populate; /* minPoolSize connections being established: available soon, nobody waits for them yet */
 };
 
 struct _swm_client {
@@ -162,6 +208,13 @@ struct _swm_client {
     int64_t max_idle;
     int64_t wait_queue_timeout;
     zend_long max_pool;
+    zend_long min_pool;
+    zend_long max_connecting;
+    zend_long bg_interval;      /* < 0: no background pool population (CMAP spec tests) */
+    pid_t pid;                  /* process that owns the connections (fork detection) */
+    HashTable *test_conns;      /* CMAP spec test runner: checked out connections by id */
+    swm_server *test_server;    /* CMAP spec test runner: stand-alone pool */
+    zend_string *persist_key;   /* connections and topology kept across requests under this key (NULL: not) */
     zend_bool retry_writes;
     zend_bool retry_reads;
     zend_bool tls;
@@ -436,6 +489,24 @@ static int parse_query(swm_client *c, const char *q, size_t len)
     return SUCCESS;
 }
 
+static zend_bool g_shutting_down = 0; /* module / request shutdown: no events, no I/O */
+static const zend_long state_change_codes[] = {10107, 13435, 13436, 11600, 11602, 189, 91, 10058, 0};
+static zend_bool code_in(zend_long code, const zend_long *list)
+{
+    for (int i = 0; list[i]; i++) if (list[i] == code) return 1;
+    return 0;
+}
+
+static void pool_clear(swm_client *c, swm_server *s, zend_bool interrupt);
+static void pool_ready(swm_client *c, swm_server *s);
+static void pool_close(swm_client *c, swm_server *s);
+static void pool_test_free(swm_client *c);
+static void check_fork(swm_client *c);
+static void pool_populate_one(swm_client *c, swm_server *s);
+static zend_string *persist_stream_id(swm_client *c, swm_server *s);
+static void persist_adopt(swm_client *c, swm_server *s);
+static swm_conn *persist_take_monitor(swm_client *c, swm_server *s);
+
 static swm_server *server_new(zend_string *host, int port, zend_bool is_unix)
 {
     swm_server *s = ecalloc(1, sizeof(*s));
@@ -462,15 +533,6 @@ static swm_server *server_new(zend_string *host, int port, zend_bool is_unix)
 }
 
 static void conn_close(swm_conn *conn);
-
-static void server_clear_pool(swm_server *s)
-{
-    s->generation++;
-    while (s->idle_count > 0) {
-        conn_close(s->idle[--s->idle_count]);
-        s->total--;
-    }
-}
 
 static void server_addref(swm_server *s) { s->refcount++; }
 
@@ -695,6 +757,24 @@ static int interpret_options(swm_client *c, zend_bool srv, swm_error *err)
     c->wait_queue_timeout = opt_long(c, "waitqueuetimeoutms", 0) * 1000;
     if (c->wait_queue_timeout <= 0) c->wait_queue_timeout = c->sst;
     c->max_pool = opt_long(c, "maxpoolsize", 100);
+    c->min_pool = opt_long(c, "minpoolsize", 0);
+    c->max_connecting = opt_long(c, "maxconnecting", 2);
+    if (c->max_pool < 0) {
+        swm_error_set(err, SWM_ERR_ARG, 0, "maxPoolSize must be greater than or equal to 0");
+        return FAILURE;
+    }
+    if (c->min_pool < 0) {
+        swm_error_set(err, SWM_ERR_ARG, 0, "minPoolSize must be greater than or equal to 0");
+        return FAILURE;
+    }
+    if (c->max_pool > 0 && c->min_pool > c->max_pool) {
+        swm_error_set(err, SWM_ERR_ARG, 0, "minPoolSize (%ld) must not be greater than maxPoolSize (%ld)", (long) c->min_pool, (long) c->max_pool);
+        return FAILURE;
+    }
+    if (c->max_connecting <= 0) {
+        swm_error_set(err, SWM_ERR_ARG, 0, "maxConnecting must be greater than 0");
+        return FAILURE;
+    }
     c->timeout = opt_long(c, "timeoutms", 0) * 1000;
     c->retry_writes = opt_bool(c, "retrywrites", 1);
     c->retry_reads = opt_bool(c, "retryreads", 1);
@@ -1045,12 +1125,32 @@ static int32_t next_request_id(void)
     return id;
 }
 
+static php_socket_t conn_fd(swm_conn *conn)
+{
+    php_socket_t fd = -1;
+    if (!conn->stream || php_stream_cast(conn->stream, PHP_STREAM_AS_SOCKETD, (void **) &fd, 0) != SUCCESS) return -1;
+    return fd;
+}
+
+/* A connection inherited through fork() shares its socket with the parent: point the child's descriptor at
+ * /dev/null first, so closing it (TLS close_notify included) cannot reach the peer. */
+static void conn_abandon_fd(swm_conn *conn)
+{
+    php_socket_t fd = conn_fd(conn);
+    if (fd >= 0) {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) { (void) dup2(devnull, fd); close(devnull); }
+    }
+}
+
 static void conn_close(swm_conn *conn)
 {
+    if (conn->abandon && conn->stream) conn_abandon_fd(conn);
     if (conn->stream) {
-        php_stream_close(conn->stream);
+        if (conn->persist_id) php_stream_pclose(conn->stream); else php_stream_close(conn->stream);
         conn->stream = NULL;
     }
+    if (conn->persist_id) zend_string_release(conn->persist_id);
     if (conn->server) server_release(conn->server);
     zval_ptr_dtor(&conn->service_id);
     efree(conn);
@@ -1070,7 +1170,11 @@ static void io_error(swm_conn *conn, const char *what, swm_error *err)
     /* hooked streams (Swoole) report the timeout only in the stream metadata, and their timer can fire a little
      * before our deadline: remember it so a timeoutMS deadline is reported as such */
     if (timed_out) conn->timed_out = 1;
-    if (conn->timed_out) {
+    if (conn->interrupted) {
+        /* the pool was cleared with interruptInUseConnections (the server monitor timed out): retryable */
+        swm_error_set(err, SWM_ERR_NETWORK, 0, "Connection to %s interrupted due to server monitor timeout", ZSTR_VAL(conn->server->address));
+        err->flags |= SWM_ERRF_POOL_CLEARED;
+    } else if (conn->timed_out) {
         swm_error_set(err, SWM_ERR_TIMEOUT, 0, "Socket timed out while %s %s", what, ZSTR_VAL(conn->server->address));
     } else {
         swm_error_set(err, SWM_ERR_NETWORK, 0, "Connection to %s closed while %s", ZSTR_VAL(conn->server->address), what);
@@ -2470,7 +2574,26 @@ static php_stream_context *conn_tls_ctx(swm_client *c, swm_server *s, zend_bool 
     return ctx;
 }
 
-static swm_conn *conn_open(swm_client *c, swm_server *s, zend_bool do_auth, zval *hello_out, swm_error *err)
+/* Backpressure (CMAP): network errors and timeouts while connecting or during the hello may mean the server is
+ * overloaded. They get the SystemOverloadedError / RetryableError labels, which tell SDAM not to clear the pool.
+ * Errors that cannot come from overload (DNS, certificate / host name checks, SOCKS5) do not. */
+static void add_backpressure_labels(swm_error *err)
+{
+    if (err->kind != SWM_ERR_NETWORK && err->kind != SWM_ERR_TIMEOUT) return;
+    if (err->msg) {
+        const char *m = ZSTR_VAL(err->msg);
+        if (strstr(m, "getaddrinfo") || strstr(m, "not known") || strstr(m, "nodename nor servname") || strstr(m, "No address")
+            || strstr(m, "certificate") || strstr(m, "verify") || strstr(m, "host name") || strstr(m, "hostname")
+            || strstr(m, "Peer") || strstr(m, "SOCKS5") || strstr(m, "TLS requires")) return;
+    }
+    if (!swm_error_has_label(err, "SystemOverloadedError")) swm_error_add_label(err, "SystemOverloadedError");
+    if (!swm_error_has_label(err, "RetryableError")) swm_error_add_label(err, "RetryableError");
+}
+
+/* Opens and sets up a connection: TCP / TLS, hello, compression, authentication. slot: the pool's pending entry
+ * (NULL for monitoring connections): the connection is published there as soon as its socket exists, so a pool
+ * clear can interrupt it. */
+static swm_conn *conn_open(swm_client *c, swm_server *s, zend_bool do_auth, zval *hello_out, swm_pending *slot, swm_error *err)
 {
     zend_string *target, *errstr = NULL;
     int errcode = 0;
@@ -2480,6 +2603,7 @@ static swm_conn *conn_open(swm_client *c, swm_server *s, zend_bool do_auth, zval
     zval cmd, reply;
     int kind = swm_rt_current();
     zend_bool polling_connect = swm_rt_polling_connect(kind);
+    zend_string *persist_id = NULL;
 
     zend_string *proxy = s->is_unix ? NULL : opt_str(c, "proxyhost");
     zend_bool proxy_used = proxy != NULL;
@@ -2512,8 +2636,10 @@ static swm_conn *conn_open(swm_client *c, swm_server *s, zend_bool do_auth, zval
             swm_quiet q;
             zend_string *why;
             swm_quiet_begin(&q);
-            stream = php_stream_xport_create(ZSTR_VAL(target), ZSTR_LEN(target), 0,
-                                             STREAM_XPORT_CLIENT | STREAM_XPORT_CONNECT, NULL, &tv, ctx, &errstr, &errcode);
+            if (!persist_id) persist_id = persist_stream_id(c, s);
+            stream = php_stream_xport_create(ZSTR_VAL(target), ZSTR_LEN(target), 0, STREAM_XPORT_CLIENT | STREAM_XPORT_CONNECT,
+                                             persist_id ? ZSTR_VAL(persist_id) : NULL, &tv, ctx, &errstr, &errcode);
+            if (!stream && persist_id) { zend_string_release(persist_id); persist_id = NULL; }
             why = swm_quiet_end(&q);
             if (!stream && why && (!errstr || !zend_string_equals(errstr, why))) {
                 /* TLS: the stream layer only says "Failed to enable crypto"; the OpenSSL reason was the warning */
@@ -2537,6 +2663,7 @@ static swm_conn *conn_open(swm_client *c, swm_server *s, zend_bool do_auth, zval
         swm_error_set(err, SWM_ERR_NETWORK, errcode, "Failed to connect to %s: %s", ZSTR_VAL(s->address),
                       errstr ? ZSTR_VAL(errstr) : "unknown error");
         if (errstr) zend_string_release(errstr);
+        if (slot) add_backpressure_labels(err);
         return NULL;
     }
     if (errstr) zend_string_release(errstr);
@@ -2551,33 +2678,44 @@ static swm_conn *conn_open(swm_client *c, swm_server *s, zend_bool do_auth, zval
 
     conn = ecalloc(1, sizeof(*conn));
     conn->stream = stream;
+    conn->persist_id = persist_id;
     conn->nonblock = polling_connect; /* the actual socket mode; swm_io_prepare() switches it for the runtime in use */
     conn_set_timeout(conn, c->socket_timeout);
     conn->server = s;
     server_addref(s);
     conn->generation = s->generation;
     conn->last_used = swm_now_us();
+#define CONN_FAIL() do { if (slot) slot->conn = NULL; conn_close(conn); } while (0)
+    if (slot) {
+        slot->conn = conn;
+        if (slot->interrupted) {
+            CONN_FAIL();
+            swm_error_set(err, SWM_ERR_NETWORK, 0, "Connection to %s interrupted due to server monitor timeout", ZSTR_VAL(s->address));
+            err->flags |= SWM_ERRF_POOL_CLEARED;
+            return NULL;
+        }
+    }
 
     if (!s->is_unix && opt(c, "proxyhost") && socks5_connect(c, conn, s, err) == FAILURE) {
-        conn_close(conn);
+        CONN_FAIL();
         return NULL;
     }
 
     build_hello(c, &cmd, 0, 1, do_auth);
-    if (conn_command(c, conn, "admin", &cmd, NULL, &reply, NULL, 0, err) == FAILURE) goto fail_cmd;
+    if (conn_command(c, conn, "admin", &cmd, NULL, &reply, NULL, 0, err) == FAILURE) goto fail_hello;
     if (!c->api_version && !reply_ok(&reply) && zv_long(hfind(&reply, "code"), 0) == 59) {
         /* pre 4.4.2 server: no "hello" command */
         zval_ptr_dtor(&cmd);
         zval_ptr_dtor(&reply);
         conn->legacy_hello = 1;
         build_hello(c, &cmd, 1, 1, do_auth);
-        if (conn_command(c, conn, "admin", &cmd, NULL, &reply, NULL, 0, err) == FAILURE) goto fail_cmd;
+        if (conn_command(c, conn, "admin", &cmd, NULL, &reply, NULL, 0, err) == FAILURE) goto fail_hello;
     }
     zval_ptr_dtor(&cmd);
     if (!reply_ok(&reply)) {
         error_from_reply(err, &reply);
         zval_ptr_dtor(&reply);
-        conn_close(conn);
+        CONN_FAIL();
         return NULL;
     }
     conn->server_conn_id = zv_long(hfind(&reply, "connectionId"), 0);
@@ -2585,7 +2723,7 @@ static swm_conn *conn_open(swm_client *c, swm_server *s, zend_bool do_auth, zval
     if (c->load_balanced) {
         if (!hfind(&reply, "serviceId")) {
             zval_ptr_dtor(&reply);
-            conn_close(conn);
+            CONN_FAIL();
             swm_error_set(err, SWM_ERR_NETWORK, 0, "Driver attempted to initialize in load balancing mode, but the server does not support this mode");
             return NULL;
         }
@@ -2613,16 +2751,24 @@ static swm_conn *conn_open(swm_client *c, swm_server *s, zend_bool do_auth, zval
         zval *arb = hfind(&reply, "arbiterOnly");
         if (!(arb && zend_is_true(arb)) && authenticate(c, conn, &reply, err) == FAILURE) {
             zval_ptr_dtor(&reply);
-            conn_close(conn);
+            CONN_FAIL();
             return NULL;
         }
     }
     if (hello_out) ZVAL_COPY_VALUE(hello_out, &reply); else zval_ptr_dtor(&reply);
+    if (slot) slot->conn = NULL;
     return conn;
-fail_cmd:
+fail_hello:
     zval_ptr_dtor(&cmd);
-    conn_close(conn);
+    if (slot && conn->interrupted) {
+        swm_error_set(err, SWM_ERR_NETWORK, 0, "Connection to %s interrupted due to server monitor timeout", ZSTR_VAL(s->address));
+        err->flags |= SWM_ERRF_POOL_CLEARED;
+    } else if (slot) {
+        add_backpressure_labels(err);
+    }
+    CONN_FAIL();
     return NULL;
+#undef CONN_FAIL
 }
 
 /* ============================================================ subscribers */
@@ -2728,14 +2874,15 @@ static zend_string *topology_signature(swm_client *c)
     return sig.s;
 }
 
-static void server_set_unknown(swm_client *c, swm_server *s, const char *msg, zend_bool clear_pool)
+/* clear_pool: 0 keep the pool, 1 clear it, 2 clear it and interrupt the connections in use */
+static void server_set_unknown(swm_client *c, swm_server *s, const char *msg, int clear_pool)
 {
     s->type = SRV_UNKNOWN;
     if (s->error) zend_string_release(s->error);
     s->error = msg ? zend_string_init(msg, strlen(msg), 0) : NULL;
     s->last_update = swm_now_us();
     c->last_scan = 0; /* force a rescan before the next selection */
-    if (clear_pool) server_clear_pool(s);
+    if (clear_pool) pool_clear(c, s, clear_pool == 2);
 }
 
 static void collect_hosts(zval *reply, const char *key, zval *out)
@@ -2797,6 +2944,10 @@ static void server_update(swm_client *c, swm_server *s, zval *reply, int64_t rtt
     collect_hosts(reply, "arbiters", &s->hosts);
     if (s->error) { zend_string_release(s->error); s->error = NULL; }
     s->last_update = swm_now_us();
+    /* SDAM "Connection Pool Management": a successful check marks the pool of a data bearing server ready */
+    if (c->direct || s->type == SRV_STANDALONE || s->type == SRV_MONGOS || s->type == SRV_RS_PRIMARY || s->type == SRV_RS_SECONDARY) {
+        pool_ready(c, s);
+    }
 }
 
 static void server_check(swm_client *c, swm_server *s)
@@ -2810,6 +2961,8 @@ static void server_check(swm_client *c, swm_server *s)
     swm_error_init(&err);
     ZVAL_UNDEF(&reply);
     ZVAL_UNDEF(&prev);
+    check_fork(c);
+    if (!s->monitor) s->monitor = persist_take_monitor(c, s);
     if (sdam) {
         zval ev;
         server_desc(s, &prev);
@@ -2833,7 +2986,7 @@ static void server_check(swm_client *c, swm_server *s)
         }
     }
     if (ok == FAILURE) {
-        swm_conn *m = conn_open(c, s, 0, &reply, &err);
+        swm_conn *m = conn_open(c, s, 0, &reply, NULL, &err);
         if (m) {
             if (s->monitor) conn_close(s->monitor);
             s->monitor = m;
@@ -2850,7 +3003,8 @@ static void server_check(swm_client *c, swm_server *s)
     if (ok == SUCCESS) {
         server_update(c, s, &reply, swm_now_us() - t0);
     } else {
-        server_set_unknown(c, s, err.msg ? ZSTR_VAL(err.msg) : "unknown error", 1);
+        /* Server Monitoring spec: a check that timed out also interrupts the connections in use */
+        server_set_unknown(c, s, err.msg ? ZSTR_VAL(err.msg) : "unknown error", err.kind == SWM_ERR_TIMEOUT ? 2 : 1);
     }
     if (sdam && (prev_type != s->type)) {
         zval ev, now;
@@ -2914,8 +3068,11 @@ static void update_topology_type(swm_client *c)
     /* compact removed servers */
     for (int i = 0; i < c->nservers; i++) {
         if (c->servers[i]->removed) {
-            if (has_sdam(c)) emit_server_event(c, 2, "serverclosed", c->servers[i]);
-            server_release(c->servers[i]);
+            swm_server *gone = c->servers[i];
+            if (has_sdam(c)) emit_server_event(c, 2, "serverclosed", gone);
+            pool_close(c, gone);
+            if (gone->monitor) { conn_close(gone->monitor); gone->monitor = NULL; }
+            server_release(gone);
             continue;
         }
         c->servers[j++] = c->servers[i];
@@ -2947,15 +3104,22 @@ static swm_client *client_by_id(zend_long id);
 
 /* Runs AsyncMongo\Driver\Manager::__swmTask(id, address) concurrently (coroutine / fiber, see swm_runtime.c).
  * address == NULL means "background topology refresh". */
-static int spawn_task(swm_client *c, zend_string *address)
+static int spawn_task_kind(swm_client *c, zend_string *address, zend_long kind)
 {
-    zval args[2];
+    zval args[3];
     int rc;
     ZVAL_LONG(&args[0], c->id);
     if (address) ZVAL_STR_COPY(&args[1], address); else ZVAL_EMPTY_STRING(&args[1]);
-    rc = swm_rt_spawn("AsyncMongo\\Driver\\Manager::__swmTask", 2, args);
+    ZVAL_LONG(&args[2], kind);
+    rc = swm_rt_spawn("AsyncMongo\\Driver\\Manager::__swmTask", 3, args);
     zval_ptr_dtor(&args[1]);
     return rc;
+}
+
+/* kind 0: server check (address) or topology refresh (NULL); kind 1: minPoolSize population for address */
+static int spawn_task(swm_client *c, zend_string *address)
+{
+    return spawn_task_kind(c, address, 0);
 }
 
 static void topology_scan(swm_client *c)
@@ -2977,6 +3141,7 @@ static void topology_scan(swm_client *c)
                 c->servers[i]->last_update = swm_now_us();
                 if (c->servers[i]->error) { zend_string_release(c->servers[i]->error); c->servers[i]->error = NULL; }
             }
+            pool_ready(c, c->servers[i]); /* load balancer: no monitoring, the pool is ready from the start */
         }
         c->topo = TOPO_LOAD_BALANCED;
         c->last_scan = swm_now_us();
@@ -3049,12 +3214,20 @@ static void topology_scan(swm_client *c)
 }
 
 /* entry point of coroutines spawned by spawn_task() */
-void swm_client_task(zend_long id, zend_string *address)
+void swm_client_task(zend_long id, zend_string *address, zend_long kind)
 {
     swm_client *c = client_by_id(id);
     if (!c) return;
     swm_client_addref(c);
-    if (!address || ZSTR_LEN(address) == 0) {
+    if (kind == 1) {
+        swm_server *s = c->test_server && address && zend_string_equals(c->test_server->address, address)
+                        ? c->test_server : (address ? find_server(c, address) : NULL);
+        if (s) {
+            server_addref(s);
+            pool_populate_one(c, s);
+            server_release(s);
+        }
+    } else if (!address || ZSTR_LEN(address) == 0) {
         if (!c->closed) topology_scan(c);
         c->bg_scan = 0;
     } else {
@@ -3249,58 +3422,895 @@ static swm_server *select_server(swm_client *c, readpref *rp, zend_bool write, z
 }
 
 /* =================================================================== pool */
+/* Connection pool following the CMAP spec (connection-monitoring-and-pooling): per server a pool that is "paused"
+ * until the server's first successful check, "ready" afterwards and "paused" again when cleared; a fair FIFO wait
+ * queue; at most maxPoolSize connections (pending + available + in use) of which at most maxConnecting are being
+ * established at once; minPoolSize kept by background tasks; a generation that makes every older connection stale
+ * on clear; optional interruption of in use connections; the 11 CMAP monitoring events.
+ * Everything runs on one thread: the "threads" are coroutines / fibers, which only switch inside I/O, sleeps and
+ * swm_rt_park(), so the pool state needs no locks; a waiting checkout parks on a runtime handle (Channel / Suspension /
+ * Deferred) and is woken by whoever frees what it waits for. */
+
+#define CMAP_POOL_CREATED 0
+#define CMAP_POOL_READY 1
+#define CMAP_POOL_CLEARED 2
+#define CMAP_POOL_CLOSED 3
+#define CMAP_CONN_CREATED 4
+#define CMAP_CONN_READY 5
+#define CMAP_CONN_CLOSED 6
+#define CMAP_CHECKOUT_STARTED 7
+#define CMAP_CHECKOUT_FAILED 8
+#define CMAP_CHECKED_OUT 9
+#define CMAP_CHECKED_IN 10
+
+static const char *cmap_methods[] = {"connectionpoolcreated", "connectionpoolready", "connectionpoolcleared", "connectionpoolclosed", "connectioncreated",
+    "connectionready", "connectionclosed", "connectioncheckoutstarted", "connectioncheckoutfailed",
+    "connectioncheckedout", "connectioncheckedin"};
+
+static zend_bool sub_list_has(zval *list, zend_class_entry *ce)
+{
+    zval *v;
+    if (Z_TYPE_P(list) != IS_ARRAY) return 0;
+    ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(list), v) {
+        if (Z_TYPE_P(v) == IS_OBJECT && instanceof_function(Z_OBJCE_P(v), ce)) return 1;
+    } ZEND_HASH_FOREACH_END();
+    return 0;
+}
+
+/* a ConnectionPoolSubscriber is registered (globally or on this client) */
+static zend_bool has_cmap(swm_client *c)
+{
+    if (g_shutting_down || !has_subscribers(c)) return 0;
+    return sub_list_has(&c->subscribers, swm_ce_ConnectionPoolSubscriber) || sub_list_has(&g_global_subs, swm_ce_ConnectionPoolSubscriber);
+}
+
+static void cmap_emit_full(swm_client *c, swm_server *s, int kind, zend_long conn_id, int64_t duration, const char *reason,
+                           zval *service_id, zend_bool interrupt)
+{
+    zval ev, subs, *sub, options;
+    const char *method = cmap_methods[kind];
+    if (!has_cmap(c)) return;
+    ZVAL_UNDEF(&options);
+    if (kind == CMAP_POOL_CREATED) {
+        array_init(&options);
+        add_assoc_long(&options, "maxPoolSize", c->max_pool);
+        add_assoc_long(&options, "minPoolSize", c->min_pool);
+        add_assoc_long(&options, "maxConnecting", c->max_connecting);
+        add_assoc_long(&options, "maxIdleTimeMS", (zend_long) (c->max_idle / 1000));
+        add_assoc_long(&options, "waitQueueTimeoutMS", (zend_long) (c->wait_queue_timeout / 1000));
+    }
+    swm_new_cmap_event(&ev, kind, s->host, s->is_unix ? 0 : s->port, conn_id, duration, reason,
+                       Z_TYPE(options) == IS_UNDEF ? NULL : &options, service_id, interrupt);
+    zval_ptr_dtor(&options);
+    collect_subscribers(c, &subs);
+    ZEND_HASH_FOREACH_VAL(Z_ARRVAL(subs), sub) {
+        zval ret;
+        if (Z_TYPE_P(sub) != IS_OBJECT || !instanceof_function(Z_OBJCE_P(sub), swm_ce_ConnectionPoolSubscriber)) continue;
+        zend_call_method(Z_OBJ_P(sub), Z_OBJCE_P(sub), NULL, method, strlen(method), &ret, 1, &ev, NULL);
+        zval_ptr_dtor(&ret);
+        if (EG(exception)) zend_clear_exception();
+    } ZEND_HASH_FOREACH_END();
+    zval_ptr_dtor(&subs);
+    zval_ptr_dtor(&ev);
+}
+
+static void cmap_emit(swm_client *c, swm_server *s, int kind, zend_long conn_id, int64_t duration, const char *reason)
+{
+    cmap_emit_full(c, s, kind, conn_id, duration, reason, NULL, 0);
+}
+
+static void pool_announce(swm_client *c, swm_server *s)
+{
+    if (s->pool_announced) return;
+    s->pool_announced = 1;
+    cmap_emit(c, s, CMAP_POOL_CREATED, 0, 0, NULL);
+}
+
+/* ---- wait queue */
+static void wq_push(swm_server *s, swm_waiter *w)
+{
+    w->next = NULL;
+    w->prev = s->wq_tail;
+    if (s->wq_tail) s->wq_tail->next = w; else s->wq_head = w;
+    s->wq_tail = w;
+    s->wq_len++;
+}
+
+static void wq_remove(swm_server *s, swm_waiter *w)
+{
+    if (w->prev) w->prev->next = w->next; else s->wq_head = w->next;
+    if (w->next) w->next->prev = w->prev; else s->wq_tail = w->prev;
+    w->next = w->prev = NULL;
+    s->wq_len--;
+}
+
+static void waiter_wake(swm_waiter *w)
+{
+    if (Z_TYPE(w->parker) != IS_UNDEF) swm_rt_unpark(&w->parker);
+    else w->permit = 1;
+}
+
+/* something the head of the queue may be waiting for changed (a connection came back, a slot opened) */
+static void wq_wake_head(swm_server *s)
+{
+    if (s->wq_head) waiter_wake(s->wq_head);
+}
+
+/* clear / close: every waiter fails right away. Only the head is woken here: a wake-up may switch to the woken task
+ * at once (Swoole's Channel::push does), which then changes the queue; each failing waiter wakes the next one. */
+static void wq_fail_all(swm_server *s)
+{
+    for (swm_waiter *w = s->wq_head; w; w = w->next) w->cleared = 1;
+    wq_wake_head(s);
+}
+
+/* ---- connections */
+/* interrupt (CMAP clear with interruptInUseConnections): shut the socket down so the I/O in progress fails at once;
+ * the owner sees conn->interrupted and reports a retryable PoolClearedError */
+static void conn_interrupt(swm_conn *conn)
+{
+    php_socket_t fd = conn_fd(conn);
+    conn->interrupted = 1;
+    conn->broken = 1;
+    if (fd >= 0) (void) shutdown(fd, SHUT_RDWR);
+}
+
+static void conn_list_add(swm_server *s, swm_conn *conn)
+{
+    conn->lprev = NULL;
+    conn->lnext = s->conns;
+    if (s->conns) s->conns->lprev = conn;
+    s->conns = conn;
+    conn->listed = 1;
+}
+
+static void conn_list_del(swm_server *s, swm_conn *conn)
+{
+    if (!conn->listed) return;
+    if (conn->lprev) conn->lprev->lnext = conn->lnext; else s->conns = conn->lnext;
+    if (conn->lnext) conn->lnext->lprev = conn->lprev;
+    conn->lnext = conn->lprev = NULL;
+    conn->listed = 0;
+}
+
+static void pool_populate(swm_client *c, swm_server *s);
+
+/* closes a pool connection that is no longer available nor in use */
+static void pool_close_conn(swm_client *c, swm_server *s, swm_conn *conn, const char *reason)
+{
+    zend_long id = conn->id;
+    conn_list_del(s, conn);
+    s->total--;
+    cmap_emit(c, s, CMAP_CONN_CLOSED, id, 0, reason);
+    conn_close(conn);
+    wq_wake_head(s);
+}
+
+static void avail_push(swm_server *s, swm_conn *conn)
+{
+    if (s->idle_count == s->idle_cap) {
+        s->idle_cap = s->idle_cap ? s->idle_cap * 2 : 8;
+        s->idle = erealloc(s->idle, sizeof(swm_conn *) * s->idle_cap);
+    }
+    s->idle[s->idle_count++] = conn;
+    conn->available = 1;
+}
+
 static zend_bool conn_alive(swm_conn *conn)
 {
     /* 0: poll without waiting. -1 would wait up to the socket timeout (default_socket_timeout when none is set) */
     return php_stream_set_option(conn->stream, PHP_STREAM_OPTION_CHECK_LIVENESS, 0, NULL) != PHP_STREAM_OPTION_RETURN_ERR;
 }
 
-static swm_conn *pool_checkout(swm_client *c, swm_server *s, swm_error *err)
+/* why an available connection must not be handed out (NULL: it is fine) */
+static const char *conn_perished(swm_client *c, swm_server *s, swm_conn *conn)
 {
-    int64_t deadline = swm_now_us() + c->wait_queue_timeout;
-    for (;;) {
-        while (s->idle_count > 0) {
-            swm_conn *conn = s->idle[--s->idle_count];
-            int64_t idle = swm_now_us() - conn->last_used;
-            if (conn->generation != s->generation || (c->max_idle > 0 && idle > c->max_idle) || (idle > 1000000 && !conn_alive(conn))) {
-                conn_close(conn);
-                s->total--;
-                continue;
-            }
-            return conn;
+    int64_t idle = swm_now_us() - conn->last_used;
+    if (conn->generation != s->generation) return "stale";
+    if (conn->broken || conn->interrupted) return "error";
+    if (c->max_idle > 0 && idle > c->max_idle) return "idle";
+    /* a connection the server (or a proxy) dropped while it sat in the pool: cheaper to notice here than on use */
+    if (idle > 1000000 && !conn_alive(conn)) return "error";
+    return NULL;
+}
+
+static void pool_clear(swm_client *c, swm_server *s, zend_bool interrupt);
+
+/* CMAP "Forking": in a child process every inherited connection is abandoned and every pool cleared */
+static void check_fork(swm_client *c)
+{
+    pid_t pid = getpid();
+    if (c->pid == pid) return;
+    c->pid = pid;
+    c->sess_count = 0; /* server sessions may be in use by the parent */
+    for (int i = 0; i < c->nservers; i++) {
+        swm_server *s = c->servers[i];
+        for (swm_conn *x = s->conns; x; x = x->lnext) x->abandon = 1;
+        if (s->monitor) {
+            s->monitor->abandon = 1;
+            conn_close(s->monitor);
+            s->monitor = NULL;
         }
-        if (c->max_pool <= 0 || s->total < c->max_pool) {
-            uint64_t gen = s->generation;
-            swm_conn *conn;
-            s->total++;
-            conn = conn_open(c, s, 1, NULL, err);
-            if (!conn) { s->total--; return NULL; }
-            conn->generation = gen;
-            return conn;
+        if (s->pool_state != POOL_CLOSED) {
+            pool_clear(c, s, 0);
+            /* the parent's server state may be anything by now: check again before use */
+            s->last_update = 0;
         }
-        if (swm_now_us() >= deadline) {
-            swm_error_set(err, SWM_ERR_TIMEOUT, 0, "Timed out waiting for a connection to %s (maxPoolSize=%ld)",
-                          ZSTR_VAL(s->address), (long) c->max_pool);
-            return NULL;
-        }
-        swm_sleep_us(1000);
     }
+    c->last_scan = 0;
+}
+
+/* SDAM "Application errors" for a connection that failed during its handshake: mark the server unknown and clear
+ * its pool, unless the error is stale (an older generation), came from overload (backpressure labels), is the
+ * pool's own interruption, or the topology is load balanced. */
+static void pool_handshake_error(swm_client *c, swm_server *s, uint64_t generation, swm_error *err)
+{
+    const char *msg = err->msg ? ZSTR_VAL(err->msg) : "connection handshake failed";
+    err->flags |= SWM_ERRF_HANDSHAKE;
+    if (err->flags & SWM_ERRF_POOL_CLEARED) return;
+    if (c->load_balanced || s->removed || generation != s->generation) return;
+    if (swm_error_has_label(err, "SystemOverloadedError")) return;
+    if (err->kind == SWM_ERR_SERVER && code_in(err->code, state_change_codes)) {
+        server_set_unknown(c, s, msg, err->code == 91 || err->code == 11600 ? 1 : 0);
+    } else {
+        server_set_unknown(c, s, msg, 1);
+    }
+}
+
+/* Creates and establishes a connection ("pending" until then). populate: a background minPoolSize connection, made
+ * available when done; otherwise it is returned to the checkout that asked for it.
+ * Waking a waiter may switch to it right away, so every wake-up below happens once the counters are up to date. */
+static swm_conn *pool_establish(swm_client *c, swm_server *s, zend_bool populate, swm_error *err)
+{
+    swm_pending p;
+    swm_conn *conn;
+    memset(&p, 0, sizeof(p));
+    p.id = ++s->next_conn_id;
+    p.generation = s->generation;
+    p.created = swm_now_us();
+    p.next = s->pend;
+    if (s->pend) s->pend->prev = &p;
+    s->pend = &p;
+    s->pending++;
+    s->total++;
+    if (populate) s->pending_populate++;
+    cmap_emit(c, s, CMAP_CONN_CREATED, p.id, 0, NULL);
+    /* the checkout that created this connection left the wait queue: the next one may go ahead now */
+    if (!populate) wq_wake_head(s);
+    conn = conn_open(c, s, 1, NULL, &p, err);
+    if (p.prev) p.prev->next = p.next; else s->pend = p.next;
+    if (p.next) p.next->prev = p.prev;
+    s->pending--;
+    if (populate) s->pending_populate--;
+    if (!conn) {
+        s->total--;
+        pool_handshake_error(c, s, p.generation, err); /* before ConnectionClosed, like the spec tests expect */
+        cmap_emit(c, s, CMAP_CONN_CLOSED, p.id, 0, "error");
+        wq_wake_head(s);
+        return NULL;
+    }
+    conn->id = p.id;
+    conn->generation = p.generation;
+    conn->last_used = swm_now_us();
+    conn_list_add(s, conn);
+    cmap_emit(c, s, CMAP_CONN_READY, p.id, swm_now_us() - p.created, NULL);
+    if (populate) {
+        if (s->pool_state == POOL_CLOSED || c->closed || s->removed) { pool_close_conn(c, s, conn, "poolClosed"); return NULL; }
+        if (conn->generation != s->generation) { pool_close_conn(c, s, conn, "stale"); return NULL; }
+        avail_push(s, conn);
+    }
+    wq_wake_head(s);
+    return conn;
+}
+
+static int spawn_task_kind(swm_client *c, zend_string *address, zend_long kind);
+
+/* minPoolSize: one background task per missing connection, at most maxConnecting at a time. Not in blocking mode
+ * (nothing runs in the background there) and never while the pool is paused. */
+static void pool_populate(swm_client *c, swm_server *s)
+{
+    if (c->min_pool <= 0 || c->bg_interval < 0 || s->pool_state != POOL_READY || c->closed || s->removed || g_shutting_down) return;
+    if (swm_rt_current() == SWM_RT_BLOCKING) return;
+    while (s->total + s->populating < c->min_pool && s->pending + s->populating < c->max_connecting) {
+        s->populating++;
+        if (spawn_task_kind(c, s->address, 1) == FAILURE) { s->populating--; return; }
+    }
+}
+
+/* background task body (kind 1) */
+static void pool_populate_one(swm_client *c, swm_server *s)
+{
+    swm_error err;
+    if (s->populating > 0) s->populating--;
+    if (c->closed || s->removed || s->pool_state != POOL_READY || s->total >= c->min_pool
+        || s->pending >= c->max_connecting || (c->max_pool > 0 && s->total >= c->max_pool)) {
+        return;
+    }
+    swm_error_init(&err);
+    (void) pool_establish(c, s, 1, &err);
+    swm_error_clear(&err);
+    pool_populate(c, s);
+}
+
+static void pool_ready(swm_client *c, swm_server *s)
+{
+    if (s->pool_state == POOL_CLOSED) return;
+    pool_announce(c, s);
+    if (s->pool_state == POOL_READY) return;
+    s->pool_state = POOL_READY;
+    cmap_emit(c, s, CMAP_POOL_READY, 0, 0, NULL);
+    persist_adopt(c, s);
+    pool_populate(c, s);
+}
+
+static void pool_clear(swm_client *c, swm_server *s, zend_bool interrupt)
+{
+    uint64_t old = s->generation;
+    zend_bool was_paused = s->pool_state == POOL_PAUSED;
+    s->generation++;
+    if (s->pool_state == POOL_CLOSED) return;
+    s->pool_state = POOL_PAUSED;
+    if (interrupt) {
+        for (swm_conn *x = s->conns; x; x = x->lnext) {
+            if (!x->available && x->generation <= old && !x->interrupted) conn_interrupt(x);
+        }
+        for (swm_pending *p = s->pend; p; p = p->next) {
+            if (p->generation <= old && !p->interrupted) {
+                p->interrupted = 1;
+                if (p->conn) conn_interrupt(p->conn);
+            }
+        }
+    }
+    wq_fail_all(s);
+    /* a pool that is already paused was cleared before: no second event (CMAP "Clearing a Connection Pool") */
+    if (!was_paused && s->pool_announced) cmap_emit_full(c, s, CMAP_POOL_CLEARED, 0, 0, NULL, NULL, interrupt);
+    /* stale available connections are closed now rather than on their next checkout */
+    while (s->idle_count > 0) {
+        swm_conn *x = s->idle[--s->idle_count];
+        x->available = 0;
+        pool_close_conn(c, s, x, "stale");
+    }
+}
+
+static void pool_close(swm_client *c, swm_server *s)
+{
+    if (s->pool_state == POOL_CLOSED) return;
+    s->pool_state = POOL_CLOSED;
+    while (s->idle_count > 0) {
+        swm_conn *x = s->idle[--s->idle_count];
+        x->available = 0;
+        pool_close_conn(c, s, x, "poolClosed");
+    }
+    wq_fail_all(s);
+    if (s->pool_announced) cmap_emit(c, s, CMAP_POOL_CLOSED, 0, 0, NULL);
+}
+
+static swm_conn *pool_checkout(swm_client *c, swm_server *s, int64_t op_deadline, swm_error *err)
+{
+    int64_t t0 = swm_now_us(), deadline;
+    swm_waiter w;
+    swm_conn *conn = NULL;
+    const char *fail = NULL;
+    cmap_emit(c, s, CMAP_CHECKOUT_STARTED, 0, 0, NULL);
+    /* timeoutMS (CSOT) replaces waitQueueTimeoutMS */
+    deadline = op_deadline ? op_deadline : t0 + c->wait_queue_timeout;
+    memset(&w, 0, sizeof(w));
+    ZVAL_UNDEF(&w.parker);
+    if (s->pool_state == POOL_READY) wq_push(s, &w);
+    for (;;) {
+        if (s->pool_state != POOL_READY || w.cleared) {
+            fail = s->pool_state == POOL_CLOSED ? "poolClosed" : "connectionError";
+            break;
+        }
+        if (s->wq_head == &w) {
+            while (!conn && s->idle_count > 0) {
+                swm_conn *x = s->idle[--s->idle_count];
+                const char *why;
+                x->available = 0;
+                if ((why = conn_perished(c, s, x))) pool_close_conn(c, s, x, why);
+                else conn = x;
+            }
+            if (conn) {
+                wq_remove(s, &w);
+                wq_wake_head(s);
+                break;
+            }
+            /* a minPoolSize connection on its way is as good as an available one: wait for it rather than open
+             * another (if it fails, the waiter is woken and connects itself) */
+            if ((c->max_pool <= 0 || s->total < c->max_pool) && s->pending < c->max_connecting && s->pending_populate == 0) {
+                /* leave the queue before connecting: establishing must not hold up other checkouts (the next
+                 * waiter is woken once this connection counts as pending) */
+                wq_remove(s, &w);
+                conn = pool_establish(c, s, 0, err);
+                if (!conn) {
+                    cmap_emit(c, s, CMAP_CHECKOUT_FAILED, 0, swm_now_us() - t0, "connectionError");
+                    zval_ptr_dtor(&w.parker);
+                    return NULL;
+                }
+                break;
+            }
+        }
+        {
+            int64_t now = swm_now_us();
+            int r;
+            if (now >= deadline) { fail = "timeout"; break; }
+            if (w.permit) { w.permit = 0; continue; }
+            if (Z_TYPE(w.parker) == IS_UNDEF && swm_rt_parker_new(&w.parker) == FAILURE) ZVAL_UNDEF(&w.parker);
+            r = Z_TYPE(w.parker) != IS_UNDEF ? swm_rt_park(&w.parker, deadline - now) : -2;
+            if (r == -2) swm_sleep_us(MIN(1000, deadline - now)); /* no way to suspend: poll (blocking runtime) */
+            else if (r == -1) { fail = "connectionError"; break; } /* the task is being cancelled */
+        }
+    }
+    zval_ptr_dtor(&w.parker);
+    if (w.next || w.prev || s->wq_head == &w) {
+        zend_bool wake = s->wq_head == &w || w.cleared;
+        wq_remove(s, &w);
+        if (wake) wq_wake_head(s); /* the new head, or the next waiter to fail after a clear */
+    }
+    if (fail) {
+        cmap_emit(c, s, CMAP_CHECKOUT_FAILED, 0, swm_now_us() - t0, fail);
+        if (!strcmp(fail, "timeout")) {
+            swm_error_set(err, SWM_ERR_TIMEOUT, 0, "Timed out while checking out a connection from connection pool");
+            err->flags |= SWM_ERRF_POOL;
+        } else if (!strcmp(fail, "poolClosed")) {
+            swm_error_set(err, SWM_ERR_NETWORK, 0, "Attempted to check out a connection from closed connection pool");
+            err->flags |= SWM_ERRF_POOL;
+        } else {
+            swm_error_set(err, SWM_ERR_NETWORK, 0, "Connection pool for %s was cleared because another operation failed",
+                          ZSTR_VAL(s->address));
+            err->flags |= SWM_ERRF_POOL_CLEARED;
+        }
+        return NULL;
+    }
+    cmap_emit(c, s, CMAP_CHECKED_OUT, conn->id, swm_now_us() - t0, NULL);
+    pool_populate(c, s);
+    return conn;
 }
 
 static void pool_checkin(swm_client *c, swm_server *s, swm_conn *conn)
 {
-    if (conn->broken || conn->generation != s->generation || s->removed || c->closed) {
-        conn_close(conn);
-        s->total--;
+    cmap_emit(c, s, CMAP_CHECKED_IN, conn->id, 0, NULL);
+    if (conn->broken || conn->interrupted) pool_close_conn(c, s, conn, "error");
+    else if (conn->generation != s->generation) pool_close_conn(c, s, conn, "stale");
+    else if (s->pool_state == POOL_CLOSED || s->removed || c->closed) pool_close_conn(c, s, conn, "poolClosed");
+    else {
+        conn->last_used = swm_now_us();
+        avail_push(s, conn);
+        wq_wake_head(s);
         return;
     }
-    conn->last_used = swm_now_us();
-    if (s->idle_count == s->idle_cap) {
-        s->idle_cap = s->idle_cap ? s->idle_cap * 2 : 8;
-        s->idle = erealloc(s->idle, sizeof(swm_conn *) * s->idle_cap);
-    }
-    s->idle[s->idle_count++] = conn;
+    pool_populate(c, s);
 }
+
+/* ---- Server::getPoolStats() */
+int swm_client_pool_stats(swm_client *c, zend_string *address, zval *out)
+{
+    swm_server *s = find_server(c, address);
+    static const char *states[] = {"paused", "ready", "closed"};
+    if (!s) return FAILURE;
+    array_init(out);
+    add_assoc_string(out, "state", (char *) states[s->pool_state]);
+    add_assoc_long(out, "generation", (zend_long) s->generation);
+    add_assoc_long(out, "total", s->total);
+    add_assoc_long(out, "available", s->idle_count);
+    add_assoc_long(out, "pending", s->pending);
+    add_assoc_long(out, "inUse", s->total - s->idle_count - s->pending);
+    add_assoc_long(out, "waitQueue", s->wq_len);
+    add_assoc_long(out, "maxPoolSize", c->max_pool);
+    add_assoc_long(out, "minPoolSize", c->min_pool);
+    add_assoc_long(out, "maxConnecting", c->max_connecting);
+    return SUCCESS;
+}
+
+/* ---- CMAP spec test runner hook (Manager::__swmPool): a stand-alone pool for one address, not part of the topology
+ * (no monitoring marks it ready or clears it), driven by the operations of the cmap-format tests. */
+static void pool_test_error(zval *ret, swm_error *e)
+{
+    const char *type = "ConnectionError";
+    if (e->flags & SWM_ERRF_POOL_CLEARED) type = "PoolClearedError";
+    else if ((e->flags & SWM_ERRF_POOL) && e->kind == SWM_ERR_TIMEOUT) type = "WaitQueueTimeoutError";
+    else if (e->flags & SWM_ERRF_POOL) type = "PoolClosedError";
+    array_init(ret);
+    add_assoc_string(ret, "type", (char *) type);
+    add_assoc_str(ret, "message", e->msg ? zend_string_copy(e->msg) : ZSTR_EMPTY_ALLOC());
+}
+
+void swm_client_pool_test(swm_client *c, zend_string *op, zval *arg, zval *ret, swm_error *err)
+{
+    swm_server *s = c->test_server;
+    ZVAL_NULL(ret);
+    if (zend_string_equals_literal(op, "init")) {
+        zval *a = arg && Z_TYPE_P(arg) == IS_ARRAY ? hfind(arg, "address") : NULL, *bg = arg ? hfind(arg, "backgroundThreadIntervalMS") : NULL;
+        zend_string *host;
+        int port;
+        zend_bool is_unix;
+        if (!a || Z_TYPE_P(a) != IS_STRING || parse_host(Z_STRVAL_P(a), Z_STRLEN_P(a), &host, &port, &is_unix) == FAILURE) {
+            swm_error_set(err, SWM_ERR_ARG, 0, "init: invalid address");
+            return;
+        }
+        if (s) { pool_close(c, s); server_release(s); }
+        s = c->test_server = server_new(host, port, is_unix);
+        zend_string_release(host);
+        c->bg_interval = bg ? zval_get_long(bg) : 0;
+        c->pid = getpid();
+        if (!c->test_conns) { ALLOC_HASHTABLE(c->test_conns); zend_hash_init(c->test_conns, 8, NULL, NULL, 0); }
+        pool_announce(c, s);
+        ZVAL_STR_COPY(ret, s->address);
+        return;
+    }
+    if (!s) { swm_error_set(err, SWM_ERR_LOGIC, 0, "call init first"); return; }
+    server_addref(s);
+    if (zend_string_equals_literal(op, "ready")) {
+        pool_ready(c, s);
+    } else if (zend_string_equals_literal(op, "clear")) {
+        pool_clear(c, s, arg && zend_is_true(arg));
+    } else if (zend_string_equals_literal(op, "close")) {
+        pool_close(c, s);
+    } else if (zend_string_equals_literal(op, "checkOut")) {
+        swm_error e;
+        swm_conn *conn;
+        swm_error_init(&e);
+        conn = pool_checkout(c, s, 0, &e);
+        if (conn) {
+            zend_hash_index_update_ptr(c->test_conns, (zend_ulong) conn->id, conn);
+            ZVAL_LONG(ret, conn->id);
+        } else {
+            pool_test_error(ret, &e);
+        }
+        swm_error_clear(&e);
+    } else if (zend_string_equals_literal(op, "checkIn")) {
+        swm_conn *conn = arg ? zend_hash_index_find_ptr(c->test_conns, (zend_ulong) zval_get_long(arg)) : NULL;
+        if (!conn) swm_error_set(err, SWM_ERR_ARG, 0, "checkIn: unknown connection");
+        else {
+            zend_hash_index_del(c->test_conns, (zend_ulong) conn->id);
+            pool_checkin(c, s, conn);
+        }
+    } else if (zend_string_equals_literal(op, "stats")) {
+        static const char *states[] = {"paused", "ready", "closed"};
+        array_init(ret);
+        add_assoc_string(ret, "state", (char *) states[s->pool_state]);
+        add_assoc_long(ret, "total", s->total);
+        add_assoc_long(ret, "available", s->idle_count);
+        add_assoc_long(ret, "pending", s->pending);
+        add_assoc_long(ret, "waitQueue", s->wq_len);
+    } else {
+        swm_error_set(err, SWM_ERR_ARG, 0, "unknown pool operation \"%s\"", ZSTR_VAL(op));
+    }
+    server_release(s);
+}
+
+/* drops the test pool and its checked out connections (client release) */
+static void pool_test_free(swm_client *c)
+{
+    if (c->test_conns) {
+        swm_conn *conn;
+        ZEND_HASH_FOREACH_PTR(c->test_conns, conn) {
+            if (c->test_server) pool_close_conn(c, c->test_server, conn, "poolClosed");
+        } ZEND_HASH_FOREACH_END();
+        zend_hash_destroy(c->test_conns);
+        FREE_HASHTABLE(c->test_conns);
+        c->test_conns = NULL;
+    }
+    if (c->test_server) {
+        pool_close(c, c->test_server);
+        server_release(c->test_server);
+        c->test_server = NULL;
+    }
+}
+
+/* ============================================ persistence across requests */
+/* PHP-FPM, Apache mod_php, php -S, ...: a PHP process serves request after request, and every request would otherwise
+ * pay for a TCP (+TLS) connect, the hello handshake, authentication and a topology scan. Like ext-mongodb, async-mongo
+ * keeps them in the process: at the end of a request the idle pool connections are parked (their sockets are
+ * persistent PHP streams that outlive the request) together with a snapshot of the topology; the next client built
+ * with the same URI, URI options and driver options in that process adopts both. Only for the blocking runtime (there
+ * is no event loop in such a SAPI), not under ZTS (per-thread stores would be needed), not for load balanced
+ * topologies, and never in the CLI, where a process runs one script. driverOptions['disableClientPersistence'] = true
+ * turns it off for a client. */
+#ifndef ZTS
+typedef struct {
+    char *pid;              /* persistent stream id */
+    int compressor;
+    zend_long server_conn_id;
+    zend_bool legacy_hello;
+    int64_t last_used;
+} swm_parked_conn;
+
+typedef struct {
+    int n, cap;
+    swm_parked_conn *v;
+} swm_parked_list;
+
+typedef struct {
+    char *address;
+    char *hello;            /* BSON */
+    size_t hello_len;
+    int64_t rtt;
+} swm_snap_server;
+
+typedef struct {
+    int64_t at;             /* oldest server check in the snapshot */
+    int n;
+    swm_snap_server *v;
+} swm_snap;
+
+static HashTable g_parked;  /* "<key>|<address>" -> swm_parked_list* */
+static HashTable g_snaps;   /* "<key>" -> swm_snap* */
+static zend_bool g_persist_ready = 0;
+static pid_t g_persist_pid = 0;
+static zend_ulong g_persist_seq = 0;
+
+static void parked_list_free(zval *zv)
+{
+    swm_parked_list *l = Z_PTR_P(zv);
+    for (int i = 0; i < l->n; i++) pefree(l->v[i].pid, 1);
+    if (l->v) pefree(l->v, 1);
+    pefree(l, 1);
+}
+
+static void snap_free_ptr(swm_snap *sn)
+{
+    for (int i = 0; i < sn->n; i++) { pefree(sn->v[i].address, 1); pefree(sn->v[i].hello, 1); }
+    if (sn->v) pefree(sn->v, 1);
+    pefree(sn, 1);
+}
+
+static void snap_free(zval *zv) { snap_free_ptr(Z_PTR_P(zv)); }
+
+static void persist_store_init(void)
+{
+    pid_t pid = getpid();
+    if (g_persist_ready && g_persist_pid != pid) {
+        /* forked: the entries belong to the parent (their streams too) */
+        zend_hash_clean(&g_parked);
+        zend_hash_clean(&g_snaps);
+    }
+    g_persist_pid = pid;
+    if (g_persist_ready) return;
+    zend_hash_init(&g_parked, 8, NULL, parked_list_free, 1);
+    zend_hash_init(&g_snaps, 8, NULL, snap_free, 1);
+    g_persist_ready = 1;
+}
+
+/* module shutdown (the streams themselves are closed with the persistent resource list) */
+void swm_client_persist_free(void)
+{
+    if (!g_persist_ready) return;
+    zend_hash_destroy(&g_parked);
+    zend_hash_destroy(&g_snaps);
+    g_persist_ready = 0;
+}
+
+static zend_bool serialize_into(smart_str *buf, zval *v)
+{
+    php_serialize_data_t vh;
+    if (!v) { smart_str_appends(buf, "N;"); return 1; }
+    PHP_VAR_SERIALIZE_INIT(vh);
+    php_var_serialize(buf, v, &vh);
+    PHP_VAR_SERIALIZE_DESTROY(vh);
+    if (EG(exception)) { zend_clear_exception(); return 0; } /* closures and such: no persistence */
+    return 1;
+}
+
+/* decides whether the client persists and computes its key: md5(uri, uri options, driver options) */
+static void persist_setup(swm_client *c, zend_string *uri, zval *uri_options, zval *driver_options)
+{
+    smart_str buf = {0};
+    PHP_MD5_CTX ctx;
+    unsigned char digest[16];
+    char hex[33];
+    zval *off = driver_options && Z_TYPE_P(driver_options) == IS_ARRAY ? hfind(driver_options, "disableClientPersistence") : NULL;
+    if (off && zend_is_true(off)) return;
+    if (!sapi_module.name || !strcmp(sapi_module.name, "cli") || !strcmp(sapi_module.name, "phpdbg")) return;
+    if (c->load_balanced || swm_rt_current() != SWM_RT_BLOCKING) return;
+    smart_str_append(&buf, uri);
+    smart_str_appendc(&buf, '\0');
+    if (!serialize_into(&buf, uri_options) || (smart_str_appendc(&buf, '\0'), !serialize_into(&buf, driver_options))) {
+        smart_str_free(&buf);
+        return;
+    }
+    smart_str_0(&buf);
+    PHP_MD5Init(&ctx);
+    PHP_MD5Update(&ctx, ZSTR_VAL(buf.s), ZSTR_LEN(buf.s));
+    PHP_MD5Final(digest, &ctx);
+    make_digest_ex(hex, digest, 16);
+    smart_str_free(&buf);
+    c->persist_key = zend_string_init(hex, 32, 0);
+    persist_store_init();
+}
+
+/* persistent stream id for a new pool connection, NULL: an ordinary stream */
+static zend_string *persist_stream_id(swm_client *c, swm_server *s)
+{
+    if (!c->persist_key || swm_rt_current() != SWM_RT_BLOCKING || opt(c, "proxyhost")) return NULL;
+    return zend_strpprintf(0, "async_mongo/%s/%s/%lu", ZSTR_VAL(c->persist_key), ZSTR_VAL(s->address), (unsigned long) ++g_persist_seq);
+}
+
+/* monitor: the server's monitoring connection (no authentication) is kept apart from the pool's */
+static zend_string *parked_key(swm_client *c, swm_server *s, zend_bool monitor)
+{
+    return zend_strpprintf(0, "%s|%s%s", ZSTR_VAL(c->persist_key), ZSTR_VAL(s->address), monitor ? "|m" : "");
+}
+
+static swm_parked_list *parked_list(swm_client *c, swm_server *s, zend_bool monitor, zend_bool create)
+{
+    zend_string *pk = parked_key(c, s, monitor);
+    swm_parked_list *l = zend_hash_str_find_ptr(&g_parked, ZSTR_VAL(pk), ZSTR_LEN(pk));
+    if (!l && create) {
+        l = pecalloc(1, sizeof(*l), 1);
+        zend_hash_str_update_ptr(&g_parked, ZSTR_VAL(pk), ZSTR_LEN(pk), l); /* persistent key copy */
+    }
+    zend_string_release(pk);
+    return l;
+}
+
+static void parked_add(swm_parked_list *l, swm_conn *x)
+{
+    if (l->n == l->cap) {
+        l->cap = l->cap ? l->cap * 2 : 8;
+        l->v = perealloc(l->v, sizeof(swm_parked_conn) * l->cap, 1);
+    }
+    l->v[l->n].pid = pestrndup(ZSTR_VAL(x->persist_id), ZSTR_LEN(x->persist_id), 1);
+    l->v[l->n].compressor = x->compressor;
+    l->v[l->n].server_conn_id = x->server_conn_id;
+    l->v[l->n].legacy_hello = x->legacy_hello;
+    l->v[l->n].last_used = x->last_used;
+    l->n++;
+    /* detach: the socket stays open in the persistent resource list */
+    x->stream = NULL;
+    conn_close(x);
+}
+
+/* the parked connection's socket as a connection of s, NULL if it is gone, too old or dead */
+static swm_conn *parked_take(swm_client *c, swm_server *s, swm_parked_conn *p)
+{
+    php_stream *stream = NULL;
+    swm_conn *conn;
+    if (php_stream_from_persistent_id(p->pid, &stream) != PHP_STREAM_PERSISTENT_SUCCESS || !stream) return NULL;
+    conn = ecalloc(1, sizeof(*conn));
+    conn->stream = stream;
+    conn->persist_id = zend_string_init(p->pid, strlen(p->pid), 0);
+    conn->server = s;
+    server_addref(s);
+    conn->generation = s->generation;
+    conn->last_used = p->last_used;
+    conn->compressor = p->compressor;
+    conn->server_conn_id = p->server_conn_id;
+    conn->legacy_hello = p->legacy_hello;
+    ZVAL_UNDEF(&conn->service_id);
+    conn_set_timeout(conn, c->socket_timeout);
+    if ((c->max_idle > 0 && swm_now_us() - conn->last_used > c->max_idle) || !conn_alive(conn)) {
+        conn_close(conn);
+        return NULL;
+    }
+    return conn;
+}
+
+/* server check without a monitoring connection: an earlier request's, if one was kept */
+static swm_conn *persist_take_monitor(swm_client *c, swm_server *s)
+{
+    swm_parked_list *l;
+    swm_conn *conn = NULL;
+    if (!c->persist_key || !g_persist_ready || getpid() != g_persist_pid || swm_rt_current() != SWM_RT_BLOCKING) return NULL;
+    if (!(l = parked_list(c, s, 1, 0))) return NULL;
+    while (!conn && l->n > 0) {
+        swm_parked_conn *p = &l->v[--l->n];
+        conn = parked_take(c, s, p);
+        pefree(p->pid, 1);
+    }
+    return conn;
+}
+
+/* request shutdown: park the idle connections and snapshot the topology */
+static void persist_park(swm_client *c)
+{
+    swm_snap *sn;
+    int64_t oldest = 0;
+    if (!c->persist_key || c->closed || !g_persist_ready || getpid() != g_persist_pid) return;
+    sn = pecalloc(1, sizeof(*sn), 1);
+    sn->v = pecalloc(c->nservers ? c->nservers : 1, sizeof(swm_snap_server), 1);
+    for (int i = 0; i < c->nservers; i++) {
+        swm_server *s = c->servers[i];
+        swm_parked_list *l;
+        if (s->removed) continue;
+        if (s->type != SRV_UNKNOWN && Z_TYPE(s->hello) == IS_ARRAY) {
+            smart_str b = {0};
+            swm_error e;
+            swm_error_init(&e);
+            if (swm_bson_encode(&b, &s->hello, &e) == SUCCESS && b.s) {
+                swm_snap_server *x = &sn->v[sn->n++];
+                x->address = pestrndup(ZSTR_VAL(s->address), ZSTR_LEN(s->address), 1);
+                x->hello = pemalloc(ZSTR_LEN(b.s), 1);
+                memcpy(x->hello, ZSTR_VAL(b.s), ZSTR_LEN(b.s));
+                x->hello_len = ZSTR_LEN(b.s);
+                x->rtt = s->rtt;
+                if (!oldest || s->last_update < oldest) oldest = s->last_update;
+            }
+            smart_str_free(&b);
+            swm_error_clear(&e);
+        }
+        if (s->monitor && s->monitor->persist_id && !s->monitor->broken) {
+            swm_parked_list *ml = parked_list(c, s, 1, 1);
+            swm_conn *mon = s->monitor;
+            s->monitor = NULL;
+            if (ml->n < 4) parked_add(ml, mon); else conn_close(mon);
+        }
+        if (s->idle_count == 0) continue;
+        l = parked_list(c, s, 0, 1);
+        while (s->idle_count > 0) {
+            swm_conn *x = s->idle[--s->idle_count];
+            x->available = 0;
+            if (!x->persist_id || x->broken || x->generation != s->generation || (c->max_pool > 0 && l->n >= c->max_pool)) {
+                pool_close_conn(c, s, x, "poolClosed");
+                continue;
+            }
+            conn_list_del(s, x);
+            s->total--;
+            parked_add(l, x);
+        }
+    }
+    if (sn->n == 0) { snap_free_ptr(sn); return; }
+    sn->at = oldest;
+    zend_hash_str_update_ptr(&g_snaps, ZSTR_VAL(c->persist_key), ZSTR_LEN(c->persist_key), sn);
+}
+
+/* pool ready: take over the connections an earlier request parked for this server */
+static void persist_adopt(swm_client *c, swm_server *s)
+{
+    swm_parked_list *l;
+    if (!c->persist_key || !g_persist_ready || getpid() != g_persist_pid || swm_rt_current() != SWM_RT_BLOCKING) return;
+    if (!(l = parked_list(c, s, 0, 0))) return;
+    /* oldest first, so the most recently used connection ends up on top of the idle stack */
+    for (int i = 0; i < l->n; i++) {
+        swm_conn *conn = c->max_pool > 0 && s->total >= c->max_pool ? NULL : parked_take(c, s, &l->v[i]);
+        pefree(l->v[i].pid, 1);
+        if (!conn) continue;
+        conn->id = ++s->next_conn_id;
+        s->total++;
+        conn_list_add(s, conn);
+        cmap_emit(c, s, CMAP_CONN_CREATED, conn->id, 0, NULL);
+        cmap_emit(c, s, CMAP_CONN_READY, conn->id, 0, NULL);
+        avail_push(s, conn);
+    }
+    l->n = 0;
+}
+
+/* client creation: a topology snapshot younger than heartbeatFrequencyMS replaces the first scan */
+static void persist_restore(swm_client *c)
+{
+    swm_snap *sn;
+    if (!c->persist_key || !g_persist_ready) return;
+    sn = zend_hash_str_find_ptr(&g_snaps, ZSTR_VAL(c->persist_key), ZSTR_LEN(c->persist_key));
+    if (!sn || swm_now_us() - sn->at >= c->heartbeat) return;
+    for (int i = 0; i < sn->n; i++) {
+        zval hello;
+        swm_error e;
+        swm_server *s;
+        zend_string *addr = zend_string_init(sn->v[i].address, strlen(sn->v[i].address), 0);
+        swm_error_init(&e);
+        if (!find_server(c, addr)) add_server_address(c, ZSTR_VAL(addr), ZSTR_LEN(addr));
+        s = find_server(c, addr);
+        zend_string_release(addr);
+        if (s && swm_bson_decode(sn->v[i].hello, sn->v[i].hello_len, &hello, &e) == SUCCESS) {
+            server_update(c, s, &hello, sn->v[i].rtt);
+            s->last_update = sn->at;
+            zval_ptr_dtor(&hello);
+        }
+        swm_error_clear(&e);
+    }
+    for (int i = 0; i < c->nservers; i++) if (!c->servers[i]->removed && c->servers[i]->type != SRV_UNKNOWN) discover(c, c->servers[i]);
+    update_topology_type(c);
+    c->last_scan = sn->at;
+}
+#else
+void swm_client_persist_free(void) {}
+static void persist_setup(swm_client *c, zend_string *uri, zval *uri_options, zval *driver_options) { (void) c; (void) uri; (void) uri_options; (void) driver_options; }
+static zend_string *persist_stream_id(swm_client *c, swm_server *s) { (void) c; (void) s; return NULL; }
+static void persist_park(swm_client *c) { (void) c; }
+static void persist_adopt(swm_client *c, swm_server *s) { (void) c; (void) s; }
+static void persist_restore(swm_client *c) { (void) c; }
+static swm_conn *persist_take_monitor(swm_client *c, swm_server *s) { (void) c; (void) s; return NULL; }
+#endif
 
 void swm_conn_unpin(swm_client *c, void *p, zend_bool close)
 {
@@ -3374,6 +4384,7 @@ swm_client *swm_client_create(zend_string *uri, zval *uri_options, zval *driver_
     (void) driver_options;
     c->refcount = 1;
     c->session_timeout = 30;
+    c->pid = getpid();
     array_init(&c->options);
     ZVAL_UNDEF(&c->cluster_time);
     ZVAL_UNDEF(&c->read_pref);
@@ -3452,12 +4463,13 @@ swm_client *swm_client_create(zend_string *uri, zval *uri_options, zval *driver_
     }
     c->id = ++g_next_client_id;
     g_clients[g_nclients++] = c;
+    persist_setup(c, uri, uri_options, driver_options);
+    persist_restore(c);
     return c;
 }
 
 void swm_client_addref(swm_client *c) { c->refcount++; }
 
-static zend_bool g_shutting_down = 0;
 
 /* Commands may be sent now (not closed, not in module shutdown) */
 zend_bool swm_client_can_io(swm_client *c)
@@ -3477,7 +4489,7 @@ void swm_client_close(swm_client *c)
     c->closed = 1;
     for (int i = 0; i < c->nservers; i++) {
         swm_server *s = c->servers[i];
-        server_clear_pool(s);
+        pool_close(c, s);
         if (s->monitor) { conn_close(s->monitor); s->monitor = NULL; }
     }
 }
@@ -3511,7 +4523,7 @@ zend_string *swm_client_redacted_uri(swm_client *c)
 {
     static const char *keep[] = {"appname", "authmechanism", "authsource", "compressors", "connecttimeoutms", "directconnection",
         "heartbeatfrequencyms", "journal", "loadbalanced", "localthresholdms", "maxidletimems", "maxpoolsize",
-        "maxstalenessseconds", "readconcernlevel", "readpreference", "replicaset", "retryreads", "retrywrites",
+        "maxstalenessseconds", "maxconnecting", "minpoolsize", "readconcernlevel", "readpreference", "replicaset", "retryreads", "retrywrites",
         "serverselectiontimeoutms", "sockettimeoutms", "srvmaxhosts", "srvservicename", "ssl", "timeoutms", "tls",
         "tlsallowinvalidcertificates", "tlsallowinvalidhostnames", "tlscafile", "tlsinsecure", "w", "waitqueuetimeoutms",
         "wtimeoutms", "zlibcompressionlevel", NULL};
@@ -3557,7 +4569,11 @@ zend_string *swm_client_redacted_uri(swm_client *c)
 void swm_client_release(swm_client *c)
 {
     if (--c->refcount > 0) return;
+    /* the last Manager using it is gone: keep its idle connections for the next client with the same settings
+     * (this request or a later one), unless it was closed explicitly */
+    persist_park(c);
     swm_client_close(c);
+    pool_test_free(c);
     for (int i = 0; i < g_nclients; i++) {
         if (g_clients[i] == c) { g_clients[i] = g_clients[--g_nclients]; break; }
     }
@@ -3567,7 +4583,7 @@ void swm_client_release(swm_client *c)
 #define REL(x) if (x) zend_string_release(x)
     REL(c->set_name); REL(c->username); REL(c->password); REL(c->auth_source); REL(c->auth_mechanism);
     REL(c->default_db); REL(c->appname); REL(c->scram_key); REL(c->scram_salted); REL(c->api_version);
-    REL(c->oidc_token); REL(c->aws_key); REL(c->aws_secret); REL(c->aws_token);
+    REL(c->oidc_token); REL(c->aws_key); REL(c->aws_secret); REL(c->aws_token); REL(c->persist_key);
     zval_ptr_dtor(&c->auth_props);
     zval_ptr_dtor(&c->oidc_callback);
 #undef REL
@@ -3600,6 +4616,11 @@ zval *swm_client_encrypted_fields_map(swm_client *c)
 /* Called from RSHUTDOWN: streams must be closed before the resource list is torn down. */
 void swm_client_rinit(void)
 {
+    /* the registry lives in request memory: start every request with an empty one (FPM / Apache / php -S run
+     * many requests per process) */
+    g_clients = NULL;
+    g_nclients = 0;
+    g_clients_cap = 0;
     g_shutting_down = 0;
     ZVAL_UNDEF(&g_global_subs);
 }
@@ -3607,6 +4628,7 @@ void swm_client_rinit(void)
 void swm_client_close_all(void)
 {
     g_shutting_down = 1;
+    for (int i = 0; i < g_nclients; i++) persist_park(g_clients[i]);
     for (int i = 0; i < g_nclients; i++) swm_client_close(g_clients[i]);
     if (Z_TYPE(g_global_subs) == IS_ARRAY) zval_ptr_dtor(&g_global_subs);
     ZVAL_UNDEF(&g_global_subs);
@@ -3782,13 +4804,7 @@ static zend_string *command_name(zval *cmd)
 
 /* ============================================================== execute */
 static const zend_long retryable_codes[] = {11600, 11602, 10107, 13435, 13436, 189, 91, 7, 6, 89, 9001, 262, 134, 0};
-static const zend_long state_change_codes[] = {10107, 13435, 13436, 11600, 11602, 189, 91, 10058, 0};
 
-static zend_bool code_in(zend_long code, const zend_long *list)
-{
-    for (int i = 0; list[i]; i++) if (list[i] == code) return 1;
-    return 0;
-}
 
 static void gossip_cluster_time(swm_client *c, swm_session_obj *sess, zval *reply)
 {
@@ -3939,6 +4955,9 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
     ZVAL_UNDEF(reply);
     swm_error_init(&first_err);
     ZVAL_UNDEF(&ev_service_id);
+    /* forked since the last operation: drop the inherited connections before selecting a server (the rescan that
+     * follows marks the pools ready again) */
+    check_fork(c);
     if (c->closed) {
         swm_error_set(err, SWM_ERR_LOGIC, 0, "The client has been closed");
         return FAILURE;
@@ -4008,6 +5027,7 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
         int rc;
         zend_bool pinned_use = 0;
         zend_bool network = 0;
+        zend_bool sdam_skip = 0;  /* the error must not change SDAM state (handled by the pool, or a stale generation) */
         zval *labels_src = NULL;
 
         s = NULL;
@@ -4135,12 +5155,14 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
         {
             swm_conn *use = (swm_conn *) o->use_conn;
             if (!use && sess && sess->pinned_conn && (in_txn || o->txn_control)) use = (swm_conn *) sess->pinned_conn;
-            conn = use ? use : pool_checkout(c, s, err);
+            conn = use ? use : pool_checkout(c, s, deadline, err);
             pinned_use = use != NULL;
         }
         if (!conn) {
             rc = FAILURE;
-            network = err->kind == SWM_ERR_NETWORK || err->kind == SWM_ERR_TIMEOUT;
+            /* pool cleared / closed and handshake network errors are retryable, a wait queue timeout is not */
+            network = err->kind == SWM_ERR_NETWORK || (err->kind == SWM_ERR_TIMEOUT && !(err->flags & SWM_ERRF_POOL));
+            sdam_skip = 1;
         } else {
             conn->more_to_come_next = unack;
             conn->deadline = deadline;
@@ -4183,7 +5205,12 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
                     *err = reauth;
                 }
             }
-            if (rc == FAILURE) network = conn->broken;
+            if (rc == FAILURE) {
+                network = conn->broken;
+                /* SDAM: errors from connections of an older generation are stale; an interrupted connection's error
+                 * comes from a clear that already happened */
+                if (conn->generation != s->generation || (err->flags & SWM_ERRF_POOL_CLEARED)) sdam_skip = 1;
+            }
             if (pinned_use) {
                 if (conn->broken) {
                     /* the pinned connection is gone: release it, the owner must not use it again */
@@ -4283,12 +5310,14 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
 
         (void) labels_src;
         if (network) {
-            if (!c->load_balanced) server_set_unknown(c, s, err->msg ? ZSTR_VAL(err->msg) : "network error", 1);
+            if (!c->load_balanced && !sdam_skip && !swm_error_has_label(err, "SystemOverloadedError")) {
+                server_set_unknown(c, s, err->msg ? ZSTR_VAL(err->msg) : "network error", 1);
+            }
             if (sess) sess->ss.dirty = 1;
             if (iss) iss->dirty = 1;
             if (in_txn && !o->txn_control) swm_error_add_label(err, "TransientTransactionError");
             if (retryable && write) swm_error_add_label(err, "RetryableWriteError");
-        } else if (!c->load_balanced && err->kind == SWM_ERR_SERVER && code_in(err->code, state_change_codes)) {
+        } else if (!c->load_balanced && !sdam_skip && err->kind == SWM_ERR_SERVER && code_in(err->code, state_change_codes)) {
             server_set_unknown(c, s, err->msg ? ZSTR_VAL(err->msg) : "state change", err->code == 91 || err->code == 11600);
         }
         if (o->txn_control && zend_string_equals_literal(cmd_name, "commitTransaction")

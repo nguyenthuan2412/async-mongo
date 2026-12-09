@@ -1,5 +1,53 @@
 # Changelog
 
+## 1.1.0
+
+### Connection pool (CMAP)
+
+Every server now has a connection pool that follows the MongoDB Connection Monitoring and Pooling specification. It
+passes all 33 cmap-format spec tests, which run in CI (`testsuite/cmap.php`, failPoint tests included).
+
+- Pool states: paused until the server's first successful check, ready, paused again when cleared, closed.
+- A fair FIFO wait queue. A waiting task suspends only its own coroutine or fiber, and is woken when a connection comes
+  back or a slot opens. The previous implementation polled every millisecond.
+- New URI options:
+  - `minPoolSize`: connections kept open by background tasks in the coroutine and fiber runtimes;
+  - `maxConnecting` (default 2): limits the number of connections opened at the same time.
+  - `maxPoolSize` now counts connections being opened as well.
+- `waitQueueTimeoutMS` (`timeoutMS` takes precedence). The timeout error is now `ConnectionTimeoutException`:
+  *Timed out while checking out a connection from connection pool*.
+- Clearing a pool:
+  - fails every queued checkout at once with a retryable error;
+  - closes idle connections of the old generation;
+  - with a server monitor timeout, also interrupts the operations in progress on that server.
+- SDAM error handling:
+  - errors from connections of an older generation are ignored;
+  - a failed handshake marks the server unknown and clears its pool before the connection is reported closed;
+  - network errors while opening a connection get the backpressure labels `SystemOverloadedError` and `RetryableError`,
+    and do not clear the pool.
+- Fork safety: after `pcntl_fork()`, the child abandons the inherited connections without touching their sockets, and
+  opens its own.
+- Monitoring:
+  - `AsyncMongo\Driver\Monitoring\ConnectionPoolSubscriber` with the 11 CMAP events (`ConnectionPoolCreatedEvent` …
+    `ConnectionCheckedInEvent`);
+  - `Server::getPoolStats()`.
+
+### Connections kept across requests (PHP-FPM, Apache, `php -S`)
+
+- When a client is released, its idle connections are parked as persistent streams, together with its monitoring
+  connection and a topology snapshot.
+- The next client in the same process with the same URI, URI options and driver options takes them over. Its first
+  command needs no connect, handshake, authentication or topology scan.
+- Parked connections are checked for liveness and `maxIdleTimeMS` before reuse.
+- Opt out with the driver option `disableClientPersistence`.
+- Not used in the CLI, under ZTS, in load-balanced mode or inside an async runtime.
+
+### Fixed
+
+- **Crash on the second request of a PHP-FPM / Apache / `php -S` process.** The list of live clients was allocated in
+  request memory but kept across requests. 1.0.0 is affected under every SAPI that serves more than one request per
+  process; upgrading is recommended.
+
 ## 1.0.0
 
 The project is now **async-mongo**. It is no longer tied to Swoole: the same extension runs on every common PHP async runtime and in plain blocking PHP.

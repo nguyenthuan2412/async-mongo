@@ -1,0 +1,113 @@
+<?php
+/**
+ * Connections kept across requests (PHP-FPM style): runs a php -S server (the cli-server SAPI serves every request
+ * from one process, like an FPM worker) and checks that requests reuse the parked socket, that
+ * disableClientPersistence opens fresh ones, and that a client closed explicitly does not park anything.
+ *   php -d extension=modules/async_mongo.so testsuite/persistence.php
+ * Env: SWM_RS_URI (default mongodb://127.0.0.1:27119/?replicaSet=rs0)
+ */
+declare(strict_types=1);
+
+$uri = getenv('SWM_RS_URI') ?: 'mongodb://127.0.0.1:27119/?replicaSet=rs0';
+$dir = sys_get_temp_dir() . '/async-mongo-persist-' . getmypid();
+@mkdir($dir);
+file_put_contents("$dir/index.php", <<<'PHP'
+<?php
+use AsyncMongo\Driver\{Command, Manager};
+$opts = isset($_GET['off']) ? ['disableClientPersistence' => true] : [];
+$uri = getenv('SWM_RS_URI') . (isset($_GET['hb']) ? '&heartbeatFrequencyMS=500' : '');
+function run(string $uri, array $opts): string {
+    $m = new Manager($uri, [], $opts);   // released at the end of the function, like most application code
+    $me = $m->executeCommand('admin', new Command(['whatsmyuri' => 1]))->toArray()[0]->you;
+    if (isset($_GET['close'])) $m->close();
+    return $me;
+}
+echo json_encode(['you' => run($uri, $opts), 'pid' => getmypid()]);
+PHP);
+
+$port = 20000 + getmypid() % 20000;
+$ini = php_ini_loaded_file();
+$cmd = [PHP_BINARY];
+foreach (explode(' ', getenv('SWM_PHP_ARGS') ?: '') as $a) if ($a !== '') $cmd[] = $a;
+// the same extension as this process: pass on -d extension=... when it was not loaded from php.ini
+if (!$ini || !str_contains((string) file_get_contents($ini), 'async_mongo')) {
+    foreach (glob(dirname(__DIR__) . '/modules/async_mongo.so') ?: [] as $so) { $cmd[] = '-d'; $cmd[] = "extension=$so"; }
+}
+array_push($cmd, '-S', "127.0.0.1:$port", '-t', $dir);
+$proc = proc_open($cmd, [0 => ['pipe', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => ['file', "$dir/server.log", 'w']], $pipes, null, ['SWM_RS_URI' => $uri] + getenv());
+for ($i = 0; $i < 100 && !@fsockopen('127.0.0.1', $port); $i++) usleep(50000);
+
+$pass = $fail = 0;
+function get(int $port, string $q = ''): array
+{
+    $r = @file_get_contents("http://127.0.0.1:$port/?$q");
+    if ($r === false) throw new RuntimeException('request failed (server crashed?)');
+    return json_decode($r, true, 512, JSON_THROW_ON_ERROR);
+}
+function check(string $name, callable $fn): void
+{
+    global $pass, $fail;
+    try {
+        $fn();
+        $pass++;
+        echo "  ✓ $name\n";
+    } catch (Throwable $e) {
+        $fail++;
+        echo "  ✗ $name\n    " . $e->getMessage() . "\n";
+    }
+}
+function same(mixed $a, mixed $b, string $what): void
+{
+    if ($a !== $b) throw new RuntimeException("$what: " . json_encode($a) . ' !== ' . json_encode($b));
+}
+
+echo "Persistence across requests (php -S)\n";
+check('requests in one process reuse the parked connection', function () use ($port) {
+    $a = get($port);
+    $b = get($port);
+    $c = get($port);
+    same($a['pid'], $c['pid'], 'one server process');
+    same($a['you'], $b['you'], 'second request, client address');
+    same($b['you'], $c['you'], 'third request, client address');
+});
+check('disableClientPersistence opens a new connection per request', function () use ($port) {
+    same(get($port, 'off=1')['you'] !== get($port, 'off=1')['you'], true, 'different client addresses');
+});
+check('an explicitly closed client parks nothing', function () use ($port) {
+    $a = get($port, 'close=1&x=1');
+    same($a['you'] !== get($port, 'close=1&x=1')['you'], true, 'different client addresses');
+});
+check('rescans after heartbeatFrequencyMS reuse the parked monitoring connection too', function () use ($port) {
+    $a = get($port, 'hb=1');
+    usleep(700000);
+    $b = get($port, 'hb=1');
+    usleep(700000);
+    same($a['you'], get($port, 'hb=1')['you'], 'client address');
+    same($a['you'], $b['you'], 'client address');
+});
+check('20 more requests, no crash', function () use ($port) {
+    for ($i = 0; $i < 20; $i++) get($port, $i % 2 ? '' : 'off=1');
+});
+
+check('pcntl_fork(): the child opens its own connection, the parent keeps working', function () use ($uri) {
+    if (!function_exists('pcntl_fork')) { echo "    (skipped: no pcntl)\n"; return; }
+    $m = new AsyncMongo\Driver\Manager($uri);
+    $you = fn () => $m->executeCommand('admin', new AsyncMongo\Driver\Command(['whatsmyuri' => 1]))->toArray()[0]->you;
+    $before = $you();
+    $pid = pcntl_fork();
+    if ($pid === 0) {
+        try { exit($you() !== $before ? 0 : 1); } catch (Throwable) { exit(2); }
+    }
+    pcntl_waitpid($pid, $st);
+    same(pcntl_wexitstatus($st), 0, 'child exit status (1: reused the parent socket, 2: failed)');
+    same($you(), $before, 'parent connection after the child exited');
+});
+
+proc_terminate($proc);
+proc_close($proc);
+$log = (string) @file_get_contents("$dir/server.log");
+if (preg_match('/(Fatal|Warning|Segmentation)[^\n]*/', $log, $m)) { $fail++; echo "  ✗ server log: {$m[0]}\n"; }
+array_map('unlink', glob("$dir/*"));
+@rmdir($dir);
+echo "\n$pass passed, $fail failed\n";
+exit($fail ? 1 : 0);

@@ -34,6 +34,8 @@ zend_class_entry *swm_ce_BulkWriteCommandException;
 zend_class_entry *swm_ce_ServerDescription;
 zend_class_entry *swm_ce_TopologyDescription;
 static zend_class_entry *sdam_ce[9];
+zend_class_entry *swm_ce_ConnectionPoolSubscriber;
+static zend_class_entry *cmap_ce[11];
 
 static zend_object_handlers manager_handlers, server_handlers, session_handlers, cursor_handlers;
 
@@ -626,6 +628,34 @@ void swm_new_sdam_event(zval *out, int kind, zend_string *host, zend_long port, 
     if (err) { zval ex; swm_error_to_exception(err, &ex); prop_set(o, 7, &ex); zval_ptr_dtor(&ex); }
     ZVAL_FALSE(&f);
     prop_set(o, 8, &f);
+}
+
+/* CMAP event props: 0 host 1 port 2 connectionId 3 durationMicros 4 reason 5 options 6 serviceId 7 interruptInUseConnections */
+GETTER(Monitoring_CmapEvent, getHost, 0)
+GETTER(Monitoring_CmapEvent, getPort, 1)
+GETTER(Monitoring_CmapEvent, getConnectionId, 2)
+GETTER(Monitoring_CmapEvent, getDurationMicros, 3)
+GETTER(Monitoring_CmapEvent, getReason, 4)
+GETTER(Monitoring_CmapEvent, getOptions, 5)
+GETTER(Monitoring_CmapEvent, getServiceId, 6)
+GETTER(Monitoring_CmapEvent, getInterruptInUseConnections, 7)
+
+void swm_new_cmap_event(zval *out, int kind, zend_string *host, zend_long port, zend_long conn_id, int64_t duration_us,
+                        const char *reason, zval *options, zval *service_id, zend_bool interrupt)
+{
+    zend_object *o;
+    zval b;
+    object_init_ex(out, cmap_ce[kind]);
+    o = Z_OBJ_P(out);
+    prop_set_str(o, 0, zend_string_copy(host));
+    prop_set_long(o, 1, port);
+    prop_set_long(o, 2, conn_id);
+    prop_set_long(o, 3, (zend_long) duration_us);
+    if (reason) prop_set_str(o, 4, zend_string_init(reason, strlen(reason), 0));
+    if (options) prop_set(o, 5, options);
+    if (service_id && Z_TYPE_P(service_id) != IS_UNDEF) prop_set(o, 6, service_id);
+    ZVAL_BOOL(&b, interrupt);
+    prop_set(o, 7, &b);
 }
 
 /* ============================================================== Manager */
@@ -2581,13 +2611,34 @@ PHP_METHOD(AsyncMongo_Driver_Manager, createClientEncryption)
 /* @internal entry point for background coroutines (topology monitoring) */
 PHP_METHOD(AsyncMongo_Driver_Manager, __swmTask)
 {
-    zend_long id;
+    zend_long id, kind = 0;
     zend_string *address;
-    ZEND_PARSE_PARAMETERS_START(2, 2)
+    ZEND_PARSE_PARAMETERS_START(2, 3)
         Z_PARAM_LONG(id)
         Z_PARAM_STR(address)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_LONG(kind)
     ZEND_PARSE_PARAMETERS_END();
-    swm_client_task(id, address);
+    swm_client_task(id, address, kind);
+}
+
+/* @internal CMAP spec test runner: drives a stand-alone connection pool (init, ready, checkOut, checkIn, clear,
+ * close, stats) */
+PHP_METHOD(AsyncMongo_Driver_Manager, __swmPool)
+{
+    swm_manager_obj *m = THIS_MANAGER();
+    zend_string *op;
+    zval *arg = NULL;
+    swm_error err;
+    ZEND_PARSE_PARAMETERS_START(1, 2)
+        Z_PARAM_STR(op)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_ZVAL(arg)
+    ZEND_PARSE_PARAMETERS_END();
+    if (!m->client) { swm_throw(swm_ce_LogicException, "Manager is closed"); RETURN_THROWS(); }
+    swm_error_init(&err);
+    swm_client_pool_test(m->client, op, arg, return_value, &err);
+    if (err.kind != SWM_ERR_NONE) { zval_ptr_dtor(return_value); ZVAL_NULL(return_value); swm_error_throw(&err); RETURN_THROWS(); }
 }
 
 /* the connection string with credentials redacted, built from the parsed components */
@@ -2631,6 +2682,18 @@ PHP_METHOD(AsyncMongo_Driver_Manager, close)
 /* ======================================================== Server methods */
 #define THIS_SERVER() swm_server_from(THIS_OBJ)
 #define ENSURE_SERVER(s) do { if (!(s)->client) { swm_throw(swm_ce_LogicException, "Server is not initialized"); RETURN_THROWS(); } } while (0)
+
+/* the connection pool of this server right now: state, generation and connection counts */
+PHP_METHOD(AsyncMongo_Driver_Server, getPoolStats)
+{
+    swm_server_obj *s = THIS_SERVER();
+    ZEND_PARSE_PARAMETERS_NONE();
+    ENSURE_SERVER(s);
+    if (swm_client_pool_stats(s->client, s->address, return_value) == FAILURE) {
+        swm_throw(swm_ce_LogicException, "Server %s is no longer part of the topology", ZSTR_VAL(s->address));
+        RETURN_THROWS();
+    }
+}
 
 PHP_METHOD(AsyncMongo_Driver_Server, executeCommand)
 {
@@ -3271,6 +3334,11 @@ ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(ai_swm_task, 0, 2, IS_VOID, 0)
     ZEND_ARG_TYPE_INFO(0, id, IS_LONG, 0)
     ZEND_ARG_TYPE_INFO(0, address, IS_STRING, 0)
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, kind, IS_LONG, 0, "0")
+ZEND_END_ARG_INFO()
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(ai_swm_pool, 0, 1, IS_MIXED, 0)
+    ZEND_ARG_TYPE_INFO(0, op, IS_STRING, 0)
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, arg, IS_MIXED, 0, "null")
 ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(ai_swm_parse_uri, 0, 1, IS_ARRAY, 0)
     ZEND_ARG_TYPE_INFO(0, uri, IS_STRING, 0)
@@ -3458,6 +3526,7 @@ static const zend_function_entry manager_methods[] = {
     ME(Manager, createClientEncryption, ai_cce)
     ME(Manager, close, ai_void)
     PHP_ME(AsyncMongo_Driver_Manager, __swmTask, ai_swm_task, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+    PHP_ME(AsyncMongo_Driver_Manager, __swmPool, ai_swm_pool, ZEND_ACC_PUBLIC)
     PHP_ME(AsyncMongo_Driver_Manager, __swmParseUri, ai_swm_parse_uri, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_FE_END
 };
@@ -3480,6 +3549,7 @@ static const zend_function_entry server_methods[] = {
     ME(Server, isArbiter, ai_bool)
     ME(Server, isHidden, ai_bool)
     ME(Server, isPassive, ai_bool)
+    ME(Server, getPoolStats, ai_array)
     PHP_FE_END
 };
 static const zend_function_entry rp_methods[] = {
@@ -3713,6 +3783,39 @@ static const zend_function_entry command_subscriber_methods[] = {
     PHP_FE_END
 };
 
+#define CME(name, ai) PHP_MALIAS(AsyncMongo_Driver_Monitoring_CmapEvent, name, name, ai, ZEND_ACC_PUBLIC | ZEND_ACC_FINAL)
+#define CMAP_ADDR CME(getHost, ai_string) CME(getPort, ai_long)
+static const zend_function_entry ev_pool_created[] = { CMAP_ADDR CME(getOptions, ai_array) PHP_FE_END };
+static const zend_function_entry ev_pool_plain[] = { CMAP_ADDR PHP_FE_END };
+static const zend_function_entry ev_pool_cleared[] = { CMAP_ADDR CME(getServiceId, ai_object_null) CME(getInterruptInUseConnections, ai_bool) PHP_FE_END };
+static const zend_function_entry ev_conn_plain[] = { CMAP_ADDR CME(getConnectionId, ai_long) PHP_FE_END };
+static const zend_function_entry ev_conn_ready[] = { CMAP_ADDR CME(getConnectionId, ai_long) CME(getDurationMicros, ai_long) PHP_FE_END };
+static const zend_function_entry ev_conn_closed[] = { CMAP_ADDR CME(getConnectionId, ai_long) CME(getReason, ai_string) PHP_FE_END };
+static const zend_function_entry ev_checkout_failed[] = { CMAP_ADDR CME(getReason, ai_string) CME(getDurationMicros, ai_long) PHP_FE_END };
+static const zend_function_entry ev_checked_out[] = { CMAP_ADDR CME(getConnectionId, ai_long) CME(getDurationMicros, ai_long) PHP_FE_END };
+
+#define CMAP_ARG(n, cls) ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(n, 0, 1, IS_VOID, 0) ZEND_ARG_OBJ_INFO(0, event, cls, 0) ZEND_END_ARG_INFO()
+CMAP_ARG(ai_cp_created, AsyncMongo\\Driver\\Monitoring\\ConnectionPoolCreatedEvent)
+CMAP_ARG(ai_cp_ready, AsyncMongo\\Driver\\Monitoring\\ConnectionPoolReadyEvent)
+CMAP_ARG(ai_cp_cleared, AsyncMongo\\Driver\\Monitoring\\ConnectionPoolClearedEvent)
+CMAP_ARG(ai_cp_closed, AsyncMongo\\Driver\\Monitoring\\ConnectionPoolClosedEvent)
+CMAP_ARG(ai_c_created, AsyncMongo\\Driver\\Monitoring\\ConnectionCreatedEvent)
+CMAP_ARG(ai_c_ready, AsyncMongo\\Driver\\Monitoring\\ConnectionReadyEvent)
+CMAP_ARG(ai_c_closed, AsyncMongo\\Driver\\Monitoring\\ConnectionClosedEvent)
+CMAP_ARG(ai_c_co_started, AsyncMongo\\Driver\\Monitoring\\ConnectionCheckOutStartedEvent)
+CMAP_ARG(ai_c_co_failed, AsyncMongo\\Driver\\Monitoring\\ConnectionCheckOutFailedEvent)
+CMAP_ARG(ai_c_out, AsyncMongo\\Driver\\Monitoring\\ConnectionCheckedOutEvent)
+CMAP_ARG(ai_c_in, AsyncMongo\\Driver\\Monitoring\\ConnectionCheckedInEvent)
+#define CMAP_ABS(name, ai) ZEND_ABSTRACT_ME_WITH_FLAGS(AsyncMongo_Driver_Monitoring_ConnectionPoolSubscriber, name, ai, ZEND_ACC_PUBLIC | ZEND_ACC_ABSTRACT)
+static const zend_function_entry cmap_subscriber_methods[] = {
+    CMAP_ABS(connectionPoolCreated, ai_cp_created) CMAP_ABS(connectionPoolReady, ai_cp_ready)
+    CMAP_ABS(connectionPoolCleared, ai_cp_cleared) CMAP_ABS(connectionPoolClosed, ai_cp_closed)
+    CMAP_ABS(connectionCreated, ai_c_created) CMAP_ABS(connectionReady, ai_c_ready) CMAP_ABS(connectionClosed, ai_c_closed)
+    CMAP_ABS(connectionCheckOutStarted, ai_c_co_started) CMAP_ABS(connectionCheckOutFailed, ai_c_co_failed)
+    CMAP_ABS(connectionCheckedOut, ai_c_out) CMAP_ABS(connectionCheckedIn, ai_c_in)
+    PHP_FE_END
+};
+
 static zend_class_entry *reg_value(const char *name, const zend_function_entry *m, const char **props)
 {
     zend_class_entry ce, *r;
@@ -3838,6 +3941,22 @@ void swm_driver_minit(void)
         INIT_CLASS_ENTRY(ce, "AsyncMongo\\Driver\\Monitoring\\SDAMSubscriber", sdam_subscriber_methods);
         swm_ce_SDAMSubscriber = zend_register_internal_interface(&ce);
         zend_class_implements(swm_ce_SDAMSubscriber, 1, swm_ce_Subscriber);
+    }
+    {
+        static const char *p_cev[] = {"host", "port", "connectionId", "durationMicros", "reason", "options", "serviceId", "interruptInUseConnections", NULL};
+        static const char *names[11] = {"ConnectionPoolCreatedEvent", "ConnectionPoolReadyEvent", "ConnectionPoolClearedEvent",
+            "ConnectionPoolClosedEvent", "ConnectionCreatedEvent", "ConnectionReadyEvent", "ConnectionClosedEvent",
+            "ConnectionCheckOutStartedEvent", "ConnectionCheckOutFailedEvent", "ConnectionCheckedOutEvent", "ConnectionCheckedInEvent"};
+        const zend_function_entry *tables[11] = {ev_pool_created, ev_pool_plain, ev_pool_cleared, ev_pool_plain, ev_conn_plain,
+            ev_conn_ready, ev_conn_closed, ev_pool_plain, ev_checkout_failed, ev_checked_out, ev_conn_plain};
+        char buf[128];
+        for (int i = 0; i < 11; i++) {
+            snprintf(buf, sizeof(buf), "AsyncMongo\\Driver\\Monitoring\\%s", names[i]);
+            cmap_ce[i] = reg_value(buf, tables[i], p_cev);
+        }
+        INIT_CLASS_ENTRY(ce, "AsyncMongo\\Driver\\Monitoring\\ConnectionPoolSubscriber", cmap_subscriber_methods);
+        swm_ce_ConnectionPoolSubscriber = zend_register_internal_interface(&ce);
+        zend_class_implements(swm_ce_ConnectionPoolSubscriber, 1, swm_ce_Subscriber);
     }
 
 #define RP_CONST_S(n, v) zend_declare_class_constant_string(swm_ce_ReadPreference, ZEND_STRL(n), v)

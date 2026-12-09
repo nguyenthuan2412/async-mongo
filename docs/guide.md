@@ -109,11 +109,17 @@ $client = new Client('mongodb://localhost', [
 ```
 
 Connecting is lazy: nothing is sent until the first operation. A `Client` is cheap to keep and safe to share between coroutines,
-so create it once and reuse it. Do not create one per request.
+so in a long-running worker (Swoole, Swow, AMPHP, ReactPHP) create it once and reuse it. Under php-fpm you may create it
+in every request: the connections and the topology are kept in the worker process between requests (see
+[PHP-FPM and other web servers](../README.md#php-fpm-and-other-web-servers)).
 
 | Common URI option | Default | Meaning |
 |---|---|---|
 | `maxPoolSize` | 100 | Maximum connections per server (= maximum concurrent operations per server) |
+| `minPoolSize` | 0 | Connections per server kept open in the background (coroutine / fiber runtimes) |
+| `maxConnecting` | 2 | Connections per server opened at the same time |
+| `maxIdleTimeMS` | 0 (none) | Close connections idle for longer than this |
+| `waitQueueTimeoutMS` | `serverSelectionTimeoutMS` | How long to wait for a connection when the pool is full |
 | `serverSelectionTimeoutMS` | 30000 | How long to wait for a suitable server |
 | `connectTimeoutMS` | 10000 | TCP / TLS connect timeout |
 | `socketTimeoutMS` | 0 (none) | Per read/write timeout |
@@ -616,8 +622,10 @@ $server->on('request', function ($req, $res) {
 $server->start();
 ```
 
-- Create the client in `workerStart`, **not** before `$server->start()`. Connections must not be shared across forked processes.
+- Create the client in `workerStart`, **not** before `$server->start()`. A client created before the fork still works in
+  every worker (each worker drops the inherited connections and opens its own), but nothing is gained.
 - Total connections to MongoDB ≈ `worker_num × maxPoolSize` per server. Keep that within the server's connection limit.
+- Pool behaviour, events and `Server::getPoolStats()`: see [Connection pool](../README.md#connection-pool).
 
 **External pool libraries** (for example a framework connection pool): give each pooled client a single connection and let the pool limit concurrency:
 
