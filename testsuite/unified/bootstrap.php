@@ -31,6 +31,8 @@ foreach (array_merge($fns['internal'], $fns['user']) as $f) {
     $short = substr($target, strrpos($target, '\\') + 1);
     eval("namespace $ns; function $short(...\$a) { return \\$name(...\$a); }");
 }
+/* amp / react runtimes (SWM_UNIFIED_RUNTIME): their composer autoloader */
+if (getenv('SWM_VENDOR')) require getenv('SWM_VENDOR');
 $loader = require __DIR__ . '/vendor/autoload.php';
 $loader->setPsr4('MongoDB\\', []);
 $loader->setPsr4('MongoDB\\Tests\\', [__DIR__ . '/tests/']);

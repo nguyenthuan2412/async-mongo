@@ -129,6 +129,8 @@ in every request: the connections and the topology are kept in the worker proces
 | `w`, `journal`, `wtimeoutMS` | server default | Write concern |
 | `readConcernLevel` | server default | `local`, `majority`, `snapshot`… |
 | `retryReads`, `retryWrites` | true | Retry once after a network error or failover |
+| `maxAdaptiveRetries` | 2 | Retries after a "server overloaded" error (MongoDB 8.2+), with a growing random delay |
+| `enableOverloadRetargeting` | false | Retry an overloaded request on another server when there is one |
 | `compressors` | none | `zstd`, `zlib`, `snappy` |
 | `directConnection` | false | Talk to one host only, without discovering the replica set |
 | `loadBalanced` | false | Connect through a load balancer to mongos |

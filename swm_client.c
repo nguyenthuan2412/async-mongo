@@ -81,6 +81,7 @@ typedef struct {
     rp_mode mode;
     zval *tags;             /* borrowed: array of tag sets */
     zend_long max_staleness;
+    zend_string *avoid;     /* borrowed: server to deprioritize (the one a retried attempt failed on) */
 } readpref;
 
 typedef struct _swm_conn {
@@ -218,6 +219,8 @@ struct _swm_client {
     zend_string *persist_key;   /* connections and topology kept across requests under this key (NULL: not) */
     zend_bool retry_writes;
     zend_bool retry_reads;
+    zend_long max_adaptive_retries;   /* client backpressure: retries after overload errors */
+    zend_bool overload_retargeting;   /* enableOverloadRetargeting */
     zend_bool tls;
     php_stream_context *ctx;
     zval ctx_zv;
@@ -779,6 +782,12 @@ static int interpret_options(swm_client *c, zend_bool srv, swm_error *err)
     c->timeout = opt_long(c, "timeoutms", 0) * 1000;
     c->retry_writes = opt_bool(c, "retrywrites", 1);
     c->retry_reads = opt_bool(c, "retryreads", 1);
+    c->max_adaptive_retries = opt_long(c, "maxadaptiveretries", 2);
+    if (c->max_adaptive_retries < 0) {
+        swm_error_set(err, SWM_ERR_ARG, 0, "maxAdaptiveRetries must be greater than or equal to 0");
+        return FAILURE;
+    }
+    c->overload_retargeting = opt_bool(c, "enableoverloadretargeting", 0);
     c->direct = opt_bool(c, "directconnection", 0);
     c->set_name = opt_str(c, "replicaset");
     c->appname = opt_str(c, "appname");
@@ -921,7 +930,7 @@ static int interpret_options(swm_client *c, zend_bool srv, swm_error *err)
     /* read preference */
     array_init(&c->read_pref);
     if ((s = opt_str(c, "readpreference"))) {
-        readpref rp;
+        readpref rp = {0};
         zval tmp;
         ZVAL_STR(&tmp, s);
         if (parse_read_pref(&tmp, &rp, err) == FAILURE) { zval_ptr_dtor(&tmp); return FAILURE; }
@@ -935,7 +944,7 @@ static int interpret_options(swm_client *c, zend_bool srv, swm_error *err)
     }
     if ((l = opt_long(c, "maxstalenessseconds", -1)) > 0) add_assoc_long(&c->read_pref, "maxStalenessSeconds", l);
     {
-        readpref rp;
+        readpref rp = {0};
         if (parse_read_pref(&c->read_pref, &rp, err) == FAILURE) return FAILURE;
     }
 
@@ -1057,7 +1066,10 @@ static int parse_uri(swm_client *c, zend_string *uri, zval *uri_options, swm_err
         swm_error_set(err, SWM_ERR_ARG, 0, "URI must contain at least one host");
         return FAILURE;
     }
-    return interpret_options(c, srv, err);
+    if (interpret_options(c, srv, err) == FAILURE) return FAILURE;
+    /* SDAM: the initial topology type (Single for directConnection, ReplicaSetNoPrimary with a replica set name) */
+    c->topo = c->direct ? TOPO_SINGLE : (c->set_name && !c->load_balanced ? TOPO_RS_NO_PRIMARY : TOPO_UNKNOWN);
+    return SUCCESS;
 #undef URI_ERR
 }
 
@@ -2455,6 +2467,7 @@ static void build_hello(swm_client *c, zval *cmd, zend_bool legacy, zend_bool ha
     array_init(cmd);
     add_assoc_long(cmd, legacy ? "isMaster" : "hello", 1);
     add_assoc_bool(cmd, "helloOk", 1);
+    if (handshake) add_assoc_string(cmd, "backpressure", "2");   /* client backpressure spec version */
     if (c->api_version) {
         add_assoc_str(cmd, "apiVersion", zend_string_copy(c->api_version));
         if (c->api_strict >= 0) add_assoc_bool(cmd, "apiStrict", c->api_strict);
@@ -2692,7 +2705,8 @@ static swm_conn *conn_open(swm_client *c, swm_server *s, zend_bool do_auth, zval
     conn->persist_id = persist_id;
     conn->rt_kind = kind;
     conn->nonblock = polling_connect; /* the actual socket mode; swm_io_prepare() switches it for the runtime in use */
-    conn_set_timeout(conn, c->socket_timeout);
+    /* SDAM: monitoring connections (no authentication) use connectTimeoutMS as their socket timeout */
+    conn_set_timeout(conn, do_auth ? c->socket_timeout : c->connect_timeout);
     conn->server = s;
     server_addref(s);
     conn->generation = s->generation;
@@ -2871,6 +2885,38 @@ static void emit_server_event(swm_client *c, int kind, const char *method, swm_s
     zval_ptr_dtor(&ev);
 }
 
+/* What makes two server descriptions different for SDAM events (server discovery and monitoring spec, "Server
+ * Description Equality"): everything but the round trip time and the update time. */
+static void server_signature(swm_server *s, smart_str *sig)
+{
+    static const char *keys[] = {"setName", "setVersion", "electionId", "primary", "hosts", "passives", "arbiters",
+        "tags", "logicalSessionTimeoutMinutes", "topologyVersion", "minWireVersion", "maxWireVersion", "me", NULL};
+    smart_str_appends(sig, srv_type_names[s->type]);
+    smart_str_appendc(sig, '\x1f');
+    if (s->error) smart_str_append(sig, s->error);
+    if (s->type != SRV_UNKNOWN && Z_TYPE(s->hello) == IS_ARRAY) {
+        zval sub, *v;
+        swm_error e;
+        array_init(&sub);
+        for (int i = 0; keys[i]; i++) {
+            if ((v = hfind(&s->hello, keys[i]))) { Z_TRY_ADDREF_P(v); add_assoc_zval(&sub, keys[i], v); }
+        }
+        swm_error_init(&e);
+        smart_str_appendc(sig, '\x1f');
+        swm_bson_encode(sig, &sub, &e);
+        swm_error_clear(&e);
+        zval_ptr_dtor(&sub);
+    }
+}
+
+static zend_string *server_signature_str(swm_server *s)
+{
+    smart_str sig = {0};
+    server_signature(s, &sig);
+    smart_str_0(&sig);
+    return sig.s ? sig.s : ZSTR_EMPTY_ALLOC();
+}
+
 static zend_string *topology_signature(swm_client *c)
 {
     smart_str sig = {0};
@@ -2880,7 +2926,7 @@ static zend_string *topology_signature(swm_client *c)
         smart_str_appendc(&sig, '|');
         smart_str_append(&sig, c->servers[i]->address);
         smart_str_appendc(&sig, '=');
-        smart_str_appends(&sig, srv_type_names[c->servers[i]->type]);
+        server_signature(c->servers[i], &sig);
     }
     smart_str_0(&sig);
     return sig.s;
@@ -2894,6 +2940,53 @@ static void server_set_unknown(swm_client *c, swm_server *s, const char *msg, in
     s->error = msg ? zend_string_init(msg, strlen(msg), 0) : NULL;
     s->last_update = swm_now_us();
     c->last_scan = 0; /* force a rescan before the next selection */
+    if (clear_pool) pool_clear(c, s, clear_pool == 2);
+}
+
+static void update_topology_type(swm_client *c);
+
+/* server_set_unknown() for errors seen outside a server check (application errors, a stale primary): the server
+ * description changes here, not in server_check(), so emit ServerDescriptionChanged (and TopologyDescriptionChanged
+ * unless a scan is running, which reports the topology change itself) before clearing the pool. */
+static void server_mark_unknown(swm_client *c, swm_server *s, const char *msg, int clear_pool)
+{
+    zend_bool sdam = has_sdam(c);
+    zval prev, prev_td;
+    zend_string *prev_sig = NULL, *prev_ssig = NULL;
+    if (sdam) {
+        prev_ssig = server_signature_str(s);
+        server_desc(s, &prev);
+        if (!c->scanning) { topology_desc(c, &prev_td); prev_sig = topology_signature(c); }
+    }
+    server_set_unknown(c, s, msg, 0);
+    if (!c->scanning) update_topology_type(c);
+    if (sdam) {
+        zval ev, now;
+        zend_string *ssig = server_signature_str(s);
+        if (!zend_string_equals(ssig, prev_ssig)) {
+            server_desc(s, &now);
+            swm_new_sdam_event(&ev, 0, s->host, s->port, &c->topology_id, &now, &prev, 0, NULL, NULL);
+            notify_sdam(c, "serverchanged", &ev);
+            zval_ptr_dtor(&ev);
+            zval_ptr_dtor(&now);
+        }
+        zend_string_release(ssig);
+        zend_string_release(prev_ssig);
+        zval_ptr_dtor(&prev);
+        if (prev_sig) {
+            zend_string *sig = topology_signature(c);
+            if (!zend_string_equals(sig, prev_sig)) {
+                topology_desc(c, &now);
+                swm_new_sdam_event(&ev, 6, NULL, 0, &c->topology_id, &now, &prev_td, 0, NULL, NULL);
+                notify_sdam(c, "topologychanged", &ev);
+                zval_ptr_dtor(&ev);
+                zval_ptr_dtor(&now);
+            }
+            zend_string_release(sig);
+            zend_string_release(prev_sig);
+            zval_ptr_dtor(&prev_td);
+        }
+    }
     if (clear_pool) pool_clear(c, s, clear_pool == 2);
 }
 
@@ -2969,7 +3062,7 @@ static void server_check(swm_client *c, swm_server *s)
     int64_t t0 = swm_now_us();
     int ok = FAILURE;
     zend_bool sdam = has_sdam(c);
-    srv_type prev_type = s->type;
+    zend_string *prev_sig = sdam ? server_signature_str(s) : NULL;
     swm_error_init(&err);
     ZVAL_UNDEF(&reply);
     ZVAL_UNDEF(&prev);
@@ -3019,13 +3112,18 @@ static void server_check(swm_client *c, swm_server *s)
         /* Server Monitoring spec: a check that timed out also interrupts the connections in use */
         server_set_unknown(c, s, err.msg ? ZSTR_VAL(err.msg) : "unknown error", err.kind == SWM_ERR_TIMEOUT ? 2 : 1);
     }
-    if (sdam && (prev_type != s->type)) {
-        zval ev, now;
-        server_desc(s, &now);
-        swm_new_sdam_event(&ev, 0, s->host, s->port, &c->topology_id, &now, &prev, 0, NULL, NULL);
-        notify_sdam(c, "serverchanged", &ev);
-        zval_ptr_dtor(&ev);
-        zval_ptr_dtor(&now);
+    if (prev_sig) {
+        zend_string *sig = server_signature_str(s);
+        if (!zend_string_equals(sig, prev_sig)) {
+            zval ev, now;
+            server_desc(s, &now);
+            swm_new_sdam_event(&ev, 0, s->host, s->port, &c->topology_id, &now, &prev, 0, NULL, NULL);
+            notify_sdam(c, "serverchanged", &ev);
+            zval_ptr_dtor(&ev);
+            zval_ptr_dtor(&now);
+        }
+        zend_string_release(sig);
+        zend_string_release(prev_sig);
     }
     zval_ptr_dtor(&prev);
     zval_ptr_dtor(&reply);
@@ -3065,7 +3163,7 @@ static void discover(swm_client *c, swm_server *s)
                     if (zend_string_equals_ci(Z_STR_P(h), o->address)) { listed = 1; break; }
                 } ZEND_HASH_FOREACH_END();
                 if (!listed) remove_server(o);
-                else if (o->type == SRV_RS_PRIMARY) server_set_unknown(c, o, "stale primary", 0);
+                else if (o->type == SRV_RS_PRIMARY) server_mark_unknown(c, o, "stale primary", 0);
             }
         }
     } else if (s->type == SRV_STANDALONE && (c->set_name || c->nservers > 1)) {
@@ -3146,8 +3244,30 @@ static void topology_scan(swm_client *c)
     zend_bool sdam;
     zval prev_td;
     zend_string *prev_sig = NULL;
+    if (!c->topology_opened && has_sdam(c)) {
+        /* SDAM monitoring: TopologyOpening first, ServerOpening for the seeds, then the first
+         * TopologyDescriptionChanged, from an "unknown" description with no servers to the initial one */
+        zval ev, none, empty, now;
+        swm_new_sdam_event(&ev, 7, NULL, 0, &c->topology_id, NULL, NULL, 0, NULL, NULL);
+        notify_sdam(c, "topologyopening", &ev);
+        zval_ptr_dtor(&ev);
+        for (int i = 0; i < c->nservers; i++) emit_server_event(c, 1, "serveropening", c->servers[i]);
+        array_init(&none);
+        swm_new_topology_description(&empty, "Unknown", &none);
+        zval_ptr_dtor(&none);
+        topology_desc(c, &now);
+        swm_new_sdam_event(&ev, 6, NULL, 0, &c->topology_id, &now, &empty, 0, NULL, NULL);
+        notify_sdam(c, "topologychanged", &ev);
+        zval_ptr_dtor(&ev);
+        zval_ptr_dtor(&now);
+        zval_ptr_dtor(&empty);
+    }
+    c->topology_opened = 1;
     if (c->load_balanced) {
         /* load balanced mode: no monitoring, the single seed is the load balancer */
+        zval lb_prev;
+        sdam = has_sdam(c) && c->topo != TOPO_LOAD_BALANCED;
+        if (sdam) topology_desc(c, &lb_prev);
         for (int i = 0; i < c->nservers; i++) {
             if (c->servers[i]->type != SRV_LOAD_BALANCER) {
                 c->servers[i]->type = SRV_LOAD_BALANCER;
@@ -3158,21 +3278,21 @@ static void topology_scan(swm_client *c)
         }
         c->topo = TOPO_LOAD_BALANCED;
         c->last_scan = swm_now_us();
-        c->topology_opened = 1;
+        if (sdam) {
+            zval ev, now;
+            topology_desc(c, &now);
+            swm_new_sdam_event(&ev, 6, NULL, 0, &c->topology_id, &now, &lb_prev, 0, NULL, NULL);
+            notify_sdam(c, "topologychanged", &ev);
+            zval_ptr_dtor(&ev);
+            zval_ptr_dtor(&now);
+            zval_ptr_dtor(&lb_prev);
+        }
         return;
     }
     c->scanning = 1;
     swm_client_addref(c);
     sdam = has_sdam(c);
     ZVAL_UNDEF(&prev_td);
-    if (sdam && !c->topology_opened) {
-        zval ev;
-        swm_new_sdam_event(&ev, 7, NULL, 0, &c->topology_id, NULL, NULL, 0, NULL, NULL);
-        notify_sdam(c, "topologyopening", &ev);
-        zval_ptr_dtor(&ev);
-        for (int i = 0; i < c->nservers; i++) emit_server_event(c, 1, "serveropening", c->servers[i]);
-    }
-    c->topology_opened = 1;
     if (sdam) { topology_desc(c, &prev_td); prev_sig = topology_signature(c); }
     for (round = 0; round < 3 && !c->closed; round++) {
         int n = c->nservers, k = 0;
@@ -3203,6 +3323,25 @@ static void topology_scan(swm_client *c)
         for (int i = 0; i < k; i++) {
             if (!snap[i]->removed && !c->closed) discover(c, snap[i]);
             server_release(snap[i]);
+            /* SDAM monitoring: a TopologyDescriptionChanged for every server description that changes it */
+            if (prev_sig && !c->closed) {
+                zend_string *sig;
+                update_topology_type(c);
+                sig = topology_signature(c);
+                if (!zend_string_equals(sig, prev_sig)) {
+                    zval ev, now;
+                    topology_desc(c, &now);
+                    swm_new_sdam_event(&ev, 6, NULL, 0, &c->topology_id, &now, &prev_td, 0, NULL, NULL);
+                    notify_sdam(c, "topologychanged", &ev);
+                    zval_ptr_dtor(&ev);
+                    zval_ptr_dtor(&prev_td);
+                    ZVAL_COPY_VALUE(&prev_td, &now);
+                    zend_string_release(prev_sig);
+                    prev_sig = sig;
+                } else {
+                    zend_string_release(sig);
+                }
+            }
         }
         efree(snap);
     }
@@ -3302,6 +3441,14 @@ static swm_server *choose(swm_client *c, swm_server **cand, int n, readpref *rp)
     return r;
 }
 
+/* Server Selection: the candidates without the deprioritized server, into out (may be empty) */
+static int drop_avoided(swm_server **cand, int n, zend_string *avoid, swm_server **out)
+{
+    int m = 0;
+    for (int i = 0; i < n; i++) if (!avoid || !zend_string_equals(cand[i]->address, avoid)) out[m++] = cand[i];
+    return m;
+}
+
 static swm_server *pick(swm_client *c, readpref *rp, zend_bool write)
 {
     swm_server *primary = NULL, *r = NULL;
@@ -3318,6 +3465,14 @@ static swm_server *pick(swm_client *c, readpref *rp, zend_bool write)
             break;
         case TOPO_SHARDED:
             for (int i = 0; i < c->nservers; i++) if (c->servers[i]->type == SRV_MONGOS) cand[n++] = c->servers[i];
+            if (rp && rp->avoid) {
+                /* deprioritized mongos: another one if there is any (server selection spec) */
+                swm_server **f = emalloc(sizeof(swm_server *) * (n + 1));
+                int m = drop_avoided(cand, n, rp->avoid, f);
+                r = choose(c, f, m, NULL);
+                efree(f);
+                if (r) break;
+            }
             r = choose(c, cand, n, NULL);
             break;
         case TOPO_RS_NO_PRIMARY:
@@ -3346,12 +3501,20 @@ static swm_server *pick(swm_client *c, readpref *rp, zend_bool write)
                 }
                 n = m;
             }
-            switch (rp->mode) {
-                case RP_PRIMARY_PREFERRED: r = primary ? primary : choose(c, cand, n, rp); break;
-                case RP_SECONDARY: r = choose(c, cand, n, rp); break;
-                case RP_SECONDARY_PREFERRED: r = choose(c, cand, n, rp); if (!r) r = primary; break;
-                case RP_NEAREST: if (primary) cand[n++] = primary; r = choose(c, cand, n, rp); break;
-                default: break;
+            /* server selection spec: select without the deprioritized server first, then again with it */
+            for (int pass = rp->avoid ? 0 : 1; pass < 2 && !r; pass++) {
+                swm_server **f = emalloc(sizeof(swm_server *) * (n + 1));
+                swm_server *p = primary;
+                int m = drop_avoided(cand, n, pass == 0 ? rp->avoid : NULL, f);
+                if (pass == 0 && p && zend_string_equals(p->address, rp->avoid)) p = NULL;
+                switch (rp->mode) {
+                    case RP_PRIMARY_PREFERRED: r = p ? p : choose(c, f, m, rp); break;
+                    case RP_SECONDARY: r = choose(c, f, m, rp); break;
+                    case RP_SECONDARY_PREFERRED: r = choose(c, f, m, rp); if (!r) r = p; break;
+                    case RP_NEAREST: if (p) f[m++] = p; r = choose(c, f, m, rp); break;
+                    default: break;
+                }
+                efree(f);
             }
             break;
         default:
@@ -3665,9 +3828,9 @@ static void pool_handshake_error(swm_client *c, swm_server *s, uint64_t generati
     if (c->load_balanced || s->removed || generation != s->generation) return;
     if (swm_error_has_label(err, "SystemOverloadedError")) return;
     if (err->kind == SWM_ERR_SERVER && code_in(err->code, state_change_codes)) {
-        server_set_unknown(c, s, msg, err->code == 91 || err->code == 11600 ? 1 : 0);
+        server_mark_unknown(c, s, msg, err->code == 91 || err->code == 11600 ? 1 : 0);
     } else {
-        server_set_unknown(c, s, msg, 1);
+        server_mark_unknown(c, s, msg, 1);
     }
 }
 
@@ -4496,7 +4659,21 @@ zend_bool swm_client_can_io(swm_client *c)
 void swm_client_close(swm_client *c)
 {
     if (!c->closed && c->topology_opened && !g_shutting_down && has_sdam(c)) {
-        zval ev;
+        /* SDAM monitoring: ServerClosed for every server, the topology becomes Unknown with no servers, then
+         * TopologyClosed */
+        zval ev, prev, now, none;
+        topology_desc(c, &prev);
+        for (int i = 0; i < c->nservers; i++) {
+            if (!c->servers[i]->removed) emit_server_event(c, 2, "serverclosed", c->servers[i]);
+        }
+        array_init(&none);
+        swm_new_topology_description(&now, "Unknown", &none);
+        zval_ptr_dtor(&none);
+        swm_new_sdam_event(&ev, 6, NULL, 0, &c->topology_id, &now, &prev, 0, NULL, NULL);
+        notify_sdam(c, "topologychanged", &ev);
+        zval_ptr_dtor(&ev);
+        zval_ptr_dtor(&now);
+        zval_ptr_dtor(&prev);
         swm_new_sdam_event(&ev, 8, NULL, 0, &c->topology_id, NULL, NULL, 0, NULL, NULL);
         notify_sdam(c, "topologyclosed", &ev);
         zval_ptr_dtor(&ev);
@@ -4581,6 +4758,16 @@ zend_string *swm_client_redacted_uri(swm_client *c)
     return s.s;
 }
 
+/* Zvals of the client that can hold PHP objects (subscribers, the OIDC callback), for the cycle collector of the
+ * owning Manager. Only while that Manager is the client's sole holder: a client still used elsewhere (a session, a
+ * cursor, another wrapper) must not let the collector free what it may still call. */
+void swm_client_gc(swm_client *c, zend_get_gc_buffer *buf)
+{
+    if (!c || c->refcount != 1) return;
+    if (Z_TYPE(c->subscribers) == IS_ARRAY) zend_get_gc_buffer_add_zval(buf, &c->subscribers);
+    if (Z_TYPE(c->oidc_callback) != IS_UNDEF) zend_get_gc_buffer_add_zval(buf, &c->oidc_callback);
+}
+
 void swm_client_release(swm_client *c)
 {
     if (--c->refcount > 0) return;
@@ -4651,7 +4838,7 @@ void swm_client_close_all(void)
 
 zend_string *swm_client_select(swm_client *c, zval *read_pref, zend_bool write, swm_error *err)
 {
-    readpref rp;
+    readpref rp = {0};
     swm_server *s;
     zend_string *r;
     if (parse_read_pref(read_pref ? read_pref : &c->read_pref, &rp, err) == FAILURE) return NULL;
@@ -4962,10 +5149,13 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
     zend_bool started_emitted = 0;
     int attempts = 0;
     int64_t txn_number = 0;
-    readpref rp;
+    readpref rp = {0};
     zend_string *cmd_name = NULL;
     int64_t timeout = o->timeout_us > 0 ? o->timeout_us : c->timeout, deadline = timeout ? swm_now_us() + timeout : 0;
     zend_bool unack = 0, cmd_w0 = 0;
+    zend_bool overload_seen = 0;
+    zend_bool non_overload_failed = 0;   /* a failed attempt was not an overload error: a retried commit uses w:majority */   /* client backpressure: an overload error caps every retry policy */
+    zend_string *avoid = NULL;     /* deprioritized server for the next attempt */
 
     ZVAL_UNDEF(reply);
     swm_error_init(&first_err);
@@ -5043,8 +5233,11 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
         zend_bool pinned_use = 0;
         zend_bool network = 0;
         zend_bool sdam_skip = 0;  /* the error must not change SDAM state (handled by the pool, or a stale generation) */
+        swm_conn *checkin_later = NULL;   /* failed: checked in after the SDAM error handling (pool cleared first) */
         zval *labels_src = NULL;
+        zend_bool txn_started_now = 0;
 
+        rp.avoid = avoid;
         s = NULL;
         if (!pinned && o->prefer && attempts == 0) {
             s = find_server(c, o->prefer);
@@ -5101,7 +5294,7 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
                 zend_hash_str_del(Z_ARRVAL(final), ZEND_STRL("readConcern"));
             }
             if (!o->txn_control) zend_hash_str_del(Z_ARRVAL(final), ZEND_STRL("writeConcern"));
-            if (o->txn_control && attempts > 0 && zend_string_equals_literal(cmd_name, "commitTransaction")) {
+            if (o->txn_control && attempts > 0 && non_overload_failed && zend_string_equals_literal(cmd_name, "commitTransaction")) {
                 zval wc, *old = hfind(&final, "writeConcern");
                 if (old && Z_TYPE_P(old) == IS_ARRAY) ZVAL_ARR(&wc, zend_array_dup(Z_ARRVAL_P(old))); else array_init(&wc);
                 add_assoc_string(&wc, "w", "majority");
@@ -5159,6 +5352,7 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
             if (rem > 1000) add_assoc_long(&final, "maxTimeMS", (zend_long) (rem / 1000));
         }
         if (sess && in_txn && !o->txn_control && sess->state == SWM_TXN_STARTING) {
+            txn_started_now = 1;
             sess->state = SWM_TXN_IN_PROGRESS;
             if (s->type == SRV_MONGOS && !sess->pinned) sess->pinned = zend_string_copy(s->address);
         }
@@ -5243,8 +5437,10 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
                        && hfind(hfind(reply, "cursor"), "id") && zv_long(hfind(hfind(reply, "cursor"), "id"), 0) != 0) {
                 conn->pinned = 1;
                 *o->pin_out = conn;
-            } else {
+            } else if (rc == SUCCESS && reply_ok(reply)) {
                 pool_checkin(c, s, conn);
+            } else {
+                checkin_later = conn;
             }
         }
         zval_ptr_dtor(&final);
@@ -5296,6 +5492,7 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
                     }
                     if (have_implicit) swm_session_pool_release(c, &implicit);
                     if (cmd_name) zend_string_release(cmd_name);
+                    if (avoid) zend_string_release(avoid);
                     swm_error_clear(&first_err);
                     zval_ptr_dtor(&ev_service_id);
                     return SUCCESS;
@@ -5325,36 +5522,69 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
 
         (void) labels_src;
         if (network) {
-            if (!c->load_balanced && !sdam_skip && !swm_error_has_label(err, "SystemOverloadedError")) {
-                server_set_unknown(c, s, err->msg ? ZSTR_VAL(err->msg) : "network error", 1);
+            /* SDAM: a network timeout while running an operation does not mark the server unknown */
+            if (!c->load_balanced && !sdam_skip && !swm_error_has_label(err, "SystemOverloadedError")
+                && !(err->kind == SWM_ERR_TIMEOUT && conn)) {
+                server_mark_unknown(c, s, err->msg ? ZSTR_VAL(err->msg) : "network error", 1);
             }
             if (sess) sess->ss.dirty = 1;
             if (iss) iss->dirty = 1;
             if (in_txn && !o->txn_control) swm_error_add_label(err, "TransientTransactionError");
             if (retryable && write) swm_error_add_label(err, "RetryableWriteError");
         } else if (!c->load_balanced && !sdam_skip && err->kind == SWM_ERR_SERVER && code_in(err->code, state_change_codes)) {
-            server_set_unknown(c, s, err->msg ? ZSTR_VAL(err->msg) : "state change", err->code == 91 || err->code == 11600);
+            server_mark_unknown(c, s, err->msg ? ZSTR_VAL(err->msg) : "state change", err->code == 91 || err->code == 11600);
         }
         if (o->txn_control && zend_string_equals_literal(cmd_name, "commitTransaction")
             && (network || err->kind == SWM_ERR_SELECTION || (err->kind == SWM_ERR_SERVER
                 && (code_in(err->code, retryable_codes) || err->code == 50 || swm_error_has_label(err, "RetryableWriteError"))))) {
             swm_error_add_label(err, "UnknownTransactionCommitResult");
         }
+        if (checkin_later) { pool_checkin(c, s, checkin_later); checkin_later = NULL; }
         label_based = s->max_wire >= 9;
-        server_release(s);
-
-        if (!retryable || attempts > 0) goto fail;
-        if (deadline && swm_now_us() >= deadline) goto fail;
-        if (!network) {
-            zend_bool lbl_retry = swm_error_has_label(err, "RetryableWriteError");
-            if (err->kind != SWM_ERR_SERVER) goto fail;
-            /* writes on MongoDB 4.4+: the server decides with the RetryableWriteError label; reads: by error code */
-            if (write && label_based ? !lbl_retry : !(code_in(err->code, retryable_codes) || lbl_retry)) goto fail;
-        }
-        /* a retryable write against a server that adds labels itself must carry the label */
-        if (write && err->kind == SWM_ERR_SERVER && !network && !code_in(err->code, retryable_codes)
-            && !swm_error_has_label(err, "RetryableWriteError")) {
-            goto fail;
+        {
+            /* Retry policy: retryable reads / writes (once), plus the client backpressure spec: an error labelled
+             * SystemOverloadedError + RetryableError is retryable for any command, up to maxAdaptiveRetries times,
+             * after an exponential backoff with jitter; once an overload error is seen, every retry policy is
+             * capped at maxAdaptiveRetries. */
+            zend_bool normal = retryable, overload = swm_error_has_label(err, "SystemOverloadedError"), overload_retry;
+            int allowed;
+            if (normal && !network) {
+                zend_bool lbl_retry = swm_error_has_label(err, "RetryableWriteError");
+                if (err->kind != SWM_ERR_SERVER) normal = 0;
+                /* writes on MongoDB 4.4+: the server decides with the RetryableWriteError label; reads: by error code */
+                else if (write && label_based ? !lbl_retry : !(code_in(err->code, retryable_codes) || lbl_retry)) normal = 0;
+                /* a retryable write against a server that adds labels itself must carry the label */
+                else if (write && !code_in(err->code, retryable_codes) && !lbl_retry) normal = 0;
+            }
+            overload_retry = overload && swm_error_has_label(err, "RetryableError") && !unack && !pinned_use
+                && (write ? c->retry_writes : c->retry_reads)
+                && (o->retryable || o->txn_control || (c->retry_reads && c->retry_writes));
+            if (overload) overload_seen = 1; else non_overload_failed = 1;
+            allowed = overload_seen ? (int) c->max_adaptive_retries : 1;
+            if (!(normal || overload_retry) || attempts + 1 > allowed) { server_release(s); goto fail; }
+            if (deadline && swm_now_us() >= deadline) { server_release(s); goto fail; }
+            if (overload) {
+                int64_t base = 100000, cap, backoff;   /* us */
+                zval *bb = Z_TYPE(err->reply) == IS_ARRAY ? hfind(&err->reply, "baseBackoffMS") : NULL;
+                if (bb && zv_long(bb, 0) > 0) base = zv_long(bb, 0) * 1000;
+                cap = base << (attempts + 1 > 20 ? 20 : attempts + 1);
+                if (cap > 10000000 || cap < 0) cap = 10000000;
+                backoff = (cap * (int64_t) php_mt_rand_range(0, 999999)) / 1000000;
+                if (deadline && swm_now_us() + backoff > deadline) { server_release(s); goto fail; }
+                if (backoff > 0) swm_sleep_us(backoff);
+            }
+            /* retry elsewhere: another mongos (retryable reads / writes), or any other server after an overload
+             * error with enableOverloadRetargeting */
+            if (c->topo == TOPO_SHARDED || (overload && c->overload_retargeting)) {
+                if (avoid) zend_string_release(avoid);
+                avoid = zend_string_copy(s->address);
+            }
+            /* the transaction did not start on the server: the retry starts it again */
+            if (txn_started_now && sess && sess->state == SWM_TXN_IN_PROGRESS) {
+                sess->state = SWM_TXN_STARTING;
+                if (sess->pinned && s->type == SRV_MONGOS) { zend_string_release(sess->pinned); sess->pinned = NULL; }
+            }
+            server_release(s);
         }
         attempts++;
         /* keep the first error: if the retry cannot even select a server, that error is the one to report */
@@ -5364,6 +5594,7 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
     }
 fail:
     zval_ptr_dtor(&ev_service_id);
+    if (avoid) zend_string_release(avoid);
     if (first_err.kind != SWM_ERR_NONE) {
         if (err->kind == SWM_ERR_SELECTION) { swm_error_clear(err); *err = first_err; }
         else swm_error_clear(&first_err);

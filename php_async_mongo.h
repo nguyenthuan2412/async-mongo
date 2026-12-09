@@ -318,7 +318,8 @@ void swm_client_uri_info(swm_client *c, zval *out);
 zend_string *swm_client_redacted_uri(swm_client *c);
 void swm_client_close(swm_client *c);
 void swm_client_close_all(void);
-void swm_client_persist_free(void); /* MSHUTDOWN: drop the connections / topologies kept across requests */
+void swm_client_persist_free(void);
+void swm_client_gc(swm_client *c, zend_get_gc_buffer *buf); /* MSHUTDOWN: drop the connections / topologies kept across requests */
 
 /* reply: decoded internal array. raw (optional): the reply document bytes */
 int swm_execute(swm_client *c, zend_string *db, zval *cmd, swm_exec_opts *o, zval *reply, zend_string **raw,

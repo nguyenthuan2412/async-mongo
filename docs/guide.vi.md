@@ -128,6 +128,8 @@ cũng được: connection và topology được giữ lại trong worker proces
 | `w`, `journal`, `wtimeoutMS` | mặc định của server | Write concern |
 | `readConcernLevel` | mặc định của server | `local`, `majority`, `snapshot`… |
 | `retryReads`, `retryWrites` | true | Tự thử lại một lần khi lỗi mạng hoặc khi đổi primary |
+| `maxAdaptiveRetries` | 2 | Số lần thử lại khi server báo quá tải (MongoDB 8.2+), mỗi lần chờ lâu hơn một khoảng ngẫu nhiên |
+| `enableOverloadRetargeting` | false | Gửi lại request bị từ chối do quá tải sang server khác nếu có |
 | `compressors` | không | `zstd`, `zlib`, `snappy` |
 | `directConnection` | false | Chỉ nói chuyện với đúng một host, không dò cả replica set |
 | `loadBalanced` | false | Kết nối tới mongos qua load balancer |

@@ -668,6 +668,16 @@ static zend_object *manager_create(zend_class_entry *ce)
     return &m->std;
 }
 
+/* subscribers that reference the Manager back (a service registering itself) form a cycle the collector must see */
+static HashTable *manager_get_gc(zend_object *o, zval **table, int *n)
+{
+    swm_manager_obj *m = swm_manager_from(o);
+    zend_get_gc_buffer *buf = zend_get_gc_buffer_create();
+    swm_client_gc(m->client, buf);
+    zend_get_gc_buffer_use(buf, table, n);
+    return zend_std_get_properties(o);
+}
+
 static void manager_free(zend_object *o)
 {
     swm_manager_obj *m = swm_manager_from(o);
@@ -970,6 +980,11 @@ static int cursor_getmore(swm_cursor_obj *c, swm_error *err)
     if (rc == FAILURE) {
         if (err->kind != SWM_ERR_SERVER || err->code == 43 || err->code == 175 || err->code == 237) {
             c->id = 0;
+            cursor_release_implicit(c);
+        } else if (c->server && swm_client_can_io(c->client)) {
+            /* the server still has the cursor: kill it now rather than when the cursor object goes away (the
+             * exception about to be thrown would defer that to the client's next command) */
+            cursor_kill_now(c);
             cursor_release_implicit(c);
         }
         return FAILURE;
@@ -3859,6 +3874,7 @@ void swm_driver_minit(void)
 
     swm_ce_Manager = reg_custom("AsyncMongo\\Driver\\Manager", manager_methods, manager_create, &manager_handlers,
                                 XtOffsetOf(swm_manager_obj, std), manager_free);
+    manager_handlers.get_gc = manager_get_gc;
     swm_ce_Server = reg_custom("AsyncMongo\\Driver\\Server", server_methods, server_create, &server_handlers,
                                XtOffsetOf(swm_server_obj, std), server_free);
     swm_ce_Session = reg_custom("AsyncMongo\\Driver\\Session", session_methods, session_create, &session_handlers,

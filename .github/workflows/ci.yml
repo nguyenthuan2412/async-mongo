@@ -44,22 +44,38 @@ jobs:
         run: docker compose down -v
 
   unified:
+    # the official unified spec tests (mongo-php-library's runner, extended by testsuite/unified/harness.patch with
+    # CMAP / SDAM events, threads and the SDAM and client-backpressure directories) against a three-node replica
+    # set, every test run inside one async runtime
     name: Official unified spec tests · MongoDB 8 · ${{ matrix.runtime }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        runtime: [auto, blocking]
+        include:
+          - { runtime: blocking, image: swoole, php: '8.3' }
+          - { runtime: swoole, image: swoole, php: '8.3' }
+          - { runtime: openswoole, image: openswoole, php: '8.3' }
+          - { runtime: swow, image: swow, php: '8.4' }
+          - { runtime: amp, image: swoole, php: '8.3', vendor: /opt/amp/vendor/autoload.php }
+          - { runtime: react, image: swoole, php: '8.3', vendor: /opt/react/vendor/autoload.php }
+    env:
+      PHP_VERSION: ${{ matrix.php }}
+      SWOOLE_VERSION: '6.2.7'
+      ASYNC_RUNTIME: ${{ matrix.image }}
+      MONGO_IMAGE: mongo:8
     steps:
       - uses: actions/checkout@v4
-      - name: Start a MongoDB 8 replica set
-        run: docker compose up -d --wait mongo-rs8 mongocryptd
+      - name: Start a three-node MongoDB 8 replica set
+        run: docker compose up -d --wait rs3a rs3b rs3c mongocryptd
       - name: mongo-php-library unified tests (every MongoDB\X class resolves to AsyncMongo\X)
         run: >
           docker compose run --rm --no-deps
-          -e MONGODB_URI='mongodb://mongo-rs8:27017/?replicaSet=rs8'
-          -e PHP_ARGS='-d async_mongo.runtime=${{ matrix.runtime }}'
+          -e MONGODB_URI='mongodb://rs3a:27017,rs3b:27017,rs3c:27017/?replicaSet=rs3'
+          -e SWM_UNIFIED_RUNTIME=${{ matrix.runtime }}
+          -e SWM_VENDOR=${{ matrix.vendor }}
+          -e PHP_ARGS='-d async_mongo.runtime=auto'
           tests sh tools/run-unified.sh
       - name: Tear down
         if: always()

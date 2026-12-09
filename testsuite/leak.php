@@ -37,4 +37,29 @@ Swoole\Coroutine\run(function () use (&$failed) {
     $coll->drop();
     $failed = ($m2 - $m1) > 64 * 1024 || $open > 0;
 });
+
+// A Manager whose subscriber references it back (a service registering itself) is a reference cycle: the cycle
+// collector must free it, with its sockets. 1.0.0 kept every such client open until the end of the process.
+final class LeakSelfSubscriber implements AsyncMongo\Driver\Monitoring\CommandSubscriber
+{
+    public ?AsyncMongo\Driver\Manager $manager = null;
+    public function commandStarted(AsyncMongo\Driver\Monitoring\CommandStartedEvent $e): void {}
+    public function commandSucceeded(AsyncMongo\Driver\Monitoring\CommandSucceededEvent $e): void {}
+    public function commandFailed(AsyncMongo\Driver\Monitoring\CommandFailedEvent $e): void {}
+}
+$fds = fn () => count(scandir(is_dir('/proc/self/fd') ? '/proc/self/fd' : '/dev/fd'));
+gc_collect_cycles();
+$before = $fds();
+for ($i = 0; $i < 20; $i++) {
+    $m = new AsyncMongo\Driver\Manager(getenv('SWM_RS_URI') ?: 'mongodb://127.0.0.1:27119/?replicaSet=rs0', [], ['disableClientPersistence' => true]);
+    $sub = new LeakSelfSubscriber();
+    $sub->manager = $m;
+    $m->addSubscriber($sub);
+    $m->executeCommand('admin', new AsyncMongo\Driver\Command(['ping' => 1]));
+    unset($m, $sub);
+}
+gc_collect_cycles();
+$after = $fds();
+echo "open descriptors after 20 clients in a cycle with their subscriber: before=$before after=$after\n";
+if ($after > $before + 2) $failed = true;
 exit($failed ? 1 : 0);

@@ -42,11 +42,66 @@ passes all 33 cmap-format spec tests, which run in CI (`testsuite/cmap.php`, fai
 - Opt out with the driver option `disableClientPersistence`.
 - Not used in the CLI, under ZTS, in load-balanced mode or inside an async runtime.
 
+### Retries when the server is overloaded (Client Backpressure)
+
+MongoDB 8.2+ can reject work when it is overloaded, with errors labelled `SystemOverloadedError` and `RetryableError`.
+The driver now follows the Client Backpressure specification:
+
+- Such an error is retried for **every** command, including those that are not otherwise retryable (`updateMany`,
+  `getMore`, `runCommand`, commands inside a transaction), as long as `retryReads` / `retryWrites` allow it.
+- Each retry waits first: a random delay of up to `100 ms × 2^attempt` (at most 10 s), or based on the server's
+  `baseBackoffMS` when the error carries one. The delay never goes past `timeoutMS`.
+- New URI options:
+  - `maxAdaptiveRetries` (default 2): retries after an overload error. Once an overload error is seen, this also caps
+    the retries of the retryable reads and writes policies;
+  - `enableOverloadRetargeting` (default `false`): retry on another server than the overloaded one when there is one.
+- The handshake announces `backpressure: "2"`.
+
+**If your application has its own retry loop around MongoDB calls**, it now runs on top of these retries. Check that the
+total time spent retrying is still what you want.
+
 ### Fixed
 
 - **Crash on the second request of a PHP-FPM / Apache / `php -S` process.** The list of live clients was allocated in
   request memory but kept across requests. 1.0.0 is affected under every SAPI that serves more than one request per
   process; upgrading is recommended.
+- **Leaked connections when a subscriber references its Manager.** A subscriber that holds the Manager it is registered
+  on (for example a service that registers itself) forms a reference cycle. The cycle collector could not see the
+  Manager's subscribers, so such clients and their sockets stayed open until the end of the process. A long-running
+  worker that creates clients this way eventually ran out of file descriptors.
+- **Swoole / OpenSwoole: a client used before `Coroutine\run()` ran every coroutine one after the other inside it.** Its
+  connections had been opened outside the scheduler. Connections and monitors are now only reused under the runtime
+  that opened them.
+- SDAM monitoring events (`SDAMSubscriber`):
+  - a server marked unknown after an operation error (network error, "not primary", shutdown) now publishes
+    `ServerChangedEvent` and `TopologyChangedEvent`; before, failovers seen by operations were invisible to
+    subscribers;
+  - server descriptions are compared on every field the specification lists (error, set name, hosts, election id …),
+    not only on the server type;
+  - one `TopologyChangedEvent` per server description change, the first one from an empty "Unknown" description;
+    closing a client publishes `ServerClosedEvent` for every server and a last `TopologyChangedEvent` to "Unknown";
+  - load-balanced clients now publish `TopologyOpeningEvent` and their topology changes;
+  - the initial topology type is `Single` with `directConnection=true` and `ReplicaSetNoPrimary` with `replicaSet`.
+- Monitoring connections use `connectTimeoutMS` as their socket timeout, as the specification requires. A server that
+  hung during a check used to hold the check for as long as it hung.
+- A network timeout while running an operation no longer marks the server unknown and clears its pool (only a timeout
+  while opening a connection or monitoring does).
+- After an operation error, the pool is cleared before the failed connection is checked back in.
+- A `getMore` that fails with a server error now kills the server cursor right away. Before, the kill waited for the
+  client's next command.
+- Retrying on a sharded cluster prefers another mongos than the one that failed (server selection
+  "deprioritized servers").
+- A retried `commitTransaction` keeps its write concern after an overload error and switches to `w: "majority"` only
+  after other errors (transactions specification).
+
+### Tests
+
+- The official unified spec tests (mongo-php-library's runner) now run against a three-node replica set **under every
+  runtime**: blocking, Swoole, OpenSwoole, Swow, AMPHP and ReactPHP. Each test runs inside the runtime's scheduler.
+- The runner is extended (`testsuite/unified/harness.patch`) with what the official PHP driver cannot run because it
+  has no connection pool: CMAP and SDAM events, `waitForEvent`, `assertEventCount`, `assertNumberConnectionsCheckedOut`,
+  threads, topology operations. This enables the server-discovery-and-monitoring and client-backpressure test
+  directories and the pool, handshake-retry and backpressure tests the runner used to skip.
 
 ## 1.0.0
 

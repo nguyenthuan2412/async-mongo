@@ -324,7 +324,7 @@ Set it when both AMPHP and ReactPHP are installed and you use ReactPHP: `ini_set
 - `mongodb://` and `mongodb+srv://` URIs (`srvServiceName`, `srvMaxHosts`).
 - Standalone, replica set, sharded and load-balanced deployments.
 - Read preferences with tags, `maxStalenessSeconds` and the latency window.
-- Retryable reads and writes, causal consistency, snapshot sessions, `timeoutMS` (CSOT), Stable API and unacknowledged writes with `moreToCome`.
+- Retryable reads and writes, retries with backoff when the server is overloaded (Client Backpressure: `maxAdaptiveRetries`, `enableOverloadRetargeting`), causal consistency, snapshot sessions, `timeoutMS` (CSOT), Stable API and unacknowledged writes with `moreToCome`.
 - zlib, zstd and snappy compression, TLS, and SOCKS5 proxies.
 - Topology monitoring in background coroutines, so requests never wait for a heartbeat.
 - A [connection pool](#connection-pool) per server following the CMAP spec: `maxPoolSize`, `minPoolSize`, `maxConnecting`, `maxIdleTimeMS`, `waitQueueTimeoutMS`, a fair wait queue and pool events.
@@ -721,11 +721,16 @@ This command starts a full test environment:
 | `testsuite/fuzz_bson.php` | Mutation fuzzer for the BSON and Extended JSON decoders |
 | `testsuite/leak.php`, `compression.php` | Memory and cursor leaks, wire compression |
 
-The official [unified spec tests](https://github.com/mongodb/specifications) also run through the test harness of [mongo-php-library](https://github.com/mongodb/mongo-php-library). These cover CRUD, transactions, sessions, retryable reads and writes, change streams, GridFS, command monitoring, read/write concern, versioned API and more. In this run every `MongoDB\X` class resolves to `AsyncMongo\X`, and the library's own code is never loaded. All 2,015 tests (with the specifications pinned by mongo-php-library v2.x) pass, in both the default runtime (Revolt) and blocking mode. The skipped ones need a sharded or load-balanced cluster or another server version. The rest are marked incomplete by the harness itself as unsupported by ext-mongodb.
+The official [unified spec tests](https://github.com/mongodb/specifications) also run through the test harness of [mongo-php-library](https://github.com/mongodb/mongo-php-library). They cover CRUD, transactions, sessions, retryable reads and writes, change streams, GridFS, command monitoring, read/write concern, versioned API, server discovery and monitoring, connection pool events and client backpressure. In this run every `MongoDB\X` class resolves to `AsyncMongo\X`, and the library's own code is never loaded.
+
+The harness is extended by [`testsuite/unified/harness.patch`](testsuite/unified/harness.patch) with what ext-mongodb cannot run because it has no connection pool: CMAP and SDAM events, `waitForEvent`, `assertEventCount`, `assertNumberConnectionsCheckedOut`, threads and topology operations. This adds the server-discovery-and-monitoring and client-backpressure test directories, and the pool, handshake-retry and backpressure tests the stock harness skips.
+
+CI runs the 2,259 tests against a three-node replica set **once per runtime**: blocking, Swoole, OpenSwoole, Swow, AMPHP and ReactPHP. Each test runs inside the runtime's scheduler, and the harness's threads are coroutines or fibers of that runtime. All of them pass. Skipped tests need a sharded or load-balanced cluster or another server version. Incomplete ones are marked by the harness itself (ext-mongodb features async-mongo does not reproduce, such as structured log messages), or need a background server monitor, which async-mongo does not run: servers are checked when an operation selects one.
 
 ```sh
-MONGODB_URI='mongodb://127.0.0.1:27017/?replicaSet=rs0' tools/run-unified.sh            # all groups
-MONGODB_URI=... PHP_ARGS='-d async_mongo.runtime=blocking' tools/run-unified.sh --filter testChangeStreams
+MONGODB_URI='mongodb://127.0.0.1:27017/?replicaSet=rs0' tools/run-unified.sh                 # all groups, blocking
+MONGODB_URI=... SWM_UNIFIED_RUNTIME=swoole tools/run-unified.sh --filter testChangeStreams   # inside Swoole
+MONGODB_URI=... SWM_UNIFIED_RUNTIME=amp SWM_VENDOR=/path/to/vendor/autoload.php tools/run-unified.sh
 ```
 
 Pick the versions with environment variables, and set `SANITIZE=asan` to build the extension with AddressSanitizer and UndefinedBehaviorSanitizer:

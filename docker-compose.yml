@@ -102,20 +102,20 @@ services:
       <<: *primary
       test: ["CMD", "mongosh", "--quiet", "--tls", "--tlsCAFile", "/certs/ca.pem", "--host", "localhost", "--eval", "const e = db.getSiblingDB('$$external'); if (!e.getUser('CN=swmclient,OU=clients,O=swm')) e.createUser({user: 'CN=swmclient,OU=clients,O=swm', roles: [{role: 'readWrite', db: 'swm_tls'}]}); quit(0)"]
 
-  # three-node replica set for failover tests (stepDown under load)
+  # three-node replica set: failover tests (stepDown under load) and the official unified spec tests (fail points)
   rs3a:
     image: ${MONGO_IMAGE:-mongo:7}
-    command: mongod --replSet rs3 --bind_ip_all --port 27017 --wiredTigerCacheSizeGB 0.25
+    command: mongod --replSet rs3 --bind_ip_all --port 27017 --wiredTigerCacheSizeGB 0.25 --setParameter enableTestCommands=1
     depends_on: [rs3b, rs3c]
     healthcheck:
       <<: *primary
       test: ["CMD", "mongosh", "--quiet", "--eval", "try { const s = rs.status(); quit(s.members.some(m => m.stateStr === 'PRIMARY') && s.members.filter(m => m.stateStr === 'SECONDARY').length === 2 ? 0 : 1) } catch (e) { rs.initiate({_id: 'rs3', members: [{_id: 0, host: 'rs3a:27017'}, {_id: 1, host: 'rs3b:27017'}, {_id: 2, host: 'rs3c:27017'}]}); quit(1) }"]
   rs3b:
     image: ${MONGO_IMAGE:-mongo:7}
-    command: mongod --replSet rs3 --bind_ip_all --port 27017 --wiredTigerCacheSizeGB 0.25
+    command: mongod --replSet rs3 --bind_ip_all --port 27017 --wiredTigerCacheSizeGB 0.25 --setParameter enableTestCommands=1
   rs3c:
     image: ${MONGO_IMAGE:-mongo:7}
-    command: mongod --replSet rs3 --bind_ip_all --port 27017 --wiredTigerCacheSizeGB 0.25
+    command: mongod --replSet rs3 --bind_ip_all --port 27017 --wiredTigerCacheSizeGB 0.25 --setParameter enableTestCommands=1
 
   # mongocryptd for automatic encryption without crypt_shared
   mongocryptd:

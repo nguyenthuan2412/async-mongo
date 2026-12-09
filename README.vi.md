@@ -324,7 +324,7 @@ Nếu cài cả AMPHP lẫn ReactPHP mà bạn dùng ReactPHP, hãy đặt `ini_
 - URI `mongodb://` và `mongodb+srv://` (`srvServiceName`, `srvMaxHosts`).
 - Server đơn, replica set, sharded cluster và chế độ load balanced.
 - Read preference có tags, `maxStalenessSeconds` và cửa sổ độ trễ.
-- Retryable read/write, causal consistency, snapshot session, `timeoutMS` (CSOT), Stable API, ghi không chờ phản hồi bằng `moreToCome`.
+- Retryable read/write, tự thử lại có giãn cách khi server quá tải (Client Backpressure: `maxAdaptiveRetries`, `enableOverloadRetargeting`), causal consistency, snapshot session, `timeoutMS` (CSOT), Stable API, ghi không chờ phản hồi bằng `moreToCome`.
 - Nén zlib, zstd, snappy; TLS; SOCKS5 proxy.
 - Theo dõi topology bằng coroutine chạy nền, nên request không bao giờ phải chờ heartbeat.
 - [Connection pool](#connection-pool) cho từng server theo đặc tả CMAP: `maxPoolSize`, `minPoolSize`, `maxConnecting`, `maxIdleTimeMS`, `waitQueueTimeoutMS`, hàng đợi công bằng và event của pool.
@@ -721,11 +721,16 @@ Lệnh trên dựng đủ môi trường test:
 | `testsuite/fuzz_bson.php` | Fuzzer đột biến dữ liệu cho bộ decode BSON và Extended JSON |
 | `testsuite/leak.php`, `compression.php` | Rò rỉ bộ nhớ và cursor, nén dữ liệu |
 
-Bộ [unified spec test](https://github.com/mongodb/specifications) chính thức cũng được chạy qua test harness của [mongo-php-library](https://github.com/mongodb/mongo-php-library). Bộ này phủ CRUD, transaction, session, retryable read/write, change stream, GridFS, command monitoring, read/write concern, versioned API và nhiều phần khác. Khi chạy, mọi class `MongoDB\X` được trỏ sang `AsyncMongo\X`, và code của thư viện gốc không hề được nạp. Cả 2.015 test (theo bộ specifications mà mongo-php-library v2.x ghim) đều pass, ở cả runtime mặc định (Revolt) lẫn chế độ blocking. Các test bị skip cần cluster sharded, load-balanced hoặc phiên bản server khác. Số còn lại do chính harness đánh dấu incomplete vì ext-mongodb không hỗ trợ.
+Bộ [unified spec test](https://github.com/mongodb/specifications) chính thức cũng được chạy qua test harness của [mongo-php-library](https://github.com/mongodb/mongo-php-library). Bộ này phủ CRUD, transaction, session, retryable read/write, change stream, GridFS, command monitoring, read/write concern, versioned API, server discovery and monitoring, event của connection pool và client backpressure. Khi chạy, mọi class `MongoDB\X` được trỏ sang `AsyncMongo\X`, và code của thư viện gốc không hề được nạp.
+
+Harness được mở rộng bằng [`testsuite/unified/harness.patch`](testsuite/unified/harness.patch) với những phần ext-mongodb không chạy được vì không có connection pool: event CMAP và SDAM, `waitForEvent`, `assertEventCount`, `assertNumberConnectionsCheckedOut`, thread và các thao tác trên topology. Nhờ đó chạy thêm được hai thư mục test server-discovery-and-monitoring và client-backpressure, cùng các test về pool, retry handshake và backpressure mà harness gốc bỏ qua.
+
+CI chạy 2.259 test trên replica set 3 node, **mỗi runtime một lượt**: blocking, Swoole, OpenSwoole, Swow, AMPHP và ReactPHP. Mỗi test chạy bên trong scheduler của runtime đó, và thread của harness là coroutine hoặc fiber của chính runtime đó. Tất cả đều pass. Test bị skip cần cluster sharded, load-balanced hoặc phiên bản server khác. Test incomplete do chính harness đánh dấu (tính năng của ext-mongodb mà async-mongo không làm lại, như log message có cấu trúc), hoặc cần monitor chạy nền, thứ async-mongo không có: server được kiểm tra khi một thao tác chọn nó.
 
 ```sh
-MONGODB_URI='mongodb://127.0.0.1:27017/?replicaSet=rs0' tools/run-unified.sh            # tất cả các nhóm
-MONGODB_URI=... PHP_ARGS='-d async_mongo.runtime=blocking' tools/run-unified.sh --filter testChangeStreams
+MONGODB_URI='mongodb://127.0.0.1:27017/?replicaSet=rs0' tools/run-unified.sh                 # tất cả các nhóm, blocking
+MONGODB_URI=... SWM_UNIFIED_RUNTIME=swoole tools/run-unified.sh --filter testChangeStreams   # chạy trong Swoole
+MONGODB_URI=... SWM_UNIFIED_RUNTIME=amp SWM_VENDOR=/path/to/vendor/autoload.php tools/run-unified.sh
 ```
 
 Chọn phiên bản bằng biến môi trường. Đặt `SANITIZE=asan` để build extension kèm AddressSanitizer và UndefinedBehaviorSanitizer:
