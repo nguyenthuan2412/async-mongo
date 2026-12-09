@@ -1067,7 +1067,10 @@ static void io_error(swm_conn *conn, const char *what, swm_error *err)
         timed_out = t && Z_TYPE_P(t) == IS_TRUE;
     }
     zval_ptr_dtor(&meta);
-    if (timed_out || conn->timed_out) {
+    /* hooked streams (Swoole) report the timeout only in the stream metadata, and their timer can fire a little
+     * before our deadline: remember it so a timeoutMS deadline is reported as such */
+    if (timed_out) conn->timed_out = 1;
+    if (conn->timed_out) {
         swm_error_set(err, SWM_ERR_TIMEOUT, 0, "Socket timed out while %s %s", what, ZSTR_VAL(conn->server->address));
     } else {
         swm_error_set(err, SWM_ERR_NETWORK, 0, "Connection to %s closed while %s", ZSTR_VAL(conn->server->address), what);
