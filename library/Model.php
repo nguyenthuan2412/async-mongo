@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 
-namespace SwooleMongo\Model;
+namespace AsyncMongo\Model;
 
 use ArrayAccess;
 use ArrayIterator;
@@ -10,10 +10,10 @@ use Countable;
 use Iterator;
 use IteratorIterator;
 use JsonSerializable;
-use SwooleMongo\BSON\Serializable;
-use SwooleMongo\BSON\Unserializable;
-use SwooleMongo\Exception\BadMethodCallException;
-use SwooleMongo\Exception\InvalidArgumentException;
+use AsyncMongo\BSON\Serializable;
+use AsyncMongo\BSON\Unserializable;
+use AsyncMongo\Exception\BadMethodCallException;
+use AsyncMongo\Exception\InvalidArgumentException;
 use Traversable;
 
 class BSONArray extends ArrayObject implements JsonSerializable, Serializable, Unserializable
@@ -330,7 +330,7 @@ final class IndexInput implements Serializable
     private static function generateIndexName(array|object $document): string
     {
         $name = '';
-        foreach (\SwooleMongo\Functions::documentToArray($document) as $field => $type) {
+        foreach (\AsyncMongo\Functions::documentToArray($document) as $field => $type) {
             $name .= ($name !== '' ? '_' : '') . $field . '_' . $type;
         }
         return $name;

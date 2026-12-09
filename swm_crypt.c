@@ -1,7 +1,7 @@
 /*
  * Client-Side Field Level Encryption and Queryable Encryption on top of libmongocrypt.
- *   - automatic encryption: driverOptions['autoEncryption'] of SwooleMongo\Driver\Manager
- *   - explicit encryption:  SwooleMongo\Driver\ClientEncryption
+ *   - automatic encryption: driverOptions['autoEncryption'] of AsyncMongo\Driver\Manager
+ *   - explicit encryption:  AsyncMongo\Driver\ClientEncryption
  *
  * libmongocrypt only does cryptography and BSON transformations; every round
  * trip it needs (listCollections, key vault queries, mongocryptd markings,
@@ -10,7 +10,7 @@
  *
  * Compiled with -mgeneral-regs-only on arm64 (no floating point).
  */
-#include "php_swoole_mongo.h"
+#include "php_async_mongo.h"
 
 zend_class_entry *swm_ce_ClientEncryption;
 
@@ -229,15 +229,16 @@ static swm_client *cryptd_client(swm_crypt *cr, swm_error *err)
     return cr->cryptd;
 }
 
-/* KMS round trips (TLS); blocking unless Swoole hooks SSL */
+/* KMS round trips (TLS), non blocking under every async runtime (see swm_runtime.c) */
 static int kms_request(swm_crypt *cr, mongocrypt_kms_ctx_t *kms, swm_error *err)
 {
     const char *endpoint = NULL;
     mongocrypt_binary_t *msg = mongocrypt_binary_new();
-    zend_string *target, *errstr = NULL;
-    php_stream *stream;
+    zend_string *target, *errstr = NULL, *host = NULL;
+    php_stream *stream = NULL;
     php_stream_context *ctx = NULL;
-    int errcode = 0, rc = FAILURE;
+    int errcode = 0, rc = FAILURE, port, kind;
+    zend_bool nonblock = 0;
     struct timeval tv = {10, 0};
     uint32_t plen = 0;
     const char *provider = mongocrypt_kms_ctx_get_kms_provider(kms, &plen);
@@ -248,19 +249,42 @@ static int kms_request(swm_crypt *cr, mongocrypt_kms_ctx_t *kms, swm_error *err)
         mongocrypt_status_destroy(st);
         goto out;
     }
-    target = strchr(endpoint, ':') ? zend_strpprintf(0, "tls://%s", endpoint) : zend_strpprintf(0, "tls://%s:443", endpoint);
     {
+        /* explicit verification: Swoole's hooked TLS does not verify unless told to, and checks the host only when
+         * peer_name is set */
         zval *tls = provider ? hfind(&cr->tls_options, provider) : NULL, *v;
+        const char *colon = strrchr(endpoint, ':');
+        zval z;
+        host = colon ? zend_string_init(endpoint, colon - endpoint, 0) : zend_string_init(endpoint, strlen(endpoint), 0);
+        port = colon ? atoi(colon + 1) : 443;
+        ctx = php_stream_context_alloc();
+        ZVAL_TRUE(&z);
+        php_stream_context_set_option(ctx, "ssl", "verify_peer", &z);
+        php_stream_context_set_option(ctx, "ssl", "verify_peer_name", &z);
+        ZVAL_STR_COPY(&z, host);
+        php_stream_context_set_option(ctx, "ssl", "peer_name", &z);
+        zval_ptr_dtor(&z);
         if (tls) {
-            zval z;
-            ctx = php_stream_context_alloc();
             if ((v = hfind(tls, "tlsCAFile")) && Z_TYPE_P(v) == IS_STRING) { ZVAL_COPY(&z, v); php_stream_context_set_option(ctx, "ssl", "cafile", &z); zval_ptr_dtor(&z); }
-            if ((v = hfind(tls, "tlsCertificateKeyFile")) && Z_TYPE_P(v) == IS_STRING) { ZVAL_COPY(&z, v); php_stream_context_set_option(ctx, "ssl", "local_cert", &z); zval_ptr_dtor(&z); }
+            if ((v = hfind(tls, "tlsCertificateKeyFile")) && Z_TYPE_P(v) == IS_STRING) {
+                ZVAL_COPY(&z, v); php_stream_context_set_option(ctx, "ssl", "local_cert", &z); php_stream_context_set_option(ctx, "ssl", "local_pk", &z); zval_ptr_dtor(&z);
+            }
             if ((v = hfind(tls, "tlsCertificateKeyFilePassword")) && Z_TYPE_P(v) == IS_STRING) { ZVAL_COPY(&z, v); php_stream_context_set_option(ctx, "ssl", "passphrase", &z); zval_ptr_dtor(&z); }
         }
     }
-    stream = php_stream_xport_create(ZSTR_VAL(target), ZSTR_LEN(target), 0, STREAM_XPORT_CLIENT | STREAM_XPORT_CONNECT, NULL, &tv, ctx, &errstr, &errcode);
-    zend_string_release(target);
+    kind = swm_rt_current();
+    if (swm_rt_polling_connect(kind)) {
+        stream = swm_io_connect(kind, "tcp", ZSTR_VAL(host), port, 10000000, ctx, &errstr, &errcode);
+        if (stream && swm_io_tls_handshake(kind, stream, 10000000, &errstr) == FAILURE) {
+            php_stream_close(stream);
+            stream = NULL;
+        }
+        nonblock = 1;
+    } else {
+        target = zend_strpprintf(0, "tls://%s:%d", ZSTR_VAL(host), port);
+        stream = php_stream_xport_create(ZSTR_VAL(target), ZSTR_LEN(target), 0, STREAM_XPORT_CLIENT | STREAM_XPORT_CONNECT, NULL, &tv, ctx, &errstr, &errcode);
+        zend_string_release(target);
+    }
     if (!stream) {
         swm_error_set(err, SWM_ERR_NETWORK, errcode, "Failed to connect to KMS endpoint %s: %s", endpoint, errstr ? ZSTR_VAL(errstr) : "unknown");
         if (errstr) zend_string_release(errstr);
@@ -271,7 +295,7 @@ static int kms_request(swm_crypt *cr, mongocrypt_kms_ctx_t *kms, swm_error *err)
         const char *p = (const char *) mongocrypt_binary_data(msg);
         size_t left = mongocrypt_binary_len(msg);
         while (left) {
-            ssize_t w = php_stream_write(stream, p, left);
+            ssize_t w = swm_io_write(stream, &nonblock, p, left, 10000000);
             if (w <= 0) { swm_error_set(err, SWM_ERR_NETWORK, 0, "KMS write failed"); php_stream_close(stream); goto out; }
             p += w;
             left -= (size_t) w;
@@ -283,7 +307,7 @@ static int kms_request(swm_crypt *cr, mongocrypt_kms_ctx_t *kms, swm_error *err)
         ssize_t r;
         mongocrypt_binary_t *in;
         if (need == 0) break;
-        r = php_stream_read(stream, buf, need < sizeof(buf) ? need : sizeof(buf));
+        r = swm_io_read(stream, &nonblock, buf, need < sizeof(buf) ? need : sizeof(buf), 10000000);
         if (r <= 0) { swm_error_set(err, SWM_ERR_NETWORK, 0, "KMS read failed"); php_stream_close(stream); goto out; }
         in = mongocrypt_binary_new_from_data((uint8_t *) buf, (uint32_t) r);
         if (!mongocrypt_kms_ctx_feed(kms, in)) {
@@ -300,6 +324,8 @@ static int kms_request(swm_crypt *cr, mongocrypt_kms_ctx_t *kms, swm_error *err)
     php_stream_close(stream);
     rc = SUCCESS;
 out:
+    if (host) zend_string_release(host);
+    if (ctx) zend_list_delete(ctx->res);
     mongocrypt_binary_destroy(msg);
     return rc;
 }
@@ -655,7 +681,7 @@ void swm_client_encryption_init(zval *obj, swm_client *keyvault, zval *options, 
     o->cr = swm_crypt_new(keyvault, options, 0, keyvault, err);
 }
 
-PHP_METHOD(SwooleMongo_Driver_ClientEncryption, __construct)
+PHP_METHOD(AsyncMongo_Driver_ClientEncryption, __construct)
 {
     zval *options, *kv;
     swm_error err;
@@ -665,7 +691,7 @@ PHP_METHOD(SwooleMongo_Driver_ClientEncryption, __construct)
     swm_error_init(&err);
     kv = hfind(options, "keyVaultClient");
     if (!kv || Z_TYPE_P(kv) != IS_OBJECT || Z_OBJCE_P(kv) != swm_ce_Manager) {
-        swm_throw(swm_ce_InvalidArgumentException, "The \"keyVaultClient\" option is required and must be a SwooleMongo\\Driver\\Manager");
+        swm_throw(swm_ce_InvalidArgumentException, "The \"keyVaultClient\" option is required and must be a AsyncMongo\\Driver\\Manager");
         RETURN_THROWS();
     }
     swm_client_encryption_init(ZEND_THIS, swm_manager_from(Z_OBJ_P(kv))->client, options, &err);
@@ -700,7 +726,7 @@ static zend_string *key_id_bytes(zval *key_id, swm_error *err)
     return d;
 }
 
-PHP_METHOD(SwooleMongo_Driver_ClientEncryption, createDataKey)
+PHP_METHOD(AsyncMongo_Driver_ClientEncryption, createDataKey)
 {
     zend_string *provider, *b;
     zval *options = NULL, kek, *v, kd, cmd, docs, reply;
@@ -850,7 +876,7 @@ static void explicit_op(INTERNAL_FUNCTION_PARAMETERS, int mode)
     ENSURE_CE(o);
     swm_error_init(&err);
     if (mode == 2 && swm_binary_data(value) == NULL) {
-        swm_throw(swm_ce_InvalidArgumentException, "Expected value to decrypt to be a SwooleMongo\\BSON\\Binary");
+        swm_throw(swm_ce_InvalidArgumentException, "Expected value to decrypt to be a AsyncMongo\\BSON\\Binary");
         RETURN_THROWS();
     }
     ctx = mongocrypt_ctx_new(o->cr->mc);
@@ -892,9 +918,9 @@ static void explicit_op(INTERNAL_FUNCTION_PARAMETERS, int mode)
     zval_ptr_dtor(&res);
 }
 
-PHP_METHOD(SwooleMongo_Driver_ClientEncryption, encrypt) { explicit_op(INTERNAL_FUNCTION_PARAM_PASSTHRU, 0); }
-PHP_METHOD(SwooleMongo_Driver_ClientEncryption, encryptExpression) { explicit_op(INTERNAL_FUNCTION_PARAM_PASSTHRU, 1); }
-PHP_METHOD(SwooleMongo_Driver_ClientEncryption, decrypt) { explicit_op(INTERNAL_FUNCTION_PARAM_PASSTHRU, 2); }
+PHP_METHOD(AsyncMongo_Driver_ClientEncryption, encrypt) { explicit_op(INTERNAL_FUNCTION_PARAM_PASSTHRU, 0); }
+PHP_METHOD(AsyncMongo_Driver_ClientEncryption, encryptExpression) { explicit_op(INTERNAL_FUNCTION_PARAM_PASSTHRU, 1); }
+PHP_METHOD(AsyncMongo_Driver_ClientEncryption, decrypt) { explicit_op(INTERNAL_FUNCTION_PARAM_PASSTHRU, 2); }
 
 /* key vault helpers returning documents as stdClass */
 static void reply_value(zval *reply, const char *field, zval *return_value)
@@ -927,7 +953,7 @@ static void id_filter(zval *key_id, zval *out)
     add_assoc_zval(out, "_id", key_id);
 }
 
-PHP_METHOD(SwooleMongo_Driver_ClientEncryption, addKeyAltName)
+PHP_METHOD(AsyncMongo_Driver_ClientEncryption, addKeyAltName)
 {
     zval *key_id, q, u, set;
     zend_string *name;
@@ -945,7 +971,7 @@ PHP_METHOD(SwooleMongo_Driver_ClientEncryption, addKeyAltName)
     find_and_modify(o, &q, &u, 0, return_value);
 }
 
-PHP_METHOD(SwooleMongo_Driver_ClientEncryption, removeKeyAltName)
+PHP_METHOD(AsyncMongo_Driver_ClientEncryption, removeKeyAltName)
 {
     zval *key_id, q, u, stage, set, cond, eq, eqargs, lst, filt, fargs, ne, neargs, ifc;
     zend_string *name;
@@ -972,7 +998,7 @@ PHP_METHOD(SwooleMongo_Driver_ClientEncryption, removeKeyAltName)
     find_and_modify(o, &q, &u, 0, return_value);
 }
 
-PHP_METHOD(SwooleMongo_Driver_ClientEncryption, deleteKey)
+PHP_METHOD(AsyncMongo_Driver_ClientEncryption, deleteKey)
 {
     zval *key_id, cmd, dels, del, q, reply;
     swm_ce_obj *o = THIS_CE();
@@ -1040,7 +1066,7 @@ static void kv_find(swm_ce_obj *o, zval *filter, zend_bool one, zval *return_val
     zval_ptr_dtor(&reply);
 }
 
-PHP_METHOD(SwooleMongo_Driver_ClientEncryption, getKey)
+PHP_METHOD(AsyncMongo_Driver_ClientEncryption, getKey)
 {
     zval *key_id, q;
     swm_ce_obj *o = THIS_CE();
@@ -1053,7 +1079,7 @@ PHP_METHOD(SwooleMongo_Driver_ClientEncryption, getKey)
     zval_ptr_dtor(&q);
 }
 
-PHP_METHOD(SwooleMongo_Driver_ClientEncryption, getKeyByAltName)
+PHP_METHOD(AsyncMongo_Driver_ClientEncryption, getKeyByAltName)
 {
     zend_string *name;
     zval q;
@@ -1069,7 +1095,7 @@ PHP_METHOD(SwooleMongo_Driver_ClientEncryption, getKeyByAltName)
 }
 
 /* getKeys(): returns a Cursor like ext-mongodb (issued through the key vault Manager) */
-PHP_METHOD(SwooleMongo_Driver_ClientEncryption, getKeys)
+PHP_METHOD(AsyncMongo_Driver_ClientEncryption, getKeys)
 {
     swm_ce_obj *o = THIS_CE();
     zval mgr, ns, query, filter, qopts, rc, args[2], fn;
@@ -1104,7 +1130,7 @@ PHP_METHOD(SwooleMongo_Driver_ClientEncryption, getKeys)
     zval_ptr_dtor(&mgr);
 }
 
-PHP_METHOD(SwooleMongo_Driver_ClientEncryption, rewrapManyDataKey)
+PHP_METHOD(AsyncMongo_Driver_ClientEncryption, rewrapManyDataKey)
 {
     zval *filter, *options = NULL, *v, res, *docs, *d;
     swm_ce_obj *o = THIS_CE();
@@ -1198,11 +1224,11 @@ PHP_METHOD(SwooleMongo_Driver_ClientEncryption, rewrapManyDataKey)
 ZEND_BEGIN_ARG_INFO_EX(ai_ce_ctor, 0, 0, 1)
     ZEND_ARG_TYPE_INFO(0, options, IS_ARRAY, 0)
 ZEND_END_ARG_INFO()
-ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_ce_create, 0, 1, SwooleMongo\\BSON\\Binary, 0)
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_ce_create, 0, 1, AsyncMongo\\BSON\\Binary, 0)
     ZEND_ARG_TYPE_INFO(0, kmsProvider, IS_STRING, 0)
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, options, IS_ARRAY, 1, "null")
 ZEND_END_ARG_INFO()
-ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_ce_encrypt, 0, 1, SwooleMongo\\BSON\\Binary, 0)
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_ce_encrypt, 0, 1, AsyncMongo\\BSON\\Binary, 0)
     ZEND_ARG_TYPE_INFO(0, value, IS_MIXED, 0)
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, options, IS_ARRAY, 1, "null")
 ZEND_END_ARG_INFO()
@@ -1211,29 +1237,29 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(ai_ce_expr, 0, 1, IS_OBJECT, 0)
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, options, IS_ARRAY, 1, "null")
 ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(ai_ce_decrypt, 0, 1, IS_MIXED, 0)
-    ZEND_ARG_OBJ_INFO(0, value, SwooleMongo\\BSON\\Binary, 0)
+    ZEND_ARG_OBJ_INFO(0, value, AsyncMongo\\BSON\\Binary, 0)
 ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(ai_ce_altname, 0, 2, IS_OBJECT, 1)
-    ZEND_ARG_OBJ_INFO(0, keyId, SwooleMongo\\BSON\\Binary, 0)
+    ZEND_ARG_OBJ_INFO(0, keyId, AsyncMongo\\BSON\\Binary, 0)
     ZEND_ARG_TYPE_INFO(0, keyAltName, IS_STRING, 0)
 ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(ai_ce_delete, 0, 1, IS_OBJECT, 0)
-    ZEND_ARG_OBJ_INFO(0, keyId, SwooleMongo\\BSON\\Binary, 0)
+    ZEND_ARG_OBJ_INFO(0, keyId, AsyncMongo\\BSON\\Binary, 0)
 ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(ai_ce_getkey, 0, 1, IS_OBJECT, 1)
-    ZEND_ARG_OBJ_INFO(0, keyId, SwooleMongo\\BSON\\Binary, 0)
+    ZEND_ARG_OBJ_INFO(0, keyId, AsyncMongo\\BSON\\Binary, 0)
 ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(ai_ce_getkeyalt, 0, 1, IS_OBJECT, 1)
     ZEND_ARG_TYPE_INFO(0, keyAltName, IS_STRING, 0)
 ZEND_END_ARG_INFO()
-ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_ce_getkeys, 0, 0, SwooleMongo\\Driver\\Cursor, 0)
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_ce_getkeys, 0, 0, AsyncMongo\\Driver\\Cursor, 0)
 ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(ai_ce_rewrap, 0, 1, IS_OBJECT, 0)
     ZEND_ARG_TYPE_MASK(0, filter, MAY_BE_ARRAY | MAY_BE_OBJECT, NULL)
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, options, IS_ARRAY, 1, "null")
 ZEND_END_ARG_INFO()
 
-#define CME(name, ai) PHP_ME(SwooleMongo_Driver_ClientEncryption, name, ai, ZEND_ACC_PUBLIC | ZEND_ACC_FINAL)
+#define CME(name, ai) PHP_ME(AsyncMongo_Driver_ClientEncryption, name, ai, ZEND_ACC_PUBLIC | ZEND_ACC_FINAL)
 static const zend_function_entry ce_methods[] = {
     CME(__construct, ai_ce_ctor)
     CME(createDataKey, ai_ce_create)
@@ -1249,13 +1275,31 @@ static const zend_function_entry ce_methods[] = {
     CME(rewrapManyDataKey, ai_ce_rewrap)
     PHP_FE_END
 };
+#else
+PHP_METHOD(AsyncMongo_Driver_ClientEncryption_Stub, __construct)
+{
+    zval *opts = NULL;
+    ZEND_PARSE_PARAMETERS_START(0, 1)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_ARRAY_OR_NULL(opts)
+    ZEND_PARSE_PARAMETERS_END();
+    (void) opts;
+    swm_throw(swm_ce_RuntimeException, "Client-side field level encryption was not compiled in; rebuild async-mongo with --with-async-mongo-mongocrypt");
+}
+ZEND_BEGIN_ARG_INFO_EX(ai_ce_stub_ctor, 0, 0, 0)
+    ZEND_ARG_INFO(0, options)
+ZEND_END_ARG_INFO()
+static const zend_function_entry ce_stub_methods[] = {
+    PHP_ME(AsyncMongo_Driver_ClientEncryption_Stub, __construct, ai_ce_stub_ctor, ZEND_ACC_PUBLIC)
+    PHP_FE_END
+};
 #endif /* SWM_HAVE_MONGOCRYPT */
 
 void swm_crypt_minit(void)
 {
 #ifdef SWM_HAVE_MONGOCRYPT
     zend_class_entry ce;
-    INIT_CLASS_ENTRY(ce, "SwooleMongo\\Driver\\ClientEncryption", ce_methods);
+    INIT_CLASS_ENTRY(ce, "AsyncMongo\\Driver\\ClientEncryption", ce_methods);
     swm_ce_ClientEncryption = zend_register_internal_class(&ce);
     swm_ce_ClientEncryption->ce_flags |= ZEND_ACC_FINAL | ZEND_ACC_NOT_SERIALIZABLE;
     swm_ce_ClientEncryption->create_object = ce_create;
@@ -1272,5 +1316,10 @@ void swm_crypt_minit(void)
     CC("QUERY_TYPE_EQUALITY", "equality");
     CC("QUERY_TYPE_RANGE", "range");
 #undef CC
+#else
+    /* like ext-mongodb: the class always exists, constructing it fails when libmongocrypt was not compiled in */
+    zend_class_entry ce;
+    INIT_CLASS_ENTRY(ce, "AsyncMongo\\Driver\\ClientEncryption", ce_stub_methods);
+    zend_register_internal_class(&ce)->ce_flags |= ZEND_ACC_FINAL | ZEND_ACC_NOT_SERIALIZABLE;
 #endif
 }

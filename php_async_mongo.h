@@ -1,20 +1,20 @@
 /*
- * swoole-mongo - coroutine friendly MongoDB driver for PHP / Swoole.
+ * async-mongo - coroutine friendly MongoDB driver for PHP / Swoole.
  *
  * Class layout mirrors the official stack (ext-mongodb + mongodb/mongodb)
- * under the SwooleMongo namespace:
- *   SwooleMongo\BSON\*                      BSON types, Document, PackedArray
- *   SwooleMongo\Driver\*                    Manager, Server, Command, Query, BulkWrite, Cursor, Session, ...
- *   SwooleMongo\Driver\Exception\*          exception hierarchy
- *   SwooleMongo\Driver\Monitoring\*         command monitoring
- *   SwooleMongo\{Client,Database,...}       high level library (embedded PHP, see library/)
+ * under the AsyncMongo namespace:
+ *   AsyncMongo\BSON\*                      BSON types, Document, PackedArray
+ *   AsyncMongo\Driver\*                    Manager, Server, Command, Query, BulkWrite, Cursor, Session, ...
+ *   AsyncMongo\Driver\Exception\*          exception hierarchy
+ *   AsyncMongo\Driver\Monitoring\*         command monitoring
+ *   AsyncMongo\{Client,Database,...}       high level library (embedded PHP, see library/)
  *
  * All network I/O goes through php_stream_xport_create(), so when Swoole's
  * runtime hook (SWOOLE_HOOK_TCP / UNIX / SSL) is enabled every socket
  * operation transparently yields to the Swoole scheduler.
  */
-#ifndef PHP_SWOOLE_MONGO_H
-#define PHP_SWOOLE_MONGO_H
+#ifndef PHP_ASYNC_MONGO_H
+#define PHP_ASYNC_MONGO_H
 
 #ifdef HAVE_CONFIG_H
 #include "config.h"
@@ -33,21 +33,22 @@
 #include "ext/json/php_json.h"
 #include "ext/date/php_date.h"
 
-#define PHP_SWOOLE_MONGO_VERSION "0.2.0"
-#define SWM_DRIVER_NAME "swoole-mongo"
+#define PHP_ASYNC_MONGO_VERSION "1.0.0"
+#define SWM_DRIVER_NAME "async-mongo"
 
-extern zend_module_entry swoole_mongo_module_entry;
-#define phpext_swoole_mongo_ptr &swoole_mongo_module_entry
+extern zend_module_entry async_mongo_module_entry;
+#define phpext_async_mongo_ptr &async_mongo_module_entry
 
-ZEND_BEGIN_MODULE_GLOBALS(swoole_mongo)
+ZEND_BEGIN_MODULE_GLOBALS(async_mongo)
     zend_bool enable_library;
     zend_bool warn_blocking;
-ZEND_END_MODULE_GLOBALS(swoole_mongo)
+    zend_long runtime;          /* SWM_RT_*, async_mongo.runtime */
+ZEND_END_MODULE_GLOBALS(async_mongo)
 
-ZEND_EXTERN_MODULE_GLOBALS(swoole_mongo)
-#define SWMG(v) ZEND_MODULE_GLOBALS_ACCESSOR(swoole_mongo, v)
+ZEND_EXTERN_MODULE_GLOBALS(async_mongo)
+#define SWMG(v) ZEND_MODULE_GLOBALS_ACCESSOR(async_mongo, v)
 
-/* --------------------------------------------- SwooleMongo\Driver\Exception */
+/* --------------------------------------------- AsyncMongo\Driver\Exception */
 extern zend_class_entry *swm_ce_Exception;                 /* interface */
 extern zend_class_entry *swm_ce_RuntimeException;
 extern zend_class_entry *swm_ce_InvalidArgumentException;
@@ -63,7 +64,7 @@ extern zend_class_entry *swm_ce_WriteException;
 extern zend_class_entry *swm_ce_BulkWriteException;
 extern zend_class_entry *swm_ce_EncryptionException;
 
-/* ------------------------------------------------------- SwooleMongo\BSON */
+/* ------------------------------------------------------- AsyncMongo\BSON */
 extern zend_class_entry *swm_ce_Type;
 extern zend_class_entry *swm_ce_Serializable;
 extern zend_class_entry *swm_ce_Unserializable;
@@ -81,7 +82,7 @@ extern zend_class_entry *swm_ce_Javascript;
 extern zend_class_entry *swm_ce_Document;
 extern zend_class_entry *swm_ce_PackedArray;
 
-/* ----------------------------------------------------- SwooleMongo\Driver */
+/* ----------------------------------------------------- AsyncMongo\Driver */
 extern zend_class_entry *swm_ce_Manager;
 extern zend_class_entry *swm_ce_Server;
 extern zend_class_entry *swm_ce_Command;
@@ -169,6 +170,7 @@ void swm_typemap_dtor(swm_typemap *tm);
 int swm_bson_encode(smart_str *out, zval *doc, swm_error *err);
 /* internal decoding: every document / array becomes a PHP array */
 int swm_bson_decode(const char *data, size_t len, zval *out, swm_error *err);
+int swm_bson_decode_keep_docs(const char *data, size_t len, zval *out, swm_error *err);
 int swm_bson_decode_one(const char *data, size_t len, size_t *used, zval *out, swm_error *err);
 /* user facing decoding honouring a typeMap (NULL = default typeMap) */
 int swm_bson_decode_tm(const char *data, size_t len, swm_typemap *tm, zval *out, swm_error *err);
@@ -248,8 +250,11 @@ typedef struct {
     zval session; /* Session object or UNDEF */
     zval comment;
     zval pbrt;    /* postBatchResumeToken (internal array) */
+    zval op_time; /* operationTime of the cursor-creating reply (Timestamp) or UNDEF */
     int64_t timeout_us;
     void *pinned_conn;   /* load balanced mode */
+    swm_server_session implicit; /* implicit session of the cursor-creating command */
+    zend_bool has_implicit;
     zend_object std;
 } swm_cursor_obj;
 
@@ -293,6 +298,10 @@ typedef struct {
     void **pin_out;      /* load balanced mode: keep the connection when a cursor stays open */
     zend_bool pinned_dead; /* out: the pinned connection was closed because of an error */
     zend_bool no_crypt;  /* skip automatic encryption / decryption */
+    swm_server_session *implicit_in; /* implicit session owned by a cursor (getMore / killCursors) */
+    zend_bool keep_implicit;         /* a cursor may adopt the implicit session of this command */
+    zend_bool implicit_kept;         /* out: implicit_out holds the session, the caller releases it */
+    swm_server_session implicit_out;
 } swm_exec_opts;
 
 swm_client *swm_client_create(zend_string *uri, zval *uri_options, zval *driver_options, swm_error *err);
@@ -311,11 +320,15 @@ zend_string **swm_client_addresses(swm_client *c, int *n);
 /* fills a description of the server (type, hello, rtt, tags...); returns FAILURE if unknown address */
 int swm_client_server_info(swm_client *c, zend_string *address, zval *out);
 void swm_client_get_option(swm_client *c, const char *what, zval *out);
-void swm_client_add_subscriber(swm_client *c, zval *sub);
+void swm_client_add_subscriber(swm_client *c, zval *sub);   /* c == NULL: global */
+void swm_client_rinit(void);
+PHP_FUNCTION(swm_monitoring_add_subscriber);
+PHP_FUNCTION(swm_monitoring_remove_subscriber);
 void swm_client_remove_subscriber(swm_client *c, zval *sub);
 void swm_client_task(zend_long id, zend_string *address);
 void swm_conn_unpin(swm_client *c, void *conn, zend_bool close);
 zend_bool swm_client_load_balanced(swm_client *c);
+zend_bool swm_client_can_io(swm_client *c);
 void swm_client_queue_kill(swm_client *c, zend_string *server, zend_string *db, zend_string *coll, int64_t id);
 zend_long swm_client_max_batch(swm_client *c);
 zend_long swm_client_max_bson(swm_client *c);
@@ -341,7 +354,8 @@ void swm_session_pool_release(swm_client *c, swm_server_session *ss);
 
 /* monitoring events: kind 0 = started, 1 = succeeded, 2 = failed */
 void swm_new_command_event(zval *out, int kind, zend_string *name, zend_string *db, zval *doc, zend_string *address,
-                           int64_t duration_us, int64_t operation_id, int64_t request_id, swm_error *err);
+                           int64_t duration_us, int64_t operation_id, int64_t request_id, swm_error *err,
+                           zend_long server_conn_id, zval *service_id);
 void swm_new_server(zval *out, swm_client *c, zend_string *address);
 void swm_rp_to_array(zval *rp, zval *out); /* ReadPreference object -> internal array */
 extern zend_class_entry *swm_ce_SDAMSubscriber;
@@ -357,6 +371,32 @@ void swm_driver_minit(void);
 int64_t swm_now_us(void);
 void swm_sleep_us(int64_t us);
 zend_class_entry *swm_swoole_co_ce(void);
+
+/* ---- async runtimes (swm_runtime.c) ---- */
+#define SWM_RT_AUTO        0
+#define SWM_RT_BLOCKING    1
+#define SWM_RT_SWOOLE      2
+#define SWM_RT_OPENSWOOLE  3
+#define SWM_RT_SWOW        4
+#define SWM_RT_REVOLT      5
+#define SWM_RT_REACT       6
+const char *swm_rt_name(int kind);
+int swm_rt_parse(const char *name, size_t len);
+int swm_rt_current(void);
+zend_bool swm_rt_polling(int kind);
+int swm_rt_spawn(const char *fn, uint32_t argc, zval *argv);
+int swm_rt_wait(int kind, php_stream *stream, zend_bool write, int64_t timeout_us);
+int swm_io_prepare(php_stream *stream, zend_bool *nonblock);
+ssize_t swm_io_read(php_stream *stream, zend_bool *nonblock, char *buf, size_t len, int64_t timeout_us);
+ssize_t swm_io_write(php_stream *stream, zend_bool *nonblock, const char *buf, size_t len, int64_t timeout_us);
+php_stream *swm_io_connect(int kind, const char *scheme, const char *host, int port, int64_t timeout_us,
+                           php_stream_context *ctx, zend_string **errstr, int *errcode);
+zend_bool swm_rt_polling_connect(int kind);
+int swm_io_tls_handshake(int kind, php_stream *stream, int64_t timeout_us, zend_string **errstr);
+typedef struct { int error_reporting; size_t mark; } swm_quiet;
+void swm_quiet_minit(void);
+void swm_quiet_begin(swm_quiet *q);
+zend_string *swm_quiet_end(swm_quiet *q);
 void swm_add_assoc_us_as_ms(zval *arr, const char *key, int64_t us);
 zend_bool swm_in_coroutine(void);
 int swm_call_function(const char *name, zval *retval, uint32_t argc, zval *argv);
@@ -371,4 +411,4 @@ void swm_zval_set_double_bits(zval *z, uint64_t bits);
     ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(name, 0, 0, type, 0) \
     ZEND_END_ARG_INFO()
 
-#endif /* PHP_SWOOLE_MONGO_H */
+#endif /* PHP_ASYNC_MONGO_H */

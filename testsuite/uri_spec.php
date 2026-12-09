@@ -9,8 +9,8 @@
  */
 declare(strict_types=1);
 
-use SwooleMongo\Driver\Exception\InvalidArgumentException;
-use SwooleMongo\Driver\Manager;
+use AsyncMongo\Driver\Exception\InvalidArgumentException;
+use AsyncMongo\Driver\Manager;
 
 $verbose = in_array('-v', $argv, true);
 $pass = $fail = 0;
@@ -75,8 +75,8 @@ function redaction_prose(): void
     $reps[] = print_r($m, true);
     $reps[] = var_export($m, true);
     ob_start(); var_dump($m); $reps[] = ob_get_clean();
-    if (class_exists(SwooleMongo\Client::class)) {
-        $c = new SwooleMongo\Client($uri);
+    if (class_exists(AsyncMongo\Client::class)) {
+        $c = new AsyncMongo\Client($uri);
         $reps[] = print_r($c, true);
         ob_start(); var_dump($c); $reps[] = ob_get_clean();
         $reps[] = var_export($c->__debugInfo(), true);

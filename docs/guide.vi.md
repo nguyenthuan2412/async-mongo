@@ -1,13 +1,13 @@
-# Hướng dẫn sử dụng swoole-mongo
+# Hướng dẫn sử dụng async-mongo
 
 [English](guide.md) · **Tiếng Việt** · [Về README](../README.vi.md)
 
-Tài liệu này hướng dẫn dùng swoole-mongo trong công việc hằng ngày: từ kết nối đầu tiên tới transaction, change stream, GridFS,
-xử lý lỗi và các mẫu triển khai với Swoole server. Mọi ví dụ đều dùng API bậc cao `SwooleMongo\Client`, giống hệt
+Tài liệu này hướng dẫn dùng async-mongo trong công việc hằng ngày: từ kết nối đầu tiên tới transaction, change stream, GridFS,
+xử lý lỗi và các mẫu triển khai với Swoole, OpenSwoole, Swow, AMPHP và ReactPHP. Mọi ví dụ đều dùng API bậc cao `AsyncMongo\Client`, giống hệt
 [mongodb/mongodb](https://www.mongodb.com/docs/php-library/current/). Code viết cho thư viện đó thường chỉ cần đổi
-namespace `MongoDB\` thành `SwooleMongo\` là chạy.
+namespace `MongoDB\` thành `AsyncMongo\` là chạy.
 
-1. [Chạy code trong coroutine](#1-chạy-code-trong-coroutine)
+1. [Chạy song song: coroutine và fiber](#1-chạy-song-song-coroutine-và-fiber)
 2. [Kết nối](#2-kết-nối)
 3. [Database và collection](#3-database-và-collection)
 4. [Thêm document](#4-thêm-document)
@@ -32,31 +32,55 @@ namespace `MongoDB\` thành `SwooleMongo\` là chạy.
 
 ---
 
-## 1. Chạy code trong coroutine
+## 1. Chạy song song: coroutine và fiber
 
-swoole-mongo chỉ non-blocking khi chạy trong coroutine của Swoole và đã bật runtime hook:
+async-mongo không chặn I/O dưới mọi runtime async phổ biến của PHP và tự nhận ra runtime đang dùng:
 
 ```php
-// Script CLI: Co\run() tạo coroutine và tự bật SWOOLE_HOOK_ALL
-Co\run(function () {
-    $client = new SwooleMongo\Client('mongodb://localhost:27017');
-    // ...
+// Swoole (OpenSwoole: OpenSwoole\Coroutine::run, OpenSwoole\Runtime::HOOK_ALL)
+Co\run(function () {                                 // Co\run() tự bật SWOOLE_HOOK_ALL
+    $client = new AsyncMongo\Client('mongodb://localhost:27017');
+    go(fn () => $client->selectCollection('app', 'a')->findOne());
+    go(fn () => $client->selectCollection('app', 'b')->findOne());
 });
+// Swoole server: $server->set(['hook_flags' => SWOOLE_HOOK_ALL]);
 ```
 
 ```php
-// Swoole server: bật hook trong phần cấu hình server
-$server->set(['hook_flags' => SWOOLE_HOOK_ALL]);
+// Swow: stream hook luôn bật và script chính cũng là một coroutine
+Swow\Coroutine::run(fn () => $client->selectCollection('app', 'a')->findOne());
 ```
 
-Khi không có Swoole (php-fpm, CLI thường), cùng đoạn code đó vẫn chạy được, chỉ là chạy đồng bộ như mọi driver khác.
-Nếu gọi driver trong coroutine mà chưa bật hook, swoole-mongo sẽ in cảnh báo, vì khi đó mỗi lệnh sẽ chặn cả worker.
-Muốn tắt cảnh báo này thì đặt `swoole_mongo.warn_blocking=0`.
+```php
+// AMPHP v3 (event loop Revolt)
+[$a, $b] = Amp\Future\await([
+    Amp\async(fn () => $client->selectCollection('app', 'a')->findOne()),
+    Amp\async(fn () => $client->selectCollection('app', 'b')->findOne()),
+]);
+```
+
+```php
+// ReactPHP với react/async 4
+$promise = React\Async\async(fn () => $client->selectCollection('app', 'a')->findOne())();
+$doc = React\Async\await($promise);
+```
+
+Không có runtime (php-fpm, CLI thường) thì cùng đoạn code đó chạy đồng bộ như mọi driver khác.
+
+Với AMPHP và ReactPHP, driver chuyển socket sang non-blocking và chờ qua event loop (`onReadable` / `addReadStream`),
+chỉ tạm dừng đúng fiber đang chạy query. Lệnh gọi từ `{main}` sẽ chạy event loop trong lúc chờ, nên các fiber khác vẫn chạy tiếp.
+
+Nếu gọi driver trong coroutine Swoole hoặc OpenSwoole mà chưa bật hook, async-mongo in cảnh báo, vì mỗi lệnh sẽ chặn cả worker.
+Muốn tắt cảnh báo này thì đặt `async_mongo.warn_blocking=0`.
+
+Muốn chọn runtime thủ công thay vì tự nhận diện (ví dụ khi cài cả AMPHP lẫn ReactPHP mà bạn dùng ReactPHP), đặt
+`async_mongo.runtime` thành `swoole`, `openswoole`, `swow`, `revolt`, `react` hoặc `blocking`, trong php.ini hoặc bằng
+`ini_set()` trước query đầu tiên.
 
 ## 2. Kết nối
 
 ```php
-use SwooleMongo\Client;
+use AsyncMongo\Client;
 
 $client = new Client('mongodb://localhost:27017');                        // server đơn
 $client = new Client('mongodb://h1:27017,h2:27017/?replicaSet=rs0');      // replica set
@@ -79,7 +103,7 @@ $client = new Client('mongodb://localhost', [
 ], [
     // driver option
     'typeMap'   => ['root' => 'array', 'document' => 'array', 'array' => 'array'],
-    'serverApi' => new SwooleMongo\Driver\ServerApi(SwooleMongo\Driver\ServerApi::V1),
+    'serverApi' => new AsyncMongo\Driver\ServerApi(AsyncMongo\Driver\ServerApi::V1),
 ]);
 ```
 
@@ -121,8 +145,8 @@ $db->command(['ping' => 1])->toArray();           // chạy bất kỳ lệnh da
 `withOptions()` trả về một bản sao với cấu hình mặc định khác. Object gốc không bị thay đổi:
 
 ```php
-use SwooleMongo\Driver\ReadPreference;
-use SwooleMongo\Driver\WriteConcern;
+use AsyncMongo\Driver\ReadPreference;
+use AsyncMongo\Driver\WriteConcern;
 
 $fastWrites  = $items->withOptions(['writeConcern' => new WriteConcern(1)]);
 $fromReplica = $items->withOptions(['readPreference' => new ReadPreference(ReadPreference::SECONDARY_PREFERRED)]);
@@ -132,7 +156,7 @@ $fromReplica = $items->withOptions(['readPreference' => new ReadPreference(ReadP
 
 ```php
 $result = $items->insertOne(['sku' => 'A-1', 'name' => 'Bút', 'price' => 1.5, 'tags' => ['office']]);
-$id = $result->getInsertedId();                    // SwooleMongo\BSON\ObjectId do driver tự sinh
+$id = $result->getInsertedId();                    // AsyncMongo\BSON\ObjectId do driver tự sinh
 
 $result = $items->insertMany([
     ['sku' => 'A-2', 'name' => 'Bút chì'],
@@ -180,8 +204,8 @@ foreach ($cursor as $doc) {
 **Toán tử truy vấn**: dùng được mọi toán tử quen thuộc của MongoDB, ví dụ `$eq`, `$in`, `$regex`, `$exists`, `$elemMatch`, `$text`, `$geoWithin`.
 
 ```php
-use SwooleMongo\BSON\Regex;
-use SwooleMongo\BSON\UTCDateTime;
+use AsyncMongo\BSON\Regex;
+use AsyncMongo\BSON\UTCDateTime;
 
 $items->find(['name' => new Regex('^bút', 'i')]);
 $items->find(['createdAt' => ['$gte' => new UTCDateTime(strtotime('-1 day') * 1000)]]);
@@ -224,7 +248,7 @@ $items->updateOne(
 **Đọc và sửa trong một bước nguyên tử**:
 
 ```php
-use SwooleMongo\Operation\FindOneAndUpdate;
+use AsyncMongo\Operation\FindOneAndUpdate;
 
 $counter = $db->counters->findOneAndUpdate(
     ['_id' => 'invoice'],
@@ -266,7 +290,7 @@ $result->getUpsertedIds();
 **MongoDB 8.0 trở lên**: một bulk write có thể ghi vào nhiều collection, nhiều database:
 
 ```php
-use SwooleMongo\ClientBulkWrite;
+use AsyncMongo\ClientBulkWrite;
 
 $bulk = ClientBulkWrite::createWithCollection($db->orders, ['ordered' => true]);
 $bulk->insertOne(['_id' => 1001, 'total' => 25], $orderId);
@@ -322,13 +346,13 @@ Index của Atlas Search dùng `createSearchIndex()`, `listSearchIndexes()`, `up
 | `int`, `float`, `bool`, `string`, `null` | int32 / int64, double, bool, string, null |
 | mảng tuần tự `[1, 2]` | array |
 | mảng kết hợp, `stdClass` | document |
-| `SwooleMongo\BSON\ObjectId` | ObjectId |
+| `AsyncMongo\BSON\ObjectId` | ObjectId |
 | `UTCDateTime` | date (mili giây) |
 | `Decimal128` | decimal128 (lưu tiền chính xác) |
 | `Int64`, `Binary`, `Regex`, `Timestamp`, `Javascript`, `MinKey`, `MaxKey` | kiểu BSON tương ứng |
 
 ```php
-use SwooleMongo\BSON\{ObjectId, UTCDateTime, Decimal128, Binary};
+use AsyncMongo\BSON\{ObjectId, UTCDateTime, Decimal128, Binary};
 
 $id = new ObjectId();
 $id->getTimestamp();                            // thời điểm tạo
@@ -341,7 +365,7 @@ $uuid = Binary::fromUuid('1b4e28ba-2fa1-11d2-883f-0016d3cca427');   // (subtype 
 **typeMap** quyết định document đọc ra sẽ thành kiểu gì:
 
 ```php
-// mặc định của Client: SwooleMongo\Model\BSONDocument / BSONArray (ArrayObject)
+// mặc định của Client: AsyncMongo\Model\BSONDocument / BSONArray (ArrayObject)
 $client = new Client($uri);
 
 // dùng mảng PHP thuần ở mọi nơi (nhanh nhất)
@@ -351,10 +375,10 @@ $client = new Client($uri, [], ['typeMap' => ['root' => 'array', 'document' => '
 $items->findOne([], ['typeMap' => ['root' => 'array']]);
 ```
 
-**Ánh xạ sang class của bạn**: implement `SwooleMongo\BSON\Persistable`. Tên class được lưu trong `__pclass`, và khi đọc với typeMap rỗng thì bạn nhận lại đúng class đó:
+**Ánh xạ sang class của bạn**: implement `AsyncMongo\BSON\Persistable`. Tên class được lưu trong `__pclass`, và khi đọc với typeMap rỗng thì bạn nhận lại đúng class đó:
 
 ```php
-class Product implements SwooleMongo\BSON\Persistable
+class Product implements AsyncMongo\BSON\Persistable
 {
     public function __construct(public string $sku = '', public float $price = 0) {}
 
@@ -375,7 +399,7 @@ $items->insertOne(new Product('P-1', 9.5));
 $product = $items->findOne(['sku' => 'P-1'], ['typeMap' => []]);     // là instance của Product
 ```
 
-**JSON**: dùng `SwooleMongo\BSON\Document::fromPHP($doc)->toRelaxedExtendedJSON()` hoặc `Document::fromJSON($json)`.
+**JSON**: dùng `AsyncMongo\BSON\Document::fromPHP($doc)->toRelaxedExtendedJSON()` hoặc `Document::fromJSON($json)`.
 
 ## 12. Session và transaction
 
@@ -386,7 +410,7 @@ Transaction cần replica set hoặc sharded cluster.
 ```php
 $session = $client->startSession();
 
-$session->withTransaction(function (SwooleMongo\Driver\Session $session) use ($db) {
+$session->withTransaction(function (AsyncMongo\Driver\Session $session) use ($db) {
     $db->accounts->updateOne(['_id' => 'alice'], ['$inc' => ['balance' => -100]], ['session' => $session]);
     $db->accounts->updateOne(['_id' => 'bob'],   ['$inc' => ['balance' => 100]],  ['session' => $session]);
     $db->transfers->insertOne(['from' => 'alice', 'to' => 'bob', 'amount' => 100], ['session' => $session]);
@@ -474,7 +498,7 @@ $bucket->delete($fileId);
 ## 15. Read/write concern, read preference, timeout
 
 ```php
-use SwooleMongo\Driver\{ReadConcern, ReadPreference, WriteConcern};
+use AsyncMongo\Driver\{ReadConcern, ReadPreference, WriteConcern};
 
 // ghi an toàn: đa số node xác nhận, ghi vào journal, chờ tối đa 5 giây
 $items->insertOne($doc, ['writeConcern' => new WriteConcern(WriteConcern::MAJORITY, 5000, true)]);
@@ -500,21 +524,21 @@ $items->find($filter, ['timeoutMS' => 500]);
 
 ## 16. Xử lý lỗi
 
-Mọi exception đều implement `SwooleMongo\Driver\Exception\Exception`.
+Mọi exception đều implement `AsyncMongo\Driver\Exception\Exception`.
 
 | Exception | Khi nào |
 |---|---|
 | `ConnectionTimeoutException` | Không tìm được server phù hợp trong `serverSelectionTimeoutMS` / `timeoutMS` |
-| `ConnectionException` | Lỗi mạng khi đang nói chuyện với server |
+| `ConnectionException` | Lỗi mạng khi đang nói chuyện với server (trong `insertMany` / `bulkWrite` nó đến dưới dạng `BulkWriteException`) |
 | `AuthenticationException` | Sai tài khoản hoặc sai cơ chế xác thực |
 | `ExecutionTimeoutException` | Thao tác vượt quá `maxTimeMS` / `timeoutMS` |
-| `BulkWriteException` | Ghi thất bại (trùng khoá, sai validation…); chi tiết nằm trong `getWriteResult()` |
+| `BulkWriteException` | Ghi thất bại (trùng khoá, sai validation, lỗi write concern, hoặc lỗi server / mạng giữa chừng một batch, giống ext-mongodb); số đã ghi nằm trong `getWriteResult()`, reply lỗi của server trong `getWriteResult()->getErrorReplies()` |
 | `CommandException` | Server từ chối lệnh; `getResultDocument()` chứa phản hồi của server |
 | `InvalidArgumentException` | Option hoặc tham số không hợp lệ |
 | `EncryptionException` | Lỗi mã hoá phía client |
 
 ```php
-use SwooleMongo\Driver\Exception\{BulkWriteException, ConnectionTimeoutException, ExecutionTimeoutException, RuntimeException};
+use AsyncMongo\Driver\Exception\{BulkWriteException, ConnectionTimeoutException, ExecutionTimeoutException, RuntimeException};
 
 try {
     $users->insertOne(['email' => 'ann@example.com']);
@@ -540,7 +564,7 @@ Retryable read/write đã tự thử lại một lần khi lỗi mạng hoặc �
 
 ## 17. Chạy nhiều thao tác cùng lúc
 
-Trong một worker, tạo các coroutine rồi chờ chúng xong:
+Trong một worker, tạo các coroutine (hoặc fiber) rồi chờ chúng xong. Với Swoole:
 
 ```php
 use Swoole\Coroutine\WaitGroup;
@@ -562,10 +586,14 @@ Co\run(function () use ($client) {
 });
 ```
 
+Với AMPHP thì viết `Amp\Future\await(array_map(fn ($n) => Amp\async(fn () => $db->selectCollection($n)->estimatedDocumentCount()), $names))`,
+còn với ReactPHP thì `React\Async\await(React\Promise\all(...))` trên các lời gọi `React\Async\async(...)()`.
+
 Lưu ý:
 - Mỗi thao tác đồng thời dùng một connection riêng, tối đa `maxPoolSize` cho mỗi server. Thao tác vượt quá sẽ chờ tới khi có connection rảnh (`waitQueueTimeoutMS`).
 - Khi cần chạy song song rất nhiều thao tác, hãy tự giới hạn số lượng, ví dụ dùng `Swoole\Coroutine\Channel` làm semaphore.
-- Cursor và session thuộc về coroutine đang dùng nó. Đừng duyệt cùng một cursor từ hai coroutine.
+- Cursor và session thuộc về coroutine hoặc fiber đang dùng nó. Đừng duyệt cùng một cursor từ hai nơi.
+- Với AMPHP hay ReactPHP cũng vậy: tạo client một lần rồi dùng chung giữa các fiber.
 
 ## 18. Swoole server và connection pool
 
@@ -576,7 +604,7 @@ $server = new Swoole\Http\Server('0.0.0.0', 9501);
 $server->set(['worker_num' => swoole_cpu_num(), 'hook_flags' => SWOOLE_HOOK_ALL]);
 
 $server->on('workerStart', function () {
-    $GLOBALS['mongo'] = new SwooleMongo\Client(getenv('MONGO_URI'), ['maxPoolSize' => 64]);
+    $GLOBALS['mongo'] = new AsyncMongo\Client(getenv('MONGO_URI'), ['maxPoolSize' => 64]);
 });
 
 $server->on('request', function ($req, $res) {
@@ -593,7 +621,7 @@ $server->start();
 **Dùng thư viện pool bên ngoài** (ví dụ connection pool của framework): cho mỗi client trong pool đúng một connection, và để pool giới hạn số thao tác đồng thời:
 
 ```php
-$pool = new Swoole\ConnectionPool(fn () => new SwooleMongo\Client($uri, ['maxPoolSize' => 1]), 32);
+$pool = new Swoole\ConnectionPool(fn () => new AsyncMongo\Client($uri, ['maxPoolSize' => 1]), 32);
 $client = $pool->get();
 try {
     $client->selectCollection('app', 'users')->insertOne($doc);
@@ -633,7 +661,7 @@ Mã hoá field phía client (CSFLE / Queryable Encryption) được hướng d�
 Đăng ký nhận event của các lệnh để log query chậm hoặc thu thập số liệu:
 
 ```php
-use SwooleMongo\Driver\Monitoring\{CommandSubscriber, CommandStartedEvent, CommandSucceededEvent, CommandFailedEvent};
+use AsyncMongo\Driver\Monitoring\{CommandSubscriber, CommandStartedEvent, CommandSucceededEvent, CommandFailedEvent};
 
 final class SlowQueryLogger implements CommandSubscriber
 {
@@ -657,12 +685,20 @@ $client->addSubscriber(new SlowQueryLogger());
 
 `SDAMSubscriber` báo các thay đổi của topology, như có primary mới, một server bị down hay các lần heartbeat.
 
-## 21. API driver cấp thấp
-
-`SwooleMongo\Driver\*` giống ext-mongodb, dành cho khi bạn cần toàn quyền kiểm soát:
+Muốn đăng ký cho mọi client trong request cùng lúc (giống ext-mongodb), dùng các hàm toàn cục:
 
 ```php
-use SwooleMongo\Driver\{Manager, Query, BulkWrite, Command};
+AsyncMongo\Driver\Monitoring\addSubscriber(new SlowQueryLogger());
+// ...
+AsyncMongo\Driver\Monitoring\removeSubscriber($logger);
+```
+
+## 21. API driver cấp thấp
+
+`AsyncMongo\Driver\*` giống ext-mongodb, dành cho khi bạn cần toàn quyền kiểm soát:
+
+```php
+use AsyncMongo\Driver\{Manager, Query, BulkWrite, Command};
 
 $manager = new Manager('mongodb://localhost:27017');      // hoặc $client->getManager()
 
@@ -684,9 +720,10 @@ $reply = $manager->executeCommand('admin', new Command(['serverStatus' => 1]))->
 | Hiện tượng | Nguyên nhân và cách xử lý |
 |---|---|
 | Cảnh báo *running inside a Swoole coroutine but the runtime hook … is disabled* | Bật `SWOOLE_HOOK_ALL` (`Co\run` tự bật; với server thì cần `hook_flags`). |
+| AMPHP / ReactPHP: các fiber khác bị đứng trong lúc query | Kiểm tra `php --ri async_mongo`; nếu cài cả AMPHP và ReactPHP và query chạy ngoài `Amp\async()` / `React\Async\async()` thì đặt `async_mongo.runtime` theo event loop bạn dùng. |
 | `ConnectionTimeoutException: No suitable server` | Sai host/port trong URI, firewall chặn, hoặc replica set khai báo hostname mà ứng dụng không phân giải được. Thử `directConnection=true` để kiểm tra. |
 | `AuthenticationException` | Sai user/mật khẩu hoặc `authSource`. Tài khoản thường được tạo trong `admin`. Mật khẩu có ký tự đặc biệt phải URL-encode. |
 | Server báo quá nhiều connection | Giảm `maxPoolSize` hoặc `worker_num`; chỉ tạo client trong `workerStart`. |
 | Request bị treo ở `ChangeStream` | Duyệt change stream trong coroutine riêng; đặt `maxAwaitTimeMS`. |
-| `Class "SwooleMongo\Client" not found` | `swoole_mongo.enable_library` đang là `0`, hoặc extension chưa được nạp (kiểm tra bằng `php --ri swoole_mongo`). |
-| Không có class `ClientEncryption` | Extension được build không kèm libmongocrypt; build lại với `--with-swoole-mongo-mongocrypt`. |
+| `Class "AsyncMongo\Client" not found` | `async_mongo.enable_library` đang là `0`, hoặc extension chưa được nạp (kiểm tra bằng `php --ri async_mongo`). |
+| Không có class `ClientEncryption` | Extension được build không kèm libmongocrypt; build lại với `--with-async-mongo-mongocrypt`. |

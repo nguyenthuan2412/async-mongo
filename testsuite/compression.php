@@ -1,6 +1,6 @@
 <?php
 // Verifies that the negotiated compressor is really used (zstd when ext-zstd is loaded, otherwise zlib).
-use SwooleMongo\Client;
+use AsyncMongo\Client;
 $failed = true;
 Swoole\Coroutine\run(function () use (&$failed) {
     $uri = getenv('SWM_RS_URI') ?: 'mongodb://127.0.0.1:27119/?replicaSet=rs0';

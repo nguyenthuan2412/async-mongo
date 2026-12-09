@@ -1,10 +1,10 @@
 <?php
 declare(strict_types=1);
 
-namespace SwooleMongo;
+namespace AsyncMongo;
 
-use SwooleMongo\Driver\WriteResult;
-use SwooleMongo\Exception\BadMethodCallException;
+use AsyncMongo\Driver\WriteResult;
+use AsyncMongo\Exception\BadMethodCallException;
 
 class InsertOneResult
 {

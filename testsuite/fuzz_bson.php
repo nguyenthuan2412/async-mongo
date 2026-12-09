@@ -10,9 +10,9 @@
  */
 declare(strict_types=1);
 
-use SwooleMongo\BSON\Document;
-use SwooleMongo\BSON\PackedArray;
-use SwooleMongo\Driver\Exception\Exception as DriverException;
+use AsyncMongo\BSON\Document;
+use AsyncMongo\BSON\PackedArray;
+use AsyncMongo\Driver\Exception\Exception as DriverException;
 
 $iter = (int) ($argv[1] ?? getenv('FUZZ_ITER') ?: 20000);
 $seed = (int) (getenv('FUZZ_SEED') ?: 20261204);
@@ -31,7 +31,7 @@ foreach (glob(__DIR__ . '/spec/bson-corpus/*.json') as $f) {
 }
 $deep = ['a' => ['b' => ['c' => [1, 2, ['d' => 'x']]]], 's' => str_repeat('é', 40), 'n' => null, 'f' => 1.5, 't' => true];
 $bsonSeeds[] = (string) Document::fromPHP($deep);
-$bsonSeeds[] = (string) Document::fromPHP(['arr' => range(0, 40), 'o' => new SwooleMongo\BSON\ObjectId()]);
+$bsonSeeds[] = (string) Document::fromPHP(['arr' => range(0, 40), 'o' => new AsyncMongo\BSON\ObjectId()]);
 $jsonSeeds[] = Document::fromPHP($deep)->toCanonicalExtendedJSON();
 
 $typeMaps = [

@@ -7,7 +7,7 @@ on:
 
 jobs:
   test:
-    name: PHP ${{ matrix.php }} · Swoole ${{ matrix.swoole }} · MongoDB ${{ matrix.mongo }}${{ matrix.sanitize && ' · ASan/UBSan' || '' }}
+    name: PHP ${{ matrix.php }} · ${{ matrix.runtime || format('Swoole {0}', matrix.swoole) }} · MongoDB ${{ matrix.mongo }}${{ matrix.sanitize && ' · ASan/UBSan' || '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -22,9 +22,13 @@ jobs:
           - { php: '8.5', swoole: '6.2.7', mongo: '8' }
           # every suite (including the BSON fuzzer) with AddressSanitizer + UndefinedBehaviorSanitizer
           - { php: '8.3', swoole: '5.1.7', mongo: '7', sanitize: asan }
+          # the other coroutine runtimes (every job also runs AMPHP, ReactPHP and blocking mode)
+          - { php: '8.3', swoole: '', mongo: '8', runtime: openswoole }
+          - { php: '8.4', swoole: '', mongo: '8', runtime: swow }
     env:
       PHP_VERSION: ${{ matrix.php }}
-      SWOOLE_VERSION: ${{ matrix.swoole }}
+      SWOOLE_VERSION: ${{ matrix.swoole || '5.1.7' }}
+      ASYNC_RUNTIME: ${{ matrix.runtime || 'swoole' }}
       MONGO_IMAGE: mongo:${{ matrix.mongo }}
       SANITIZE: ${{ matrix.sanitize }}
       FUZZ_ITER: ${{ matrix.sanitize && '200000' || '20000' }}
@@ -35,6 +39,28 @@ jobs:
       - name: Logs on failure
         if: failure()
         run: docker compose logs --tail=200
+      - name: Tear down
+        if: always()
+        run: docker compose down -v
+
+  unified:
+    name: Official unified spec tests · MongoDB 8 · ${{ matrix.runtime }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: [auto, blocking]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start a MongoDB 8 replica set
+        run: docker compose up -d --wait mongo-rs8 mongocryptd
+      - name: mongo-php-library unified tests (every MongoDB\X class resolves to AsyncMongo\X)
+        run: >
+          docker compose run --rm --no-deps
+          -e MONGODB_URI='mongodb://mongo-rs8:27017/?replicaSet=rs8'
+          -e PHP_ARGS='-d async_mongo.runtime=${{ matrix.runtime }}'
+          tests sh tools/run-unified.sh
       - name: Tear down
         if: always()
         run: docker compose down -v

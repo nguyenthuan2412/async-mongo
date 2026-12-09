@@ -8,7 +8,7 @@
  */
 declare(strict_types=1);
 
-use SwooleMongo\BSON\Document;
+use AsyncMongo\BSON\Document;
 
 $verbose = in_array('-v', $argv, true);
 $pass = $fail = $skip = 0;
@@ -125,7 +125,7 @@ foreach (glob(__DIR__ . '/spec/bson-corpus/*.json') as $file) {
             $d->toPHP($typeMap);
             $d->toCanonicalExtendedJSON();
             check($label, false, 'no error raised');
-        } catch (SwooleMongo\Driver\Exception\Exception $e) {
+        } catch (AsyncMongo\Driver\Exception\Exception $e) {
             check($label, true);
         } catch (Throwable $e) {
             check($label, false, 'wrong exception ' . get_class($e) . ': ' . $e->getMessage());
@@ -137,12 +137,12 @@ foreach (glob(__DIR__ . '/spec/bson-corpus/*.json') as $file) {
         if (in_array($label, SKIP_CASES, true)) { $skip++; continue; }
         try {
             if (($spec['bson_type'] ?? '') === '0x13') {
-                new SwooleMongo\BSON\Decimal128($case['string']);
+                new AsyncMongo\BSON\Decimal128($case['string']);
             } else {
                 Document::fromJSON($case['string']);
             }
             check($label, false, 'no error raised for ' . $case['string']);
-        } catch (SwooleMongo\Driver\Exception\Exception $e) {
+        } catch (AsyncMongo\Driver\Exception\Exception $e) {
             check($label, true);
         } catch (Throwable $e) {
             check($label, false, 'wrong exception ' . get_class($e) . ': ' . $e->getMessage());

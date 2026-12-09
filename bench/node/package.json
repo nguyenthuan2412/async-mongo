@@ -1,1 +1,1 @@
-{ "name": "swoole-mongo-bench-node", "private": true, "type": "module", "dependencies": { "mongodb": "^6" } }
+{ "name": "async-mongo-bench-node", "private": true, "type": "module", "dependencies": { "mongodb": "^6" } }

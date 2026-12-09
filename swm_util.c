@@ -6,7 +6,7 @@
  * never keep floating point values in registers. Nothing in this file keeps
  * an FP value live across a call that may yield.
  */
-#include "php_swoole_mongo.h"
+#include "php_async_mongo.h"
 #include <sys/time.h>
 #include <unistd.h>
 #include <math.h>
@@ -17,44 +17,6 @@ int64_t swm_now_us(void)
     struct timeval tv;
     gettimeofday(&tv, NULL);
     return (int64_t) tv.tv_sec * 1000000 + tv.tv_usec;
-}
-
-zend_class_entry *swm_swoole_co_ce(void)
-{
-    static zend_class_entry *ce = NULL;
-    static zend_bool looked = 0;
-    if (!looked) {
-        zend_string *n = zend_string_init(ZEND_STRL("swoole\\coroutine"), 0);
-        ce = zend_lookup_class_ex(n, NULL, ZEND_FETCH_CLASS_NO_AUTOLOAD);
-        zend_string_release(n);
-        looked = 1;
-    }
-    return ce;
-}
-
-zend_bool swm_in_coroutine(void)
-{
-    zend_class_entry *ce = swm_swoole_co_ce();
-    zval r;
-    zend_long cid = -1;
-    if (!ce) return 0;
-    zend_call_method(NULL, ce, NULL, ZEND_STRL("getcid"), &r, 0, NULL, NULL);
-    if (Z_TYPE(r) == IS_LONG) cid = Z_LVAL(r);
-    zval_ptr_dtor(&r);
-    return cid > 0;
-}
-
-void swm_sleep_us(int64_t us)
-{
-    if (us < 1000) us = 1000;
-    if (swm_in_coroutine()) {
-        zval a, r;
-        ZVAL_DOUBLE(&a, (double) us / 1e6);
-        zend_call_method(NULL, swm_swoole_co_ce(), NULL, ZEND_STRL("sleep"), &r, 1, &a, NULL);
-        zval_ptr_dtor(&r);
-    } else {
-        usleep((useconds_t) us);
-    }
 }
 
 void swm_add_assoc_us_as_ms(zval *arr, const char *key, int64_t us)

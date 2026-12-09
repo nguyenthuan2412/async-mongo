@@ -1,7 +1,7 @@
 <?php
 /**
  * End-to-end test suite (API mirrors ext-mongodb + mongodb/mongodb).
- *   php -d extension=modules/swoole_mongo.so testsuite/run.php
+ *   php -d extension=modules/async_mongo.so testsuite/run.php
  * Env: SWM_RS_URI   (replica set, default mongodb://127.0.0.1:27119/?replicaSet=rs0)
  *      SWM_AUTH_URI (auth enabled standalone, default mongodb://root:secret@127.0.0.1:27118/?authSource=admin)
  *
@@ -9,15 +9,15 @@
  */
 declare(strict_types=1);
 
-use SwooleMongo\BSON\{Binary, Decimal128, Document, Int64, ObjectId, PackedArray, Persistable, UTCDateTime};
-use SwooleMongo\Client;
-use SwooleMongo\Driver\{Command, Cursor, ReadPreference, Session, WriteConcern};
-use SwooleMongo\Driver\Exception\{AuthenticationException, BulkWriteException, CommandException, ConnectionTimeoutException, RuntimeException};
-use SwooleMongo\Driver\Monitoring\{CommandFailedEvent, CommandStartedEvent, CommandSubscriber, CommandSucceededEvent};
-use SwooleMongo\Exception\InvalidArgumentException;
-use SwooleMongo\GridFS\Exception\FileNotFoundException;
-use SwooleMongo\Model\{BSONArray, BSONDocument, IndexInfo};
-use SwooleMongo\Operation\{Find, FindOneAndUpdate};
+use AsyncMongo\BSON\{Binary, Decimal128, Document, Int64, ObjectId, PackedArray, Persistable, UTCDateTime};
+use AsyncMongo\Client;
+use AsyncMongo\Driver\{Command, Cursor, ReadPreference, Session, WriteConcern};
+use AsyncMongo\Driver\Exception\{AuthenticationException, BulkWriteException, CommandException, ConnectionTimeoutException, RuntimeException};
+use AsyncMongo\Driver\Monitoring\{CommandFailedEvent, CommandStartedEvent, CommandSubscriber, CommandSucceededEvent};
+use AsyncMongo\Exception\InvalidArgumentException;
+use AsyncMongo\GridFS\Exception\FileNotFoundException;
+use AsyncMongo\Model\{BSONArray, BSONDocument, IndexInfo};
+use AsyncMongo\Operation\{Find, FindOneAndUpdate};
 use function Swoole\Coroutine\run;
 
 ini_set('memory_limit', '1G');
@@ -263,7 +263,7 @@ run(function () use ($RS, $AUTH) {
         $s->abortTransaction();
         eq(70, $acc->findOne(['_id' => 'a'])->bal);
         eq(Session::TRANSACTION_ABORTED, $s->getTransactionState());
-        SwooleMongo\Functions::withTransaction($s, fn (Session $s) => $acc->updateOne(['_id' => 'b'], ['$inc' => ['bal' => 1]], ['session' => $s]));
+        AsyncMongo\Functions::withTransaction($s, fn (Session $s) => $acc->updateOne(['_id' => 'b'], ['$inc' => ['bal' => 1]], ['session' => $s]));
         eq(31, $acc->findOne(['_id' => 'b'])->bal);
         $s->endSession();
     });
@@ -384,7 +384,7 @@ run(function () use ($RS, $AUTH) {
     check('Manager / Server / ReadPreference', function () use ($client, $RS) {
         $server = $client->getManager()->selectServer(new ReadPreference(ReadPreference::PRIMARY));
         eq(true, $server->isPrimary());
-        eq(SwooleMongo\Driver\Server::TYPE_RS_PRIMARY, $server->getType());
+        eq(AsyncMongo\Driver\Server::TYPE_RS_PRIMARY, $server->getType());
         $c2 = new Client($RS . '&readPreference=secondaryPreferred');
         eq('secondaryPreferred', $c2->getReadPreference()->getModeString());
         eq(1, $c2->selectCollection('swm_test', 'users')->countDocuments(['name' => 'Ann']));

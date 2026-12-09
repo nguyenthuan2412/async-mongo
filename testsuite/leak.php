@@ -1,7 +1,7 @@
 <?php
 // Memory stability + abandoned cursor cleanup with the mongodb/mongodb style API.
-use SwooleMongo\Client;
-use SwooleMongo\Driver\Session;
+use AsyncMongo\Client;
+use AsyncMongo\Driver\Session;
 Swoole\Runtime::enableCoroutine(SWOOLE_HOOK_ALL);
 $failed = false;
 Swoole\Coroutine\run(function () use (&$failed) {

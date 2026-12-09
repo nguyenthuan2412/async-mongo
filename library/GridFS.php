@@ -1,10 +1,10 @@
 <?php
 declare(strict_types=1);
 
-namespace SwooleMongo\GridFS\Exception;
+namespace AsyncMongo\GridFS\Exception;
 
-use SwooleMongo\BSON\Document;
-use SwooleMongo\Exception\RuntimeException;
+use AsyncMongo\BSON\Document;
+use AsyncMongo\Exception\RuntimeException;
 
 class FileNotFoundException extends RuntimeException
 {
@@ -59,23 +59,23 @@ class StreamException extends RuntimeException
     }
 }
 
-namespace SwooleMongo\GridFS;
+namespace AsyncMongo\GridFS;
 
-use SwooleMongo\BSON\Binary;
-use SwooleMongo\BSON\ObjectId;
-use SwooleMongo\BSON\UTCDateTime;
-use SwooleMongo\Collection;
-use SwooleMongo\Driver\CursorInterface;
-use SwooleMongo\Driver\Manager;
-use SwooleMongo\Driver\ReadConcern;
-use SwooleMongo\Driver\ReadPreference;
-use SwooleMongo\Driver\WriteConcern;
-use SwooleMongo\Exception\InvalidArgumentException;
-use SwooleMongo\GridFS\Exception\CorruptFileException;
-use SwooleMongo\GridFS\Exception\FileNotFoundException;
-use SwooleMongo\GridFS\Exception\StreamException;
-use SwooleMongo\Model\BSONArray;
-use SwooleMongo\Model\BSONDocument;
+use AsyncMongo\BSON\Binary;
+use AsyncMongo\BSON\ObjectId;
+use AsyncMongo\BSON\UTCDateTime;
+use AsyncMongo\Collection;
+use AsyncMongo\Driver\CursorInterface;
+use AsyncMongo\Driver\Manager;
+use AsyncMongo\Driver\ReadConcern;
+use AsyncMongo\Driver\ReadPreference;
+use AsyncMongo\Driver\WriteConcern;
+use AsyncMongo\Exception\InvalidArgumentException;
+use AsyncMongo\GridFS\Exception\CorruptFileException;
+use AsyncMongo\GridFS\Exception\FileNotFoundException;
+use AsyncMongo\GridFS\Exception\StreamException;
+use AsyncMongo\Model\BSONArray;
+use AsyncMongo\Model\BSONDocument;
 
 /** @internal */
 class CollectionWrapper
@@ -92,13 +92,15 @@ class CollectionWrapper
 
     public function deleteChunksByFilesId(mixed $id): void
     {
-        $this->chunksCollection->deleteMany(['files_id' => $id]);
+        $this->chunksCollection->deleteMany(['files_id' => ['$eq' => $id]]);
     }
 
-    public function deleteFileAndChunksById(mixed $id): void
+    /** @return int|null deleted files documents, null for an unacknowledged write */
+    public function deleteFileAndChunksById(mixed $id): ?int
     {
-        $this->filesCollection->deleteOne(['_id' => $id]);
-        $this->chunksCollection->deleteMany(['files_id' => $id]);
+        $result = $this->filesCollection->deleteOne(['_id' => ['$eq' => $id]]);
+        $this->chunksCollection->deleteMany(['files_id' => ['$eq' => $id]]);
+        return $result->isAcknowledged() ? $result->getDeletedCount() : null;
     }
 
     public function deleteFileAndChunksByFilename(string $filename): int
@@ -121,7 +123,9 @@ class CollectionWrapper
 
     public function findChunksByFileId(mixed $id, int $fromChunk = 0): CursorInterface
     {
-        return $this->chunksCollection->find(['files_id' => $id, 'n' => ['$gte' => $fromChunk]],
+        $filter = ['files_id' => ['$eq' => $id]];
+        if ($fromChunk > 0) $filter['n'] = ['$gte' => $fromChunk];
+        return $this->chunksCollection->find($filter,
             ['sort' => ['n' => 1], 'typeMap' => ['root' => 'stdClass']]);
     }
 
@@ -141,7 +145,7 @@ class CollectionWrapper
 
     public function findFileById(mixed $id): ?object
     {
-        $file = $this->filesCollection->findOne(['_id' => $id], ['typeMap' => ['root' => 'stdClass']]);
+        $file = $this->filesCollection->findOne(['_id' => ['$eq' => $id]], ['typeMap' => ['root' => 'stdClass']]);
         return $file === null ? null : (object) $file;
     }
 
@@ -174,7 +178,7 @@ class CollectionWrapper
 
     public function updateFilenameForId(mixed $id, string $filename): int
     {
-        return $this->filesCollection->updateOne(['_id' => $id], ['$set' => ['filename' => $filename]])->getMatchedCount();
+        return $this->filesCollection->updateOne(['_id' => ['$eq' => $id]], ['$set' => ['filename' => $filename]])->getMatchedCount();
     }
 
     public function updateFilenameForFilename(string $filename, string $newFilename): int
@@ -509,9 +513,10 @@ class Bucket
 
     public function delete(mixed $id): void
     {
-        $file = $this->collectionWrapper->findFileById($id);
-        $this->collectionWrapper->deleteFileAndChunksById($id);
-        if ($file === null) throw FileNotFoundException::byId($id, $this->getFilesNamespace());
+        // GridFS spec: delete the files document, then the chunks (orphans too), and report a missing file afterwards
+        if ($this->collectionWrapper->deleteFileAndChunksById($id) === 0) {
+            throw FileNotFoundException::byId($id, $this->getFilesNamespace());
+        }
     }
 
     public function deleteByName(string $filename): void
@@ -577,7 +582,7 @@ class Bucket
     {
         $file = $this->getRawFileDocumentForStream($stream);
         $typeMap = $this->typeMap;
-        return \SwooleMongo\BSON\Document::fromPHP($file)->toPHP($typeMap);
+        return \AsyncMongo\BSON\Document::fromPHP($file)->toPHP($typeMap);
     }
 
     /** @param resource $stream */

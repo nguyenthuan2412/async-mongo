@@ -1,28 +1,28 @@
 <?php
 declare(strict_types=1);
 
-namespace SwooleMongo;
+namespace AsyncMongo;
 
-use SwooleMongo\Driver\CursorInterface;
-use SwooleMongo\Driver\Manager;
-use SwooleMongo\Driver\ReadConcern;
-use SwooleMongo\Driver\ReadPreference;
-use SwooleMongo\Driver\WriteConcern;
-use SwooleMongo\Exception\InvalidArgumentException;
-use SwooleMongo\GridFS\Bucket;
-use SwooleMongo\Model\BSONArray;
-use SwooleMongo\Model\BSONDocument;
-use SwooleMongo\Model\CollectionInfoIterator;
-use SwooleMongo\Operation\Aggregate;
-use SwooleMongo\Operation\CreateCollection;
-use SwooleMongo\Operation\DatabaseCommand;
-use SwooleMongo\Operation\DropCollection;
-use SwooleMongo\Operation\DropDatabase;
-use SwooleMongo\Operation\ListCollectionNames;
-use SwooleMongo\Operation\ListCollections;
-use SwooleMongo\Operation\ModifyCollection;
-use SwooleMongo\Operation\RenameCollection;
-use SwooleMongo\Operation\Watch;
+use AsyncMongo\Driver\CursorInterface;
+use AsyncMongo\Driver\Manager;
+use AsyncMongo\Driver\ReadConcern;
+use AsyncMongo\Driver\ReadPreference;
+use AsyncMongo\Driver\WriteConcern;
+use AsyncMongo\Exception\InvalidArgumentException;
+use AsyncMongo\GridFS\Bucket;
+use AsyncMongo\Model\BSONArray;
+use AsyncMongo\Model\BSONDocument;
+use AsyncMongo\Model\CollectionInfoIterator;
+use AsyncMongo\Operation\Aggregate;
+use AsyncMongo\Operation\CreateCollection;
+use AsyncMongo\Operation\DatabaseCommand;
+use AsyncMongo\Operation\DropCollection;
+use AsyncMongo\Operation\DropDatabase;
+use AsyncMongo\Operation\ListCollectionNames;
+use AsyncMongo\Operation\ListCollections;
+use AsyncMongo\Operation\ModifyCollection;
+use AsyncMongo\Operation\RenameCollection;
+use AsyncMongo\Operation\Watch;
 
 /** Mirrors MongoDB\Database. */
 class Database
@@ -115,7 +115,7 @@ class Database
             (new CreateCollection($this->databaseName, $state, $aux + ['clusteredIndex' => ['key' => ['_id' => 1], 'unique' => true]]))->execute($server);
         }
         $result = (new CreateCollection($this->databaseName, $collectionName, $options))->execute($server);
-        (new \SwooleMongo\Operation\CreateIndexes($this->databaseName, $collectionName, [['key' => ['__safeContent__' => 1]]], $aux))->execute($server);
+        (new \AsyncMongo\Operation\CreateIndexes($this->databaseName, $collectionName, [['key' => ['__safeContent__' => 1]]], $aux))->execute($server);
         return $result;
     }
 
@@ -123,14 +123,14 @@ class Database
      * Creates a Queryable Encryption collection, creating a data key for every encrypted field whose keyId is null.
      * @return array{0: array|object, 1: array} the create result and the encryptedFields actually used
      */
-    public function createEncryptedCollection(string $collectionName, \SwooleMongo\Driver\ClientEncryption $clientEncryption, string $kmsProvider, ?array $masterKey, array $options): array
+    public function createEncryptedCollection(string $collectionName, \AsyncMongo\Driver\ClientEncryption $clientEncryption, string $kmsProvider, ?array $masterKey, array $options): array
     {
         if (!isset($options['encryptedFields']) || !is_array($options['encryptedFields']) && !is_object($options['encryptedFields'])) {
             throw InvalidArgumentException::invalidType('"encryptedFields" option', $options['encryptedFields'] ?? null, 'array or object');
         }
         $ef = Functions::documentToArray($options['encryptedFields']);
         $fields = $ef['fields'] ?? [];
-        $fields = $fields instanceof \SwooleMongo\BSON\PackedArray ? $fields->toPHP(['root' => 'array', 'array' => 'array', 'document' => 'array']) : (array) $fields;
+        $fields = $fields instanceof \AsyncMongo\BSON\PackedArray ? $fields->toPHP(['root' => 'array', 'array' => 'array', 'document' => 'array']) : (array) $fields;
         foreach ($fields as $i => $field) {
             $field = Functions::documentToArray($field);
             if (array_key_exists('keyId', $field) && $field['keyId'] === null) {
@@ -199,6 +199,8 @@ class Database
     {
         return $this->selectCollection($collectionName, $options);
     }
+
+    public function getGridFSBucket(array $options = []): Bucket { return $this->selectGridFSBucket($options); }
 
     public function selectGridFSBucket(array $options = []): Bucket
     {

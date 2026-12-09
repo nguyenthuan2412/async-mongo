@@ -1,7 +1,7 @@
 #!/bin/sh
-# php, plus the sanitizer runtime when swoole_mongo.so was built with -fsanitize=address,undefined.
+# php, plus the sanitizer runtime when async_mongo.so was built with -fsanitize=address,undefined.
 # libtool links the extension without libasan, so the runtime is preloaded here (it must be the first library loaded).
-so="$(php-config --extension-dir)/swoole_mongo.so"
+so="$(php-config --extension-dir)/async_mongo.so"
 if [ -f "$so" ] && grep -q __asan_init "$so" 2>/dev/null; then
   asan=$(gcc -print-file-name=libasan.so)
   ubsan=$(gcc -print-file-name=libubsan.so)

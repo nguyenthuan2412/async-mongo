@@ -1,10 +1,10 @@
 /*
- * swoole-mongo module entry: INI, exception hierarchy, embedded PHP library.
+ * async-mongo module entry: INI, exception hierarchy, embedded PHP library.
  */
-#include "php_swoole_mongo.h"
+#include "php_async_mongo.h"
 #include "swm_library.h"
 
-ZEND_DECLARE_MODULE_GLOBALS(swoole_mongo)
+ZEND_DECLARE_MODULE_GLOBALS(async_mongo)
 
 zend_class_entry *swm_ce_Exception;
 zend_class_entry *swm_ce_RuntimeException;
@@ -21,13 +21,22 @@ zend_class_entry *swm_ce_WriteException;
 zend_class_entry *swm_ce_BulkWriteException;
 zend_class_entry *swm_ce_EncryptionException;
 
+static ZEND_INI_MH(OnUpdateRuntime)
+{
+    int kind = swm_rt_parse(ZSTR_VAL(new_value), ZSTR_LEN(new_value));
+    if (kind < 0) return FAILURE;
+    SWMG(runtime) = kind;
+    return SUCCESS;
+}
+
 PHP_INI_BEGIN()
-    STD_PHP_INI_BOOLEAN("swoole_mongo.enable_library", "1", PHP_INI_SYSTEM, OnUpdateBool, enable_library, zend_swoole_mongo_globals, swoole_mongo_globals)
-    STD_PHP_INI_BOOLEAN("swoole_mongo.warn_blocking", "1", PHP_INI_ALL, OnUpdateBool, warn_blocking, zend_swoole_mongo_globals, swoole_mongo_globals)
+    PHP_INI_ENTRY("async_mongo.runtime", "auto", PHP_INI_ALL, OnUpdateRuntime)
+    STD_PHP_INI_BOOLEAN("async_mongo.enable_library", "1", PHP_INI_SYSTEM, OnUpdateBool, enable_library, zend_async_mongo_globals, async_mongo_globals)
+    STD_PHP_INI_BOOLEAN("async_mongo.warn_blocking", "1", PHP_INI_ALL, OnUpdateBool, warn_blocking, zend_async_mongo_globals, async_mongo_globals)
 PHP_INI_END()
 
 /* --------------------------------------------------------- exceptions */
-PHP_METHOD(SwooleMongo_Driver_Exception_RuntimeException, hasErrorLabel)
+PHP_METHOD(AsyncMongo_Driver_Exception_RuntimeException, hasErrorLabel)
 {
     zend_string *label;
     zval rv, *labels, *v;
@@ -43,7 +52,7 @@ PHP_METHOD(SwooleMongo_Driver_Exception_RuntimeException, hasErrorLabel)
     RETURN_FALSE;
 }
 
-PHP_METHOD(SwooleMongo_Driver_Exception_CommandException, getResultDocument)
+PHP_METHOD(AsyncMongo_Driver_Exception_CommandException, getResultDocument)
 {
     zval rv, *v;
     ZEND_PARSE_PARAMETERS_NONE();
@@ -52,7 +61,7 @@ PHP_METHOD(SwooleMongo_Driver_Exception_CommandException, getResultDocument)
     object_init(return_value);
 }
 
-PHP_METHOD(SwooleMongo_Driver_Exception_WriteException, getWriteResult)
+PHP_METHOD(AsyncMongo_Driver_Exception_WriteException, getWriteResult)
 {
     zval rv, *v;
     ZEND_PARSE_PARAMETERS_NONE();
@@ -65,19 +74,19 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_has_label, 0, 1, _IS_BOOL, 0)
 ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_result_doc, 0, 0, IS_OBJECT, 0)
 ZEND_END_ARG_INFO()
-ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_write_result, 0, 0, SwooleMongo\\Driver\\WriteResult, 0)
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_write_result, 0, 0, AsyncMongo\\Driver\\WriteResult, 0)
 ZEND_END_ARG_INFO()
 
 static const zend_function_entry runtime_exception_methods[] = {
-    PHP_ME(SwooleMongo_Driver_Exception_RuntimeException, hasErrorLabel, arginfo_has_label, ZEND_ACC_PUBLIC | ZEND_ACC_FINAL)
+    PHP_ME(AsyncMongo_Driver_Exception_RuntimeException, hasErrorLabel, arginfo_has_label, ZEND_ACC_PUBLIC | ZEND_ACC_FINAL)
     PHP_FE_END
 };
 static const zend_function_entry command_exception_methods[] = {
-    PHP_ME(SwooleMongo_Driver_Exception_CommandException, getResultDocument, arginfo_result_doc, ZEND_ACC_PUBLIC | ZEND_ACC_FINAL)
+    PHP_ME(AsyncMongo_Driver_Exception_CommandException, getResultDocument, arginfo_result_doc, ZEND_ACC_PUBLIC | ZEND_ACC_FINAL)
     PHP_FE_END
 };
 static const zend_function_entry write_exception_methods[] = {
-    PHP_ME(SwooleMongo_Driver_Exception_WriteException, getWriteResult, arginfo_write_result, ZEND_ACC_PUBLIC | ZEND_ACC_FINAL)
+    PHP_ME(AsyncMongo_Driver_Exception_WriteException, getWriteResult, arginfo_write_result, ZEND_ACC_PUBLIC | ZEND_ACC_FINAL)
     PHP_FE_END
 };
 
@@ -90,7 +99,7 @@ static zend_class_entry *reg_exception(const char *name, zend_class_entry *paren
     return r;
 }
 
-#define NS "SwooleMongo\\Driver\\Exception\\"
+#define NS "AsyncMongo\\Driver\\Exception\\"
 
 static void exceptions_minit(void)
 {
@@ -120,39 +129,41 @@ static void exceptions_minit(void)
 }
 
 /* ------------------------------------------------------------ module */
-static PHP_GINIT_FUNCTION(swoole_mongo)
+static PHP_GINIT_FUNCTION(async_mongo)
 {
-#if defined(COMPILE_DL_SWOOLE_MONGO) && defined(ZTS)
+#if defined(COMPILE_DL_ASYNC_MONGO) && defined(ZTS)
     ZEND_TSRMLS_CACHE_UPDATE();
 #endif
-    swoole_mongo_globals->enable_library = 1;
-    swoole_mongo_globals->warn_blocking = 1;
+    async_mongo_globals->enable_library = 1;
+    async_mongo_globals->warn_blocking = 1;
+    async_mongo_globals->runtime = SWM_RT_AUTO;
 }
 
-PHP_MINIT_FUNCTION(swoole_mongo)
+PHP_MINIT_FUNCTION(async_mongo)
 {
     REGISTER_INI_ENTRIES();
     exceptions_minit();
     swm_bson_minit();
     swm_driver_minit();
     swm_crypt_minit();
-    REGISTER_STRING_CONSTANT("SWOOLE_MONGO_VERSION", PHP_SWOOLE_MONGO_VERSION, CONST_CS | CONST_PERSISTENT);
+    swm_quiet_minit();
+    REGISTER_STRING_CONSTANT("ASYNC_MONGO_VERSION", PHP_ASYNC_MONGO_VERSION, CONST_CS | CONST_PERSISTENT);
     return SUCCESS;
 }
 
-PHP_MSHUTDOWN_FUNCTION(swoole_mongo)
+PHP_MSHUTDOWN_FUNCTION(async_mongo)
 {
     UNREGISTER_INI_ENTRIES();
     return SUCCESS;
 }
 
-/* Compiles the bundled high level PHP library (SwooleMongo\MongoClient, ...). */
+/* Compiles the bundled high level PHP library (AsyncMongo\MongoClient, ...). */
 static void load_library(void)
 {
-    if (zend_hash_str_exists(EG(class_table), ZEND_STRL("swoolemongo\\client"))) return;
+    if (zend_hash_str_exists(EG(class_table), ZEND_STRL("asyncmongo\\client"))) return;
     for (size_t i = 0; i < sizeof(swm_library) / sizeof(swm_library[0]); i++) {
         if (zend_eval_stringl(swm_library[i].code, swm_library[i].len, NULL, swm_library[i].name) != SUCCESS) {
-            php_error_docref(NULL, E_WARNING, "swoole-mongo: failed to load bundled library file %s", swm_library[i].name);
+            php_error_docref(NULL, E_WARNING, "async-mongo: failed to load bundled library file %s", swm_library[i].name);
             break;
         }
         if (EG(exception)) {
@@ -163,63 +174,77 @@ static void load_library(void)
     }
 }
 
-PHP_RINIT_FUNCTION(swoole_mongo)
+PHP_RINIT_FUNCTION(async_mongo)
 {
-#if defined(COMPILE_DL_SWOOLE_MONGO) && defined(ZTS)
+#if defined(COMPILE_DL_ASYNC_MONGO) && defined(ZTS)
     ZEND_TSRMLS_CACHE_UPDATE();
 #endif
+    swm_client_rinit();
     if (SWMG(enable_library)) load_library();
     return SUCCESS;
 }
 
-PHP_RSHUTDOWN_FUNCTION(swoole_mongo)
+PHP_RSHUTDOWN_FUNCTION(async_mongo)
 {
     swm_client_close_all();
     return SUCCESS;
 }
 
-PHP_MINFO_FUNCTION(swoole_mongo)
+PHP_MINFO_FUNCTION(async_mongo)
 {
     php_info_print_table_start();
-    php_info_print_table_header(2, "swoole-mongo support", "enabled");
-    php_info_print_table_row(2, "Version", PHP_SWOOLE_MONGO_VERSION);
+    php_info_print_table_header(2, "async-mongo support", "enabled");
+    php_info_print_table_row(2, "Version", PHP_ASYNC_MONGO_VERSION);
     php_info_print_table_row(2, "Wire protocol", "OP_MSG, OP_COMPRESSED (zlib)");
     php_info_print_table_row(2, "Authentication", "SCRAM-SHA-1, SCRAM-SHA-256, PLAIN, MONGODB-X509");
     php_info_print_table_row(2, "Bundled library", SWMG(enable_library) ? "enabled" : "disabled");
+    php_info_print_table_row(2, "Async runtimes", "Swoole, OpenSwoole, Swow, Revolt (AMPHP v3), ReactPHP (react/async)");
     php_info_print_table_end();
     DISPLAY_INI_ENTRIES();
 }
 
-static const zend_module_dep swoole_mongo_deps[] = {
+static const zend_module_dep async_mongo_deps[] = {
     ZEND_MOD_REQUIRED("json")
     ZEND_MOD_REQUIRED("date")
     ZEND_MOD_REQUIRED("spl")
     ZEND_MOD_REQUIRED("hash")
     ZEND_MOD_OPTIONAL("swoole")
+    ZEND_MOD_OPTIONAL("openswoole")
+    ZEND_MOD_OPTIONAL("swow")
     ZEND_MOD_END
 };
 
-zend_module_entry swoole_mongo_module_entry = {
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(ai_monitoring_subscriber, 0, 1, IS_VOID, 0)
+    ZEND_ARG_OBJ_INFO(0, subscriber, AsyncMongo\\Driver\\Monitoring\\Subscriber, 0)
+ZEND_END_ARG_INFO()
+
+static const zend_function_entry async_mongo_functions[] = {
+    ZEND_NS_NAMED_FE("AsyncMongo\\Driver\\Monitoring", addSubscriber, zif_swm_monitoring_add_subscriber, ai_monitoring_subscriber)
+    ZEND_NS_NAMED_FE("AsyncMongo\\Driver\\Monitoring", removeSubscriber, zif_swm_monitoring_remove_subscriber, ai_monitoring_subscriber)
+    PHP_FE_END
+};
+
+zend_module_entry async_mongo_module_entry = {
     STANDARD_MODULE_HEADER_EX, NULL,
-    swoole_mongo_deps,
-    "swoole_mongo",
-    NULL,
-    PHP_MINIT(swoole_mongo),
-    PHP_MSHUTDOWN(swoole_mongo),
-    PHP_RINIT(swoole_mongo),
-    PHP_RSHUTDOWN(swoole_mongo),
-    PHP_MINFO(swoole_mongo),
-    PHP_SWOOLE_MONGO_VERSION,
-    PHP_MODULE_GLOBALS(swoole_mongo),
-    PHP_GINIT(swoole_mongo),
+    async_mongo_deps,
+    "async_mongo",
+    async_mongo_functions,
+    PHP_MINIT(async_mongo),
+    PHP_MSHUTDOWN(async_mongo),
+    PHP_RINIT(async_mongo),
+    PHP_RSHUTDOWN(async_mongo),
+    PHP_MINFO(async_mongo),
+    PHP_ASYNC_MONGO_VERSION,
+    PHP_MODULE_GLOBALS(async_mongo),
+    PHP_GINIT(async_mongo),
     NULL,
     NULL,
     STANDARD_MODULE_PROPERTIES_EX
 };
 
-#ifdef COMPILE_DL_SWOOLE_MONGO
+#ifdef COMPILE_DL_ASYNC_MONGO
 #ifdef ZTS
 ZEND_TSRMLS_CACHE_DEFINE()
 #endif
-ZEND_GET_MODULE(swoole_mongo)
+ZEND_GET_MODULE(async_mongo)
 #endif

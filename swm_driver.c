@@ -1,11 +1,11 @@
 /*
- * SwooleMongo\Driver: Manager, Server, Command, Query, BulkWrite, WriteResult,
+ * AsyncMongo\Driver: Manager, Server, Command, Query, BulkWrite, WriteResult,
  * WriteError, WriteConcernError, Cursor, Session, ReadPreference, ReadConcern,
  * WriteConcern and Monitoring (mirrors the ext-mongodb API).
  *
  * Compiled with -mgeneral-regs-only on arm64: no floating point here.
  */
-#include "php_swoole_mongo.h"
+#include "php_async_mongo.h"
 
 zend_class_entry *swm_ce_Manager;
 zend_class_entry *swm_ce_Server;
@@ -149,7 +149,7 @@ void swm_rp_to_array(zval *rp, zval *out)
     if (Z_LVAL_P(PROP(o, 2)) > 0) add_assoc_long(out, "maxStalenessSeconds", Z_LVAL_P(PROP(o, 2)));
 }
 
-PHP_METHOD(SwooleMongo_Driver_ReadPreference, __construct)
+PHP_METHOD(AsyncMongo_Driver_ReadPreference, __construct)
 {
     zval *mode, *tags = NULL, *options = NULL;
     swm_error err;
@@ -162,35 +162,35 @@ PHP_METHOD(SwooleMongo_Driver_ReadPreference, __construct)
     swm_error_init(&err);
     if (rp_init(THIS_OBJ, mode, tags, options, &err) == FAILURE) THROW_ERR(err);
 }
-PHP_METHOD(SwooleMongo_Driver_ReadPreference, getMode)
+PHP_METHOD(AsyncMongo_Driver_ReadPreference, getMode)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     for (int i = 0; rp_modes[i].name; i++) if (!strcmp(rp_modes[i].name, Z_STRVAL_P(PROP(THIS_OBJ, 0)))) RETURN_LONG(rp_modes[i].mode);
     RETURN_LONG(RP_PRIMARY);
 }
-PHP_METHOD(SwooleMongo_Driver_ReadPreference, getModeString)
+PHP_METHOD(AsyncMongo_Driver_ReadPreference, getModeString)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     RETURN_COPY(PROP(THIS_OBJ, 0));
 }
-PHP_METHOD(SwooleMongo_Driver_ReadPreference, getTagSets)
+PHP_METHOD(AsyncMongo_Driver_ReadPreference, getTagSets)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     if (Z_TYPE_P(PROP(THIS_OBJ, 1)) == IS_ARRAY) RETURN_COPY(PROP(THIS_OBJ, 1));
     RETURN_EMPTY_ARRAY();
 }
-PHP_METHOD(SwooleMongo_Driver_ReadPreference, getMaxStalenessSeconds)
+PHP_METHOD(AsyncMongo_Driver_ReadPreference, getMaxStalenessSeconds)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     RETURN_COPY(PROP(THIS_OBJ, 2));
 }
-PHP_METHOD(SwooleMongo_Driver_ReadPreference, getHedge)
+PHP_METHOD(AsyncMongo_Driver_ReadPreference, getHedge)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     if (Z_TYPE_P(PROP(THIS_OBJ, 3)) == IS_NULL) RETURN_NULL();
     swm_array_to_object_doc(PROP(THIS_OBJ, 3), return_value);
 }
-PHP_METHOD(SwooleMongo_Driver_ReadPreference, bsonSerialize)
+PHP_METHOD(AsyncMongo_Driver_ReadPreference, bsonSerialize)
 {
     zval arr;
     ZEND_PARSE_PARAMETERS_NONE();
@@ -215,7 +215,7 @@ static void new_read_concern(zval *out, zval *internal)
     if (lvl && Z_TYPE_P(lvl) == IS_STRING) prop_set(Z_OBJ_P(out), 0, lvl);
 }
 
-PHP_METHOD(SwooleMongo_Driver_ReadConcern, __construct)
+PHP_METHOD(AsyncMongo_Driver_ReadConcern, __construct)
 {
     zend_string *level = NULL;
     ZEND_PARSE_PARAMETERS_START(0, 1)
@@ -224,17 +224,17 @@ PHP_METHOD(SwooleMongo_Driver_ReadConcern, __construct)
     ZEND_PARSE_PARAMETERS_END();
     if (level) prop_set_str(THIS_OBJ, 0, zend_string_copy(level));
 }
-PHP_METHOD(SwooleMongo_Driver_ReadConcern, getLevel)
+PHP_METHOD(AsyncMongo_Driver_ReadConcern, getLevel)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     RETURN_COPY(PROP(THIS_OBJ, 0));
 }
-PHP_METHOD(SwooleMongo_Driver_ReadConcern, isDefault)
+PHP_METHOD(AsyncMongo_Driver_ReadConcern, isDefault)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     RETURN_BOOL(Z_TYPE_P(PROP(THIS_OBJ, 0)) != IS_STRING);
 }
-PHP_METHOD(SwooleMongo_Driver_ReadConcern, bsonSerialize)
+PHP_METHOD(AsyncMongo_Driver_ReadConcern, bsonSerialize)
 {
     zval arr;
     ZEND_PARSE_PARAMETERS_NONE();
@@ -272,7 +272,7 @@ static void new_write_concern(zval *out, zval *internal)
     { zval f; ZVAL_FALSE(&f); prop_set(Z_OBJ_P(out), 3, &f); }
 }
 
-PHP_METHOD(SwooleMongo_Driver_WriteConcern, __construct)
+PHP_METHOD(AsyncMongo_Driver_WriteConcern, __construct)
 {
     zval *w, f;
     zend_long wtimeout = 0;
@@ -290,33 +290,51 @@ PHP_METHOD(SwooleMongo_Driver_WriteConcern, __construct)
         RETURN_THROWS();
     }
     if (!wtimeout_null && wtimeout < 0) { swm_throw(swm_ce_InvalidArgumentException, "Expected wtimeout to be >= 0"); RETURN_THROWS(); }
-    prop_set(THIS_OBJ, 0, w);
+    /* libmongoc constants accepted by ext-mongodb: -2 = server default (no "w" sent), -3 = "majority" */
+    if (Z_TYPE_P(w) == IS_LONG && Z_LVAL_P(w) == -2) {
+        zval n;
+        ZVAL_NULL(&n);
+        prop_set(THIS_OBJ, 0, &n);
+    } else if (Z_TYPE_P(w) == IS_LONG && Z_LVAL_P(w) == -3) {
+        zval m;
+        ZVAL_STRING(&m, "majority");
+        prop_set(THIS_OBJ, 0, &m);
+        zval_ptr_dtor(&m);
+    } else {
+        prop_set(THIS_OBJ, 0, w);
+    }
     prop_set_long(THIS_OBJ, 1, wtimeout_null ? 0 : wtimeout);
     if (!journal_null) { zval b; ZVAL_BOOL(&b, journal); prop_set(THIS_OBJ, 2, &b); }
-    ZVAL_FALSE(&f);
+    ZVAL_BOOL(&f, Z_TYPE_P(w) == IS_LONG && Z_LVAL_P(w) == -2 && journal_null && (wtimeout_null || wtimeout == 0));
     prop_set(THIS_OBJ, 3, &f);
 }
-PHP_METHOD(SwooleMongo_Driver_WriteConcern, getW)
+PHP_METHOD(AsyncMongo_Driver_WriteConcern, getW)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     RETURN_COPY(PROP(THIS_OBJ, 0));
 }
-PHP_METHOD(SwooleMongo_Driver_WriteConcern, getWtimeout)
+PHP_METHOD(AsyncMongo_Driver_WriteConcern, getWtimeout)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     RETURN_COPY(PROP(THIS_OBJ, 1));
 }
-PHP_METHOD(SwooleMongo_Driver_WriteConcern, getJournal)
+PHP_METHOD(AsyncMongo_Driver_WriteConcern, getJournal)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     RETURN_COPY(PROP(THIS_OBJ, 2));
 }
-PHP_METHOD(SwooleMongo_Driver_WriteConcern, isDefault)
+PHP_METHOD(AsyncMongo_Driver_WriteConcern, isDefault)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     RETURN_BOOL(Z_TYPE_P(PROP(THIS_OBJ, 3)) == IS_TRUE);
 }
-PHP_METHOD(SwooleMongo_Driver_WriteConcern, bsonSerialize)
+PHP_METHOD(AsyncMongo_Driver_WriteConcern, isAcknowledged)
+{
+    zval *w = PROP(THIS_OBJ, 0), *j = PROP(THIS_OBJ, 2);
+    ZEND_PARSE_PARAMETERS_NONE();
+    RETURN_BOOL(!(Z_TYPE_P(w) == IS_LONG && Z_LVAL_P(w) == 0 && Z_TYPE_P(j) != IS_TRUE));
+}
+PHP_METHOD(AsyncMongo_Driver_WriteConcern, bsonSerialize)
 {
     zval arr;
     ZEND_PARSE_PARAMETERS_NONE();
@@ -326,7 +344,7 @@ PHP_METHOD(SwooleMongo_Driver_WriteConcern, bsonSerialize)
 }
 
 /* --------------------------------------------------------------- ServerApi */
-PHP_METHOD(SwooleMongo_Driver_ServerApi, __construct)
+PHP_METHOD(AsyncMongo_Driver_ServerApi, __construct)
 {
     zend_string *version;
     zend_bool strict = 0, strict_null = 1, dep = 0, dep_null = 1;
@@ -344,7 +362,7 @@ PHP_METHOD(SwooleMongo_Driver_ServerApi, __construct)
     if (!strict_null) { zval b; ZVAL_BOOL(&b, strict); prop_set(THIS_OBJ, 1, &b); }
     if (!dep_null) { zval b; ZVAL_BOOL(&b, dep); prop_set(THIS_OBJ, 2, &b); }
 }
-PHP_METHOD(SwooleMongo_Driver_ServerApi, bsonSerialize)
+PHP_METHOD(AsyncMongo_Driver_ServerApi, bsonSerialize)
 {
     zval arr;
     ZEND_PARSE_PARAMETERS_NONE();
@@ -357,7 +375,7 @@ PHP_METHOD(SwooleMongo_Driver_ServerApi, bsonSerialize)
 }
 
 /* ----------------------------------------------------------------- Command */
-PHP_METHOD(SwooleMongo_Driver_Command, __construct)
+PHP_METHOD(AsyncMongo_Driver_Command, __construct)
 {
     zval *doc, *options = NULL;
     ZEND_PARSE_PARAMETERS_START(1, 2)
@@ -374,7 +392,7 @@ PHP_METHOD(SwooleMongo_Driver_Command, __construct)
 }
 
 /* ------------------------------------------------------------------- Query */
-PHP_METHOD(SwooleMongo_Driver_Query, __construct)
+PHP_METHOD(AsyncMongo_Driver_Query, __construct)
 {
     zval *filter, *options = NULL, *rc;
     ZEND_PARSE_PARAMETERS_START(1, 2)
@@ -388,7 +406,7 @@ PHP_METHOD(SwooleMongo_Driver_Query, __construct)
     }
     if (options && (rc = hfind(options, "readConcern")) && Z_TYPE_P(rc) != IS_NULL
         && !(Z_TYPE_P(rc) == IS_OBJECT && Z_OBJCE_P(rc) == swm_ce_ReadConcern)) {
-        swm_throw(swm_ce_InvalidArgumentException, "Expected \"readConcern\" option to be SwooleMongo\\Driver\\ReadConcern, %s given", zend_zval_type_name(rc));
+        swm_throw(swm_ce_InvalidArgumentException, "Expected \"readConcern\" option to be AsyncMongo\\Driver\\ReadConcern, %s given", zend_zval_type_name(rc));
         RETURN_THROWS();
     }
     prop_set(THIS_OBJ, 0, filter);
@@ -397,7 +415,7 @@ PHP_METHOD(SwooleMongo_Driver_Query, __construct)
 
 /* ------------------------------------------------- WriteError / WCError */
 #define GETTER(cls, name, idx) \
-PHP_METHOD(SwooleMongo_Driver_##cls, name) { ZEND_PARSE_PARAMETERS_NONE(); RETURN_COPY(PROP(THIS_OBJ, idx)); }
+PHP_METHOD(AsyncMongo_Driver_##cls, name) { ZEND_PARSE_PARAMETERS_NONE(); RETURN_COPY(PROP(THIS_OBJ, idx)); }
 
 GETTER(WriteError, getCode, 0)
 GETTER(WriteError, getIndex, 1)
@@ -437,9 +455,10 @@ static void new_wc_error(zval *out, zval *e)
 }
 
 /* ------------------------------------------------------------- WriteResult */
-/* props: 0 nInserted 1 nMatched 2 nModified 3 nRemoved 4 nUpserted 5 upsertedIds 6 writeErrors 7 wcError 8 acknowledged 9 server */
+/* props: 0 nInserted 1 nMatched 2 nModified 3 nRemoved 4 nUpserted 5 upsertedIds 6 writeErrors 7 wcError 8 acknowledged 9 server
+ *        10 errorReplies */
 #define WR_COUNT(name, idx) \
-PHP_METHOD(SwooleMongo_Driver_WriteResult, name) { \
+PHP_METHOD(AsyncMongo_Driver_WriteResult, name) { \
     ZEND_PARSE_PARAMETERS_NONE(); \
     if (Z_TYPE_P(PROP(THIS_OBJ, 8)) != IS_TRUE) RETURN_NULL(); \
     RETURN_COPY(PROP(THIS_OBJ, idx)); \
@@ -454,6 +473,13 @@ GETTER(WriteResult, getWriteErrors, 6)
 GETTER(WriteResult, getWriteConcernError, 7)
 GETTER(WriteResult, isAcknowledged, 8)
 GETTER(WriteResult, getServer, 9)
+PHP_METHOD(AsyncMongo_Driver_WriteResult, getErrorReplies)
+{
+    zval *v = PROP(THIS_OBJ, 10);
+    ZEND_PARSE_PARAMETERS_NONE();
+    if (Z_TYPE_P(v) == IS_ARRAY) RETURN_COPY(v);
+    RETURN_EMPTY_ARRAY();
+}
 
 /* --------------------------------------------------------- Monitoring events */
 /* props: 0 commandName 1 databaseName 2 operationId 3 requestId 4 host 5 port 6 durationMicros 7 command/reply 8 error 9 reply(failed) */
@@ -467,10 +493,12 @@ GETTER(Monitoring_CommandStartedEvent, getCommand, 7)
 GETTER(Monitoring_CommandSucceededEvent, getDurationMicros, 6)
 GETTER(Monitoring_CommandSucceededEvent, getReply, 7)
 GETTER(Monitoring_CommandFailedEvent, getError, 8)
-PHP_METHOD(SwooleMongo_Driver_Monitoring_CommandStartedEvent, getServiceId) { ZEND_PARSE_PARAMETERS_NONE(); RETURN_NULL(); }
+GETTER(Monitoring_CommandStartedEvent, getServerConnectionId, 9)
+GETTER(Monitoring_CommandStartedEvent, getServiceId, 10)
 
 void swm_new_command_event(zval *out, int kind, zend_string *name, zend_string *db, zval *doc, zend_string *address,
-                           int64_t duration_us, int64_t operation_id, int64_t request_id, swm_error *err)
+                           int64_t duration_us, int64_t operation_id, int64_t request_id, swm_error *err,
+                           zend_long server_conn_id, zval *service_id)
 {
     zend_class_entry *ce = kind == 0 ? swm_ce_CommandStartedEvent : kind == 1 ? swm_ce_CommandSucceededEvent : swm_ce_CommandFailedEvent;
     zend_object *o;
@@ -506,6 +534,8 @@ void swm_new_command_event(zval *out, int kind, zend_string *name, zend_string *
         prop_set(o, 8, &ex);
         zval_ptr_dtor(&ex);
     }
+    if (server_conn_id > 0) prop_set_long(o, 9, server_conn_id);
+    if (service_id && Z_TYPE_P(service_id) == IS_OBJECT) prop_set(o, 10, service_id);
 }
 
 /* ------------------------------------------------------------- SDAM */
@@ -533,7 +563,7 @@ static zend_bool td_has(zval *self, zend_bool writable, zval *rp)
     } ZEND_HASH_FOREACH_END();
     return 0;
 }
-PHP_METHOD(SwooleMongo_Driver_TopologyDescription, hasReadableServer)
+PHP_METHOD(AsyncMongo_Driver_TopologyDescription, hasReadableServer)
 {
     zval *rp = NULL;
     ZEND_PARSE_PARAMETERS_START(0, 1)
@@ -542,7 +572,7 @@ PHP_METHOD(SwooleMongo_Driver_TopologyDescription, hasReadableServer)
     ZEND_PARSE_PARAMETERS_END();
     RETURN_BOOL(td_has(ZEND_THIS, 0, rp));
 }
-PHP_METHOD(SwooleMongo_Driver_TopologyDescription, hasWritableServer)
+PHP_METHOD(AsyncMongo_Driver_TopologyDescription, hasWritableServer)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     RETURN_BOOL(td_has(ZEND_THIS, 1, NULL));
@@ -678,7 +708,7 @@ static int doc_to_array(zval *doc, zval *out, swm_error *err)
         return SUCCESS;
     }
     if (swm_bson_encode(&s, doc, err) == FAILURE) { smart_str_free(&s); return FAILURE; }
-    if (swm_bson_decode(ZSTR_VAL(s.s), ZSTR_LEN(s.s), out, err) == FAILURE) { smart_str_free(&s); return FAILURE; }
+    if (swm_bson_decode_keep_docs(ZSTR_VAL(s.s), ZSTR_LEN(s.s), out, err) == FAILURE) { smart_str_free(&s); return FAILURE; }
     smart_str_free(&s);
     return SUCCESS;
 }
@@ -720,6 +750,64 @@ static int split_ns(zend_string *ns, zend_string **db, zend_string **coll, swm_e
 }
 
 /* ============================================================== Cursor */
+/* Returns the cursor's implicit session to the pool once the cursor is exhausted, killed or freed */
+static void cursor_release_implicit(swm_cursor_obj *c)
+{
+    if (c->has_implicit && c->client) {
+        swm_session_pool_release(c->client, &c->implicit);
+        c->has_implicit = 0;
+    }
+}
+
+static void cursor_adopt_implicit(zval *cursor, swm_exec_opts *o)
+{
+    swm_cursor_obj *c;
+    if (!o->implicit_kept) return;
+    c = swm_cursor_from(Z_OBJ_P(cursor));
+    c->implicit = o->implicit_out;
+    c->has_implicit = 1;
+    o->implicit_kept = 0;
+    if (c->id == 0) cursor_release_implicit(c);
+}
+
+/* killCursors on the cursor's server (and session), errors are ignored */
+static void cursor_kill_now(swm_cursor_obj *c)
+{
+    zval cmd, ids, idz, reply;
+    swm_exec_opts o;
+    swm_error err;
+    memset(&o, 0, sizeof(o));
+    swm_error_init(&err);
+    array_init(&cmd);
+    add_assoc_str(&cmd, "killCursors", zend_string_copy(c->coll));
+    array_init(&ids);
+    swm_new_int64(&idz, c->id);
+    add_next_index_zval(&ids, &idz);
+    add_assoc_zval(&cmd, "cursors", &ids);
+    o.server = c->server;
+    o.use_conn = c->pinned_conn;
+    if (Z_TYPE(c->session) == IS_OBJECT) o.session = &c->session;
+    else if (c->has_implicit) o.implicit_in = &c->implicit;
+    c->id = 0;
+    if (swm_execute(c->client, c->db, &cmd, &o, &reply, NULL, NULL, &err) == SUCCESS) zval_ptr_dtor(&reply);
+    if (o.pinned_dead) c->pinned_conn = NULL;
+    swm_error_clear(&err);
+    zval_ptr_dtor(&cmd);
+}
+
+/* Destructor phase (refcount 0 or GC before freeing): kill an open cursor right away like libmongoc, when I/O is safe.
+ * Otherwise (pending exception, shutdown, closed client) free_obj queues the kill for the next command. */
+static void cursor_dtor(zend_object *o)
+{
+    swm_cursor_obj *c = swm_cursor_from(o);
+    zend_objects_destroy_object(o);
+    if (c->client && c->id != 0 && c->server && !c->pinned_conn && !EG(exception)
+        && !(EG(flags) & EG_FLAGS_IN_SHUTDOWN) && swm_client_can_io(c->client)) {
+        cursor_kill_now(c);
+        cursor_release_implicit(c);
+    }
+}
+
 static zend_object *cursor_create(zend_class_entry *ce)
 {
     swm_cursor_obj *c = zend_object_alloc(sizeof(swm_cursor_obj), ce);
@@ -731,6 +819,7 @@ static zend_object *cursor_create(zend_class_entry *ce)
     ZVAL_UNDEF(&c->session);
     ZVAL_UNDEF(&c->comment);
     ZVAL_UNDEF(&c->pbrt);
+    ZVAL_UNDEF(&c->op_time);
     swm_typemap_init(&c->tm);
     return &c->std;
 }
@@ -746,6 +835,7 @@ static void cursor_free(zend_object *o)
         } else if (c->id != 0 && c->server) {
             swm_client_queue_kill(c->client, c->server, c->db, c->coll, c->id);
         }
+        cursor_release_implicit(c);
         swm_client_release(c->client);
     }
     if (c->server) zend_string_release(c->server);
@@ -756,6 +846,7 @@ static void cursor_free(zend_object *o)
     zval_ptr_dtor(&c->session);
     zval_ptr_dtor(&c->comment);
     zval_ptr_dtor(&c->pbrt);
+    zval_ptr_dtor(&c->op_time);
     swm_typemap_dtor(&c->tm);
     zend_object_std_dtor(o);
 }
@@ -802,6 +893,7 @@ static void cursor_setup(zval *out, swm_client *client, zend_string *server, zen
     c->tailable = tailable;
     if (comment) ZVAL_COPY(&c->comment, comment);
     if (session) ZVAL_COPY(&c->session, session);
+    if ((ns = hfind(reply, "operationTime")) && Z_TYPE_P(ns) == IS_OBJECT) ZVAL_COPY(&c->op_time, ns);
     if (cz && Z_TYPE_P(cz) == IS_ARRAY && hfind(cz, "id")) {
         ns = hfind(cz, "ns");
         if (ns && Z_TYPE_P(ns) == IS_STRING && memchr(Z_STRVAL_P(ns), '.', Z_STRLEN_P(ns))) {
@@ -841,14 +933,19 @@ static int cursor_getmore(swm_cursor_obj *c, swm_error *err)
     o.timeout_us = c->timeout_us;
     o.use_conn = c->pinned_conn;
     if (Z_TYPE(c->session) == IS_OBJECT) o.session = &c->session;
+    else if (c->has_implicit) o.implicit_in = &c->implicit;
     rc = swm_execute(c->client, c->db, &cmd, &o, &reply, &raw, NULL, err);
     if (o.pinned_dead) c->pinned_conn = NULL;
     zval_ptr_dtor(&cmd);
     if (rc == FAILURE) {
-        if (err->kind != SWM_ERR_SERVER || err->code == 43 || err->code == 175 || err->code == 237) c->id = 0;
+        if (err->kind != SWM_ERR_SERVER || err->code == 43 || err->code == 175 || err->code == 237) {
+            c->id = 0;
+            cursor_release_implicit(c);
+        }
         return FAILURE;
     }
     cursor_take_batch(c, raw, &reply, "nextBatch");
+    if (c->id == 0) cursor_release_implicit(c);
     zend_string_release(raw);
     zval_ptr_dtor(&reply);
     if (c->id == 0 && c->pinned_conn) {
@@ -877,7 +974,7 @@ static int cursor_load(swm_cursor_obj *c, swm_error *err)
 #define THIS_CURSOR() swm_cursor_from(THIS_OBJ)
 #define ENSURE_CURSOR(c) do { if (!(c)->client) { swm_throw(swm_ce_LogicException, "Cursor is not initialized"); RETURN_THROWS(); } } while (0)
 
-PHP_METHOD(SwooleMongo_Driver_Cursor, setTypeMap)
+PHP_METHOD(AsyncMongo_Driver_Cursor, setTypeMap)
 {
     zval *tm;
     swm_cursor_obj *c = THIS_CURSOR();
@@ -898,7 +995,7 @@ PHP_METHOD(SwooleMongo_Driver_Cursor, setTypeMap)
     }
 }
 
-PHP_METHOD(SwooleMongo_Driver_Cursor, rewind)
+PHP_METHOD(AsyncMongo_Driver_Cursor, rewind)
 {
     swm_cursor_obj *c = THIS_CURSOR();
     ZEND_PARSE_PARAMETERS_NONE();
@@ -913,7 +1010,7 @@ PHP_METHOD(SwooleMongo_Driver_Cursor, rewind)
     }
 }
 
-PHP_METHOD(SwooleMongo_Driver_Cursor, next)
+PHP_METHOD(AsyncMongo_Driver_Cursor, next)
 {
     swm_cursor_obj *c = THIS_CURSOR();
     ZEND_PARSE_PARAMETERS_NONE();
@@ -931,13 +1028,13 @@ PHP_METHOD(SwooleMongo_Driver_Cursor, next)
     CURSOR_CALL(cursor_load(c, &err));
 }
 
-PHP_METHOD(SwooleMongo_Driver_Cursor, valid)
+PHP_METHOD(AsyncMongo_Driver_Cursor, valid)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     RETURN_BOOL(Z_TYPE(THIS_CURSOR()->current) != IS_UNDEF);
 }
 
-PHP_METHOD(SwooleMongo_Driver_Cursor, current)
+PHP_METHOD(AsyncMongo_Driver_Cursor, current)
 {
     swm_cursor_obj *c = THIS_CURSOR();
     ZEND_PARSE_PARAMETERS_NONE();
@@ -945,7 +1042,7 @@ PHP_METHOD(SwooleMongo_Driver_Cursor, current)
     RETURN_COPY(&c->current);
 }
 
-PHP_METHOD(SwooleMongo_Driver_Cursor, key)
+PHP_METHOD(AsyncMongo_Driver_Cursor, key)
 {
     swm_cursor_obj *c = THIS_CURSOR();
     ZEND_PARSE_PARAMETERS_NONE();
@@ -953,7 +1050,7 @@ PHP_METHOD(SwooleMongo_Driver_Cursor, key)
     RETURN_LONG(c->key);
 }
 
-PHP_METHOD(SwooleMongo_Driver_Cursor, toArray)
+PHP_METHOD(AsyncMongo_Driver_Cursor, toArray)
 {
     swm_cursor_obj *c = THIS_CURSOR();
     swm_error err;
@@ -980,13 +1077,13 @@ PHP_METHOD(SwooleMongo_Driver_Cursor, toArray)
     }
 }
 
-PHP_METHOD(SwooleMongo_Driver_Cursor, getId)
+PHP_METHOD(AsyncMongo_Driver_Cursor, getId)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     swm_new_int64(return_value, THIS_CURSOR()->id);
 }
 
-PHP_METHOD(SwooleMongo_Driver_Cursor, getServer)
+PHP_METHOD(AsyncMongo_Driver_Cursor, getServer)
 {
     swm_cursor_obj *c = THIS_CURSOR();
     ZEND_PARSE_PARAMETERS_NONE();
@@ -994,7 +1091,7 @@ PHP_METHOD(SwooleMongo_Driver_Cursor, getServer)
     swm_new_server(return_value, c->client, c->server);
 }
 
-PHP_METHOD(SwooleMongo_Driver_Cursor, isDead)
+PHP_METHOD(AsyncMongo_Driver_Cursor, isDead)
 {
     swm_cursor_obj *c = THIS_CURSOR();
     ZEND_PARSE_PARAMETERS_NONE();
@@ -1003,7 +1100,7 @@ PHP_METHOD(SwooleMongo_Driver_Cursor, isDead)
     RETURN_BOOL(Z_TYPE(c->current) == IS_UNDEF);
 }
 
-PHP_METHOD(SwooleMongo_Driver_Cursor, bufferedCount)
+PHP_METHOD(AsyncMongo_Driver_Cursor, bufferedCount)
 {
     swm_cursor_obj *c = THIS_CURSOR();
     uint32_t n;
@@ -1013,7 +1110,7 @@ PHP_METHOD(SwooleMongo_Driver_Cursor, bufferedCount)
     RETURN_LONG(n > c->pos ? (zend_long) (n - c->pos) : 0);
 }
 
-PHP_METHOD(SwooleMongo_Driver_Cursor, getPostBatchResumeToken)
+PHP_METHOD(AsyncMongo_Driver_Cursor, getPostBatchResumeToken)
 {
     swm_cursor_obj *c = THIS_CURSOR();
     ZEND_PARSE_PARAMETERS_NONE();
@@ -1022,32 +1119,22 @@ PHP_METHOD(SwooleMongo_Driver_Cursor, getPostBatchResumeToken)
     RETURN_COPY(&c->pbrt);
 }
 
-PHP_METHOD(SwooleMongo_Driver_Cursor, kill)
+/* @internal operationTime of the cursor-creating command (change streams resume with startAtOperationTime) */
+PHP_METHOD(AsyncMongo_Driver_Cursor, __swmOperationTime)
+{
+    swm_cursor_obj *c = THIS_CURSOR();
+    ZEND_PARSE_PARAMETERS_NONE();
+    if (Z_TYPE(c->op_time) == IS_UNDEF) RETURN_NULL();
+    RETURN_COPY(&c->op_time);
+}
+
+PHP_METHOD(AsyncMongo_Driver_Cursor, kill)
 {
     swm_cursor_obj *c = THIS_CURSOR();
     ZEND_PARSE_PARAMETERS_NONE();
     ENSURE_CURSOR(c);
-    if (c->id != 0) {
-        zval cmd, ids, idz, reply;
-        swm_exec_opts o;
-        swm_error err;
-        memset(&o, 0, sizeof(o));
-        swm_error_init(&err);
-        array_init(&cmd);
-        add_assoc_str(&cmd, "killCursors", zend_string_copy(c->coll));
-        array_init(&ids);
-        swm_new_int64(&idz, c->id);
-        add_next_index_zval(&ids, &idz);
-        add_assoc_zval(&cmd, "cursors", &ids);
-        o.server = c->server;
-        o.use_conn = c->pinned_conn;
-        if (Z_TYPE(c->session) == IS_OBJECT) o.session = &c->session;
-        c->id = 0;
-        if (swm_execute(c->client, c->db, &cmd, &o, &reply, NULL, NULL, &err) == SUCCESS) zval_ptr_dtor(&reply);
-        if (o.pinned_dead) c->pinned_conn = NULL;
-        swm_error_clear(&err);
-        zval_ptr_dtor(&cmd);
-    }
+    if (c->id != 0) cursor_kill_now(c);
+    cursor_release_implicit(c);
     if (c->pinned_conn) {
         swm_conn_unpin(c->client, c->pinned_conn, 0);
         c->pinned_conn = NULL;
@@ -1096,6 +1183,19 @@ static void apply_default_concern(swm_client *c, zval *cmd, const char *key, zva
     if (Z_TYPE(arr) == IS_ARRAY) zend_hash_str_update(Z_ARRVAL_P(cmd), key, strlen(key), &arr);
 }
 
+/* like ext-mongodb: an explicit write concern conflicts with the transaction's own */
+static int wc_in_txn(zval *sess, zval *wc, swm_error *err)
+{
+    swm_session_obj *so;
+    if (!sess || !wc) return SUCCESS;
+    so = swm_session_from(Z_OBJ_P(sess));
+    if (so->state == SWM_TXN_STARTING || so->state == SWM_TXN_IN_PROGRESS) {
+        swm_error_set(err, SWM_ERR_ARG, 0, "Cannot set write concern after starting a transaction");
+        return FAILURE;
+    }
+    return SUCCESS;
+}
+
 static void exec_command(swm_client *c, zend_string *prefer, zend_string *db, zval *command, zval *options, int mode, zval *return_value)
 {
     void *pinned_slot = NULL;
@@ -1113,8 +1213,9 @@ static void exec_command(swm_client *c, zend_string *prefer, zend_string *db, zv
     if (opt_object(options, "session", swm_ce_Session, &sess, &err) == FAILURE
         || opt_timeout(options, &o.timeout_us, &err) == FAILURE
         || ((mode == EXEC_GENERIC || mode == EXEC_READ) && opt_object(options, "readPreference", swm_ce_ReadPreference, &rp, &err) == FAILURE)
-        || ((mode == EXEC_READ || mode == EXEC_READWRITE) && opt_object(options, "readConcern", swm_ce_ReadConcern, &rc, &err) == FAILURE)
-        || ((mode == EXEC_WRITE || mode == EXEC_READWRITE) && opt_object(options, "writeConcern", swm_ce_WriteConcern, &wc, &err) == FAILURE)) {
+        || (mode != EXEC_WRITE && opt_object(options, "readConcern", swm_ce_ReadConcern, &rc, &err) == FAILURE)
+        || (mode != EXEC_READ && opt_object(options, "writeConcern", swm_ce_WriteConcern, &wc, &err) == FAILURE)
+        || wc_in_txn(sess, wc, &err) == FAILURE) {
         swm_error_throw(&err);
         return;
     }
@@ -1124,12 +1225,18 @@ static void exec_command(swm_client *c, zend_string *prefer, zend_string *db, zv
     }
     if (mode == EXEC_READ || mode == EXEC_READWRITE) apply_default_concern(c, &cmd, "readConcern", rc, 1);
     if (mode == EXEC_WRITE || mode == EXEC_READWRITE) apply_default_concern(c, &cmd, "writeConcern", wc, 0);
+    /* executeCommand: only concerns passed explicitly, no client defaults (as ext-mongodb) */
+    if (mode == EXEC_GENERIC && rc) apply_default_concern(c, &cmd, "readConcern", rc, 1);
+    if (mode == EXEC_GENERIC && wc) apply_default_concern(c, &cmd, "writeConcern", wc, 0);
 
     o.session = sess;
     o.prefer = prefer;
     switch (mode) {
         case EXEC_GENERIC:
-            if (rp) o.read_pref = rp; else { ZVAL_STRING(&primary, "primary"); o.read_pref = &primary; }
+            if (rp) o.read_pref = rp;
+            else if (sess && (swm_session_from(Z_OBJ_P(sess))->state == SWM_TXN_STARTING || swm_session_from(Z_OBJ_P(sess))->state == SWM_TXN_IN_PROGRESS)) {
+                /* in a transaction: the transaction's read preference applies */
+            } else { ZVAL_STRING(&primary, "primary"); o.read_pref = &primary; }
             break;
         case EXEC_READ:
             o.read_pref = rp; /* NULL: manager default */
@@ -1147,6 +1254,7 @@ static void exec_command(swm_client *c, zend_string *prefer, zend_string *db, zv
     if (copts && (v = hfind(copts, "maxAwaitTimeMS"))) max_await = zval_get_long(v);
     tailable = max_await > 0 || ((v = hfind(&cmd, "tailable")) && zend_is_true(v)) || pipeline_is_changestream(&cmd);
     if (swm_client_load_balanced(c)) o.pin_out = &pinned_slot;
+    o.keep_implicit = 1;
 
     if (swm_execute(c, db, &cmd, &o, &reply, &raw, &server, &err) == FAILURE) {
         zval_ptr_dtor(&cmd);
@@ -1154,7 +1262,26 @@ static void exec_command(swm_client *c, zend_string *prefer, zend_string *db, zv
         if (EG(exception)) swm_error_clear(&err); else swm_error_throw(&err);
         return;
     }
+    /* executeWriteCommand / executeReadWriteCommand report a writeConcernError as a CommandException (as libmongoc) */
+    if ((mode == EXEC_WRITE || mode == EXEC_READWRITE) && (v = hfind(&reply, "writeConcernError")) && Z_TYPE_P(v) == IS_ARRAY) {
+        zval *msg = hfind(v, "errmsg"), *labels = hfind(&reply, "errorLabels"), *l;
+        swm_error_set(&err, SWM_ERR_SERVER, zval_get_long(hfind(v, "code") ? hfind(v, "code") : &EG(uninitialized_zval)),
+                      "%s", msg && Z_TYPE_P(msg) == IS_STRING ? Z_STRVAL_P(msg) : "Write concern error");
+        ZVAL_COPY(&err.reply, &reply);
+        if (labels && Z_TYPE_P(labels) == IS_ARRAY) {
+            ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(labels), l) { if (Z_TYPE_P(l) == IS_STRING) swm_error_add_label(&err, Z_STRVAL_P(l)); } ZEND_HASH_FOREACH_END();
+        }
+        if (o.implicit_kept) swm_session_pool_release(c, &o.implicit_out);
+        if (raw) zend_string_release(raw);
+        if (server) zend_string_release(server);
+        zval_ptr_dtor(&reply);
+        zval_ptr_dtor(&cmd);
+        zval_ptr_dtor(&primary);
+        swm_error_throw(&err);
+        return;
+    }
     cursor_setup(return_value, c, server, raw, &reply, batch, max_await, tailable, hfind(&cmd, "comment"), sess, db);
+    cursor_adopt_implicit(return_value, &o);
     swm_cursor_from(Z_OBJ_P(return_value))->timeout_us = o.timeout_us;
     if (o.pin_out) swm_cursor_from(Z_OBJ_P(return_value))->pinned_conn = *o.pin_out;
     zend_string_release(raw);
@@ -1220,6 +1347,11 @@ static void exec_query(swm_client *c, zend_string *prefer, zend_string *ns, zval
         if ((v = hfind(qopts, "maxAwaitTimeMS"))) max_await = zval_get_long(v);
         if ((v = hfind(qopts, "tailable"))) tailable = zend_is_true(v);
     }
+    {
+        /* like libmongoc: batchSize == limit would leave an open cursor and cost a killCursors, ask for one more */
+        zval *l = hfind(&cmd, "limit"), *b = hfind(&cmd, "batchSize");
+        if (l && b && Z_TYPE_P(l) == IS_LONG && Z_TYPE_P(b) == IS_LONG && Z_LVAL_P(l) > 0 && Z_LVAL_P(b) == Z_LVAL_P(l)) ZVAL_LONG(b, Z_LVAL_P(l) + 1);
+    }
     apply_default_concern(c, &cmd, "readConcern", NULL, 1);
     o.session = sess;
     o.read_pref = rp;
@@ -1227,8 +1359,10 @@ static void exec_query(swm_client *c, zend_string *prefer, zend_string *ns, zval
     o.causal_read = 1;
     o.prefer = prefer;
     if (swm_client_load_balanced(c)) o.pin_out = &pinned_slot;
+    o.keep_implicit = 1;
     if (swm_execute(c, db, &cmd, &o, &reply, &raw, &server, &err) == FAILURE) goto fail;
     cursor_setup(return_value, c, server, raw, &reply, batch, max_await, tailable, hfind(&cmd, "comment"), sess, db);
+    cursor_adopt_implicit(return_value, &o);
     swm_cursor_from(Z_OBJ_P(return_value))->timeout_us = o.timeout_us;
     if (o.pin_out) swm_cursor_from(Z_OBJ_P(return_value))->pinned_conn = *o.pin_out;
     zend_string_release(raw);
@@ -1268,7 +1402,7 @@ static zend_string *encode_root(zval *doc, swm_error *err)
     return s.s;
 }
 
-PHP_METHOD(SwooleMongo_Driver_BulkWrite, __construct)
+PHP_METHOD(AsyncMongo_Driver_BulkWrite, __construct)
 {
     zval *options = NULL, ops;
     ZEND_PARSE_PARAMETERS_START(0, 1)
@@ -1281,7 +1415,7 @@ PHP_METHOD(SwooleMongo_Driver_BulkWrite, __construct)
     if (options) prop_set(THIS_OBJ, 1, options);
 }
 
-PHP_METHOD(SwooleMongo_Driver_BulkWrite, insert)
+PHP_METHOD(AsyncMongo_Driver_BulkWrite, insert)
 {
     zval *doc;
     zend_string *bson;
@@ -1343,7 +1477,7 @@ PHP_METHOD(SwooleMongo_Driver_BulkWrite, insert)
     bulk_add(THIS_OBJ, BW_INSERT, bson, 0);
 }
 
-PHP_METHOD(SwooleMongo_Driver_BulkWrite, update)
+PHP_METHOD(AsyncMongo_Driver_BulkWrite, update)
 {
     zval *filter, *newobj, *options = NULL, item, q, u, *v;
     zend_bool multi = 0, is_update;
@@ -1396,7 +1530,7 @@ PHP_METHOD(SwooleMongo_Driver_BulkWrite, update)
     bulk_add(THIS_OBJ, BW_UPDATE, bson, multi);
 }
 
-PHP_METHOD(SwooleMongo_Driver_BulkWrite, delete)
+PHP_METHOD(AsyncMongo_Driver_BulkWrite, delete)
 {
     zval *filter, *options = NULL, item, q, *v;
     zend_bool one;
@@ -1425,7 +1559,7 @@ PHP_METHOD(SwooleMongo_Driver_BulkWrite, delete)
     bulk_add(THIS_OBJ, BW_DELETE, bson, !one);
 }
 
-PHP_METHOD(SwooleMongo_Driver_BulkWrite, count)
+PHP_METHOD(AsyncMongo_Driver_BulkWrite, count)
 {
     zval *ops = PROP(THIS_OBJ, 0);
     ZEND_PARSE_PARAMETERS_NONE();
@@ -1437,6 +1571,7 @@ typedef struct {
     zval upserted;  /* index => id */
     zval write_errors;
     zval wc_error;
+    zval labels;    /* errorLabels of the replies (list of strings) */
     zend_string *server;
 } bulk_state;
 
@@ -1525,6 +1660,15 @@ static int bulk_run_batch(swm_client *c, zend_string *prefer, zend_string *db, z
         zval_ptr_dtor(&st->wc_error);
         new_wc_error(&st->wc_error, v);
     }
+    if ((v = hfind(&reply, "errorLabels")) && Z_TYPE_P(v) == IS_ARRAY) {
+        ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(v), e) {
+            zval *x;
+            zend_bool dup = 0;
+            if (Z_TYPE_P(e) != IS_STRING) continue;
+            ZEND_HASH_FOREACH_VAL(Z_ARRVAL(st->labels), x) { if (zend_string_equals(Z_STR_P(x), Z_STR_P(e))) dup = 1; } ZEND_HASH_FOREACH_END();
+            if (!dup) add_next_index_str(&st->labels, zend_string_copy(Z_STR_P(e)));
+        } ZEND_HASH_FOREACH_END();
+    }
     zval_ptr_dtor(&reply);
     return SUCCESS;
 }
@@ -1536,6 +1680,7 @@ static void exec_bulk(swm_client *c, zend_string *prefer, zend_string *ns, zval 
     zend_string *db = NULL, *coll = NULL;
     zend_bool ordered = 1, acknowledged;
     bulk_state st;
+    zend_bool bulk_fatal = 0;
     swm_error err;
     int order[3] = {BW_INSERT, BW_UPDATE, BW_DELETE};
     zend_long max_batch = swm_client_max_batch(c);
@@ -1556,6 +1701,7 @@ static void exec_bulk(swm_client *c, zend_string *prefer, zend_string *ns, zval 
     if (opt_object(options, "session", swm_ce_Session, &sess, &err) == FAILURE
         || opt_timeout(options, &g_bulk_timeout, &err) == FAILURE
         || opt_object(options, "writeConcern", swm_ce_WriteConcern, &wc, &err) == FAILURE
+        || wc_in_txn(sess, wc, &err) == FAILURE
         || split_ns(ns, &db, &coll, &err) == FAILURE) {
         swm_error_throw(&err);
         return;
@@ -1568,6 +1714,7 @@ static void exec_bulk(swm_client *c, zend_string *prefer, zend_string *ns, zval 
                      && !((v = hfind(&wc_arr, "j")) && zend_is_true(v)));
     array_init(&st.upserted);
     array_init(&st.write_errors);
+    array_init(&st.labels);
     ZVAL_NULL(&st.wc_error);
 
     /* groups: ordered = consecutive runs of the same kind, unordered = by kind */
@@ -1625,10 +1772,16 @@ static void exec_bulk(swm_client *c, zend_string *prefer, zend_string *ns, zval 
 fail_batch:
             zval_ptr_dtor(&batch);
             zval_ptr_dtor(&map);
+            /* as ext-mongodb: server and network errors become a BulkWriteException carrying the partial WriteResult */
+            if (err.kind == SWM_ERR_NETWORK || (err.kind == SWM_ERR_SERVER && err.code != 50)) {
+                bulk_fatal = 1;
+                goto write_result;
+            }
             goto fail;
         }
     }
 
+write_result:
     /* WriteResult */
     object_init_ex(return_value, swm_ce_WriteResult);
     for (int k = 0; k < 5; k++) prop_set_long(Z_OBJ_P(return_value), k, st.n[k]);
@@ -1642,11 +1795,27 @@ fail_batch:
         prop_set(Z_OBJ_P(return_value), 9, &srv);
         zval_ptr_dtor(&srv);
     }
-    if (zend_hash_num_elements(Z_ARRVAL(st.write_errors)) || Z_TYPE(st.wc_error) == IS_OBJECT) {
+    if (bulk_fatal || zend_hash_num_elements(Z_ARRVAL(st.write_errors)) || Z_TYPE(st.wc_error) == IS_OBJECT) {
         zval ex, *first = zend_hash_index_find(Z_ARRVAL(st.write_errors), 0);
         zend_string *msg;
         zend_long code;
-        if (first) {
+        if (bulk_fatal) {
+            zval *l;
+            if (Z_TYPE(err.reply) == IS_ARRAY) {
+                zval replies, doc;
+                array_init(&replies);
+                swm_array_to_object_doc(&err.reply, &doc);
+                add_next_index_zval(&replies, &doc);
+                prop_set(Z_OBJ_P(return_value), 10, &replies);
+                zval_ptr_dtor(&replies);
+            }
+            msg = err.msg ? zend_string_copy(err.msg) : zend_string_init(ZEND_STRL("Bulk write failed"), 0);
+            code = err.code;
+            if (Z_TYPE(err.labels) == IS_ARRAY) {
+                ZEND_HASH_FOREACH_VAL(Z_ARRVAL(err.labels), l) { Z_TRY_ADDREF_P(l); add_next_index_zval(&st.labels, l); } ZEND_HASH_FOREACH_END();
+            }
+            swm_error_clear(&err);
+        } else if (first) {
             msg = zend_string_copy(Z_STR_P(PROP(Z_OBJ_P(first), 2)));
             code = Z_LVAL_P(PROP(Z_OBJ_P(first), 0));
         } else {
@@ -1657,6 +1826,9 @@ fail_batch:
         zend_update_property_str(zend_ce_exception, Z_OBJ(ex), ZEND_STRL("message"), msg);
         zend_update_property_long(zend_ce_exception, Z_OBJ(ex), ZEND_STRL("code"), code);
         zend_update_property(swm_ce_WriteException, Z_OBJ(ex), ZEND_STRL("writeResult"), return_value);
+        if (zend_hash_num_elements(Z_ARRVAL(st.labels))) {
+            zend_update_property(swm_ce_RuntimeException, Z_OBJ(ex), ZEND_STRL("errorLabels"), &st.labels);
+        }
         zend_string_release(msg);
         zval_ptr_dtor(return_value);
         ZVAL_UNDEF(return_value);
@@ -1669,6 +1841,7 @@ cleanup:
     zval_ptr_dtor(&st.upserted);
     zval_ptr_dtor(&st.write_errors);
     zval_ptr_dtor(&st.wc_error);
+    zval_ptr_dtor(&st.labels);
     if (st.server) zend_string_release(st.server);
     zval_ptr_dtor(&wc_arr);
     zend_string_release(db);
@@ -1703,7 +1876,7 @@ static int bwc_check_ns(zend_string *ns)
     return SUCCESS;
 }
 
-PHP_METHOD(SwooleMongo_Driver_BulkWriteCommand, __construct)
+PHP_METHOD(AsyncMongo_Driver_BulkWriteCommand, __construct)
 {
     zval *options = NULL, ops;
     ZEND_PARSE_PARAMETERS_START(0, 1)
@@ -1716,14 +1889,14 @@ PHP_METHOD(SwooleMongo_Driver_BulkWriteCommand, __construct)
     if (options) prop_set(THIS_OBJ, 1, options);
 }
 
-PHP_METHOD(SwooleMongo_Driver_BulkWriteCommand, count)
+PHP_METHOD(AsyncMongo_Driver_BulkWriteCommand, count)
 {
     zval *ops = PROP(THIS_OBJ, 0);
     ZEND_PARSE_PARAMETERS_NONE();
     RETURN_LONG(Z_TYPE_P(ops) == IS_ARRAY ? zend_hash_num_elements(Z_ARRVAL_P(ops)) : 0);
 }
 
-PHP_METHOD(SwooleMongo_Driver_BulkWriteCommand, insertOne)
+PHP_METHOD(AsyncMongo_Driver_BulkWriteCommand, insertOne)
 {
     zend_string *ns;
     zval *doc, d, *idv;
@@ -1776,6 +1949,13 @@ static void bwc_update(INTERNAL_FUNCTION_PARAMETERS, zend_bool multi, zend_bool 
         swm_throw(swm_ce_InvalidArgumentException, "Replacement document must not contain update operators");
         RETURN_THROWS();
     }
+    if (!replace && Z_OBJCE(m) == swm_ce_Document
+        && (ZSTR_LEN(Z_STR_P(PROP(Z_OBJ(m), 0))) <= 6 || ZSTR_VAL(Z_STR_P(PROP(Z_OBJ(m), 0)))[5] != '$')) {
+        /* an update document needs update operators ($set, ...); a pipeline is a list */
+        zval_ptr_dtor(&q); zval_ptr_dtor(&m);
+        swm_throw(swm_ce_InvalidArgumentException, "Update document must contain update operators");
+        RETURN_THROWS();
+    }
     array_init(&d);
     add_assoc_zval(&d, "filter", &q);
     add_assoc_zval(&d, "updateMods", &m);
@@ -1795,9 +1975,9 @@ static void bwc_update(INTERNAL_FUNCTION_PARAMETERS, zend_bool multi, zend_bool 
     bwc_add(Z_OBJ_P(ZEND_THIS), BWC_UPDATE, ns, &d, NULL, multi);
 }
 
-PHP_METHOD(SwooleMongo_Driver_BulkWriteCommand, updateOne) { bwc_update(INTERNAL_FUNCTION_PARAM_PASSTHRU, 0, 0); }
-PHP_METHOD(SwooleMongo_Driver_BulkWriteCommand, updateMany) { bwc_update(INTERNAL_FUNCTION_PARAM_PASSTHRU, 1, 0); }
-PHP_METHOD(SwooleMongo_Driver_BulkWriteCommand, replaceOne) { bwc_update(INTERNAL_FUNCTION_PARAM_PASSTHRU, 0, 1); }
+PHP_METHOD(AsyncMongo_Driver_BulkWriteCommand, updateOne) { bwc_update(INTERNAL_FUNCTION_PARAM_PASSTHRU, 0, 0); }
+PHP_METHOD(AsyncMongo_Driver_BulkWriteCommand, updateMany) { bwc_update(INTERNAL_FUNCTION_PARAM_PASSTHRU, 1, 0); }
+PHP_METHOD(AsyncMongo_Driver_BulkWriteCommand, replaceOne) { bwc_update(INTERNAL_FUNCTION_PARAM_PASSTHRU, 0, 1); }
 
 static void bwc_delete(INTERNAL_FUNCTION_PARAMETERS, zend_bool multi)
 {
@@ -1821,12 +2001,12 @@ static void bwc_delete(INTERNAL_FUNCTION_PARAMETERS, zend_bool multi)
     bwc_add(Z_OBJ_P(ZEND_THIS), BWC_DELETE, ns, &d, NULL, multi);
 }
 
-PHP_METHOD(SwooleMongo_Driver_BulkWriteCommand, deleteOne) { bwc_delete(INTERNAL_FUNCTION_PARAM_PASSTHRU, 0); }
-PHP_METHOD(SwooleMongo_Driver_BulkWriteCommand, deleteMany) { bwc_delete(INTERNAL_FUNCTION_PARAM_PASSTHRU, 1); }
+PHP_METHOD(AsyncMongo_Driver_BulkWriteCommand, deleteOne) { bwc_delete(INTERNAL_FUNCTION_PARAM_PASSTHRU, 0); }
+PHP_METHOD(AsyncMongo_Driver_BulkWriteCommand, deleteMany) { bwc_delete(INTERNAL_FUNCTION_PARAM_PASSTHRU, 1); }
 
 /* BulkWriteCommandResult props: 0 inserted 1 matched 2 modified 3 upserted 4 deleted 5 insertResults 6 updateResults 7 deleteResults 8 acknowledged */
 #define BWR_COUNT(name, idx) \
-PHP_METHOD(SwooleMongo_Driver_BulkWriteCommandResult, name) { \
+PHP_METHOD(AsyncMongo_Driver_BulkWriteCommandResult, name) { \
     ZEND_PARSE_PARAMETERS_NONE(); \
     if (Z_TYPE_P(PROP(THIS_OBJ, 8)) != IS_TRUE) { swm_throw(swm_ce_LogicException, "Cannot call %s() for an unacknowledged write result", #name); RETURN_THROWS(); } \
     RETURN_COPY(PROP(THIS_OBJ, idx)); \
@@ -1841,14 +2021,14 @@ GETTER(BulkWriteCommandResult, getUpdateResults, 6)
 GETTER(BulkWriteCommandResult, getDeleteResults, 7)
 GETTER(BulkWriteCommandResult, isAcknowledged, 8)
 
-PHP_METHOD(SwooleMongo_Driver_BulkWriteCommandException, getPartialResult)
+PHP_METHOD(AsyncMongo_Driver_BulkWriteCommandException, getPartialResult)
 {
     zval rv, *v;
     ZEND_PARSE_PARAMETERS_NONE();
     v = zend_read_property(swm_ce_BulkWriteCommandException, THIS_OBJ, ZEND_STRL("partialResult"), 1, &rv);
     RETURN_COPY(v);
 }
-PHP_METHOD(SwooleMongo_Driver_BulkWriteCommandException, getWriteErrors)
+PHP_METHOD(AsyncMongo_Driver_BulkWriteCommandException, getWriteErrors)
 {
     zval rv, *v;
     ZEND_PARSE_PARAMETERS_NONE();
@@ -1856,7 +2036,7 @@ PHP_METHOD(SwooleMongo_Driver_BulkWriteCommandException, getWriteErrors)
     if (Z_TYPE_P(v) == IS_ARRAY) RETURN_COPY(v);
     RETURN_EMPTY_ARRAY();
 }
-PHP_METHOD(SwooleMongo_Driver_BulkWriteCommandException, getWriteConcernErrors)
+PHP_METHOD(AsyncMongo_Driver_BulkWriteCommandException, getWriteConcernErrors)
 {
     zval rv, *v;
     ZEND_PARSE_PARAMETERS_NONE();
@@ -1864,7 +2044,7 @@ PHP_METHOD(SwooleMongo_Driver_BulkWriteCommandException, getWriteConcernErrors)
     if (Z_TYPE_P(v) == IS_ARRAY) RETURN_COPY(v);
     RETURN_EMPTY_ARRAY();
 }
-PHP_METHOD(SwooleMongo_Driver_BulkWriteCommandException, getErrorReply)
+PHP_METHOD(AsyncMongo_Driver_BulkWriteCommandException, getErrorReply)
 {
     zval rv, *v;
     ZEND_PARSE_PARAMETERS_NONE();
@@ -1964,7 +2144,8 @@ static void exec_bulk_command(swm_client *c, zend_string *prefer, zval *bulk, zv
     if (Z_TYPE_P(PROP(bo, 2)) == IS_TRUE) { swm_throw(swm_ce_InvalidArgumentException, "BulkWriteCommand objects may only be executed once"); goto done0; }
     if (Z_TYPE_P(ops) != IS_ARRAY || (nops = zend_hash_num_elements(Z_ARRVAL_P(ops))) == 0) { swm_throw(swm_ce_InvalidArgumentException, "Cannot do an empty bulk write"); goto done0; }
     if (opt_object(options, "session", swm_ce_Session, &sess, &err) == FAILURE || opt_timeout(options, &timeout, &err) == FAILURE
-        || opt_object(options, "writeConcern", swm_ce_WriteConcern, &wc, &err) == FAILURE) { swm_error_throw(&err); goto done0; }
+        || opt_object(options, "writeConcern", swm_ce_WriteConcern, &wc, &err) == FAILURE
+        || wc_in_txn(sess, wc, &err) == FAILURE) { swm_error_throw(&err); goto done0; }
     { zval t; ZVAL_TRUE(&t); prop_set(bo, 2, &t); }
     if ((v = hfind(bopts, "ordered"))) ordered = zend_is_true(v);
     if ((v = hfind(bopts, "verboseResults"))) verbose = zend_is_true(v);
@@ -1972,6 +2153,11 @@ static void exec_bulk_command(swm_client *c, zend_string *prefer, zval *bulk, zv
     else { swm_client_get_option(c, "writeConcern", &wc_arr); if (Z_TYPE(wc_arr) != IS_ARRAY) { zval_ptr_dtor(&wc_arr); ZVAL_UNDEF(&wc_arr); } }
     acknowledged = !(Z_TYPE(wc_arr) == IS_ARRAY && (v = hfind(&wc_arr, "w")) && Z_TYPE_P(v) == IS_LONG && Z_LVAL_P(v) == 0);
     array_init(&ins); array_init(&upd); array_init(&del); array_init(&errors); array_init(&wces);
+    if (!acknowledged && (verbose || ordered)) {
+        swm_throw(swm_ce_InvalidArgumentException, verbose ? "Cannot request unacknowledged write concern and verbose results"
+                                                           : "Cannot request unacknowledged write concern and ordered writes");
+        goto done;
+    }
 
     while (i < nops) {
         zval cmd, seqs, opsq, nsq, nsmap, idx_map, reply, *op;
@@ -2102,7 +2288,11 @@ static void exec_bulk_command(swm_client *c, zend_string *prefer, zval *bulk, zv
         object_init_ex(&ex, swm_ce_BulkWriteCommandException);
         zend_update_property_str(zend_ce_exception, Z_OBJ(ex), ZEND_STRL("message"), msg);
         zend_update_property_long(zend_ce_exception, Z_OBJ(ex), ZEND_STRL("code"), code);
-        zend_update_property(swm_ce_BulkWriteCommandException, Z_OBJ(ex), ZEND_STRL("partialResult"), return_value);
+        /* like libmongoc: a partial result only when something was written */
+        if (counts[0] || counts[1] || counts[2] || counts[3] || counts[4] || zend_hash_num_elements(Z_ARRVAL(ins))
+            || zend_hash_num_elements(Z_ARRVAL(upd)) || zend_hash_num_elements(Z_ARRVAL(del))) {
+            zend_update_property(swm_ce_BulkWriteCommandException, Z_OBJ(ex), ZEND_STRL("partialResult"), return_value);
+        }
         zend_update_property(swm_ce_BulkWriteCommandException, Z_OBJ(ex), ZEND_STRL("writeErrors"), &errors);
         zend_update_property(swm_ce_BulkWriteCommandException, Z_OBJ(ex), ZEND_STRL("writeConcernErrors"), &wces);
         zend_string_release(msg);
@@ -2121,7 +2311,7 @@ done0:
 #define THIS_MANAGER() swm_manager_from(THIS_OBJ)
 #define ENSURE_MANAGER(m) do { if (!(m)->client) { swm_throw(swm_ce_LogicException, "Manager is not initialized"); RETURN_THROWS(); } } while (0)
 
-PHP_METHOD(SwooleMongo_Driver_Manager, __construct)
+PHP_METHOD(AsyncMongo_Driver_Manager, __construct)
 {
     zend_string *uri = NULL;
     zval *uri_opts = NULL, *driver_opts = NULL;
@@ -2153,35 +2343,35 @@ PHP_METHOD(SwooleMongo_Driver_Manager, __construct)
         Z_PARAM_ARRAY_OR_NULL(options) \
     ZEND_PARSE_PARAMETERS_END();
 
-PHP_METHOD(SwooleMongo_Driver_Manager, executeCommand)
+PHP_METHOD(AsyncMongo_Driver_Manager, executeCommand)
 {
     swm_manager_obj *m = THIS_MANAGER();
     EXEC_PARAMS_DB
     ENSURE_MANAGER(m);
     exec_command(m->client, NULL, db, cmd, options, EXEC_GENERIC, return_value);
 }
-PHP_METHOD(SwooleMongo_Driver_Manager, executeReadCommand)
+PHP_METHOD(AsyncMongo_Driver_Manager, executeReadCommand)
 {
     swm_manager_obj *m = THIS_MANAGER();
     EXEC_PARAMS_DB
     ENSURE_MANAGER(m);
     exec_command(m->client, NULL, db, cmd, options, EXEC_READ, return_value);
 }
-PHP_METHOD(SwooleMongo_Driver_Manager, executeWriteCommand)
+PHP_METHOD(AsyncMongo_Driver_Manager, executeWriteCommand)
 {
     swm_manager_obj *m = THIS_MANAGER();
     EXEC_PARAMS_DB
     ENSURE_MANAGER(m);
     exec_command(m->client, NULL, db, cmd, options, EXEC_WRITE, return_value);
 }
-PHP_METHOD(SwooleMongo_Driver_Manager, executeReadWriteCommand)
+PHP_METHOD(AsyncMongo_Driver_Manager, executeReadWriteCommand)
 {
     swm_manager_obj *m = THIS_MANAGER();
     EXEC_PARAMS_DB
     ENSURE_MANAGER(m);
     exec_command(m->client, NULL, db, cmd, options, EXEC_READWRITE, return_value);
 }
-PHP_METHOD(SwooleMongo_Driver_Manager, executeQuery)
+PHP_METHOD(AsyncMongo_Driver_Manager, executeQuery)
 {
     swm_manager_obj *m = THIS_MANAGER();
     zend_string *ns;
@@ -2195,7 +2385,7 @@ PHP_METHOD(SwooleMongo_Driver_Manager, executeQuery)
     ENSURE_MANAGER(m);
     exec_query(m->client, NULL, ns, q, options, return_value);
 }
-PHP_METHOD(SwooleMongo_Driver_Manager, executeBulkWrite)
+PHP_METHOD(AsyncMongo_Driver_Manager, executeBulkWrite)
 {
     swm_manager_obj *m = THIS_MANAGER();
     zend_string *ns;
@@ -2210,7 +2400,7 @@ PHP_METHOD(SwooleMongo_Driver_Manager, executeBulkWrite)
     exec_bulk(m->client, NULL, ns, b, options, return_value);
 }
 
-PHP_METHOD(SwooleMongo_Driver_Manager, executeBulkWriteCommand)
+PHP_METHOD(AsyncMongo_Driver_Manager, executeBulkWriteCommand)
 {
     swm_manager_obj *m = THIS_MANAGER();
     zval *b, *options = NULL;
@@ -2223,7 +2413,7 @@ PHP_METHOD(SwooleMongo_Driver_Manager, executeBulkWriteCommand)
     exec_bulk_command(m->client, NULL, b, options, return_value);
 }
 
-PHP_METHOD(SwooleMongo_Driver_Manager, selectServer)
+PHP_METHOD(AsyncMongo_Driver_Manager, selectServer)
 {
     zval *rp = NULL;
     swm_manager_obj *m = THIS_MANAGER();
@@ -2248,7 +2438,7 @@ PHP_METHOD(SwooleMongo_Driver_Manager, selectServer)
     zend_string_release(addr);
 }
 
-PHP_METHOD(SwooleMongo_Driver_Manager, getServers)
+PHP_METHOD(AsyncMongo_Driver_Manager, getServers)
 {
     swm_manager_obj *m = THIS_MANAGER();
     zend_string **addrs;
@@ -2272,7 +2462,7 @@ PHP_METHOD(SwooleMongo_Driver_Manager, getServers)
     efree(addrs);
 }
 
-PHP_METHOD(SwooleMongo_Driver_Manager, getReadPreference)
+PHP_METHOD(AsyncMongo_Driver_Manager, getReadPreference)
 {
     swm_manager_obj *m = THIS_MANAGER();
     zval arr;
@@ -2282,7 +2472,7 @@ PHP_METHOD(SwooleMongo_Driver_Manager, getReadPreference)
     new_read_preference(return_value, &arr);
     zval_ptr_dtor(&arr);
 }
-PHP_METHOD(SwooleMongo_Driver_Manager, getReadConcern)
+PHP_METHOD(AsyncMongo_Driver_Manager, getReadConcern)
 {
     swm_manager_obj *m = THIS_MANAGER();
     zval arr;
@@ -2292,7 +2482,7 @@ PHP_METHOD(SwooleMongo_Driver_Manager, getReadConcern)
     new_read_concern(return_value, &arr);
     zval_ptr_dtor(&arr);
 }
-PHP_METHOD(SwooleMongo_Driver_Manager, getWriteConcern)
+PHP_METHOD(AsyncMongo_Driver_Manager, getWriteConcern)
 {
     swm_manager_obj *m = THIS_MANAGER();
     zval arr;
@@ -2303,7 +2493,7 @@ PHP_METHOD(SwooleMongo_Driver_Manager, getWriteConcern)
     zval_ptr_dtor(&arr);
 }
 
-PHP_METHOD(SwooleMongo_Driver_Manager, getEncryptedFieldsMap)
+PHP_METHOD(AsyncMongo_Driver_Manager, getEncryptedFieldsMap)
 {
     swm_manager_obj *m = THIS_MANAGER();
     zval *map;
@@ -2314,7 +2504,7 @@ PHP_METHOD(SwooleMongo_Driver_Manager, getEncryptedFieldsMap)
     RETURN_NULL();
 }
 
-PHP_METHOD(SwooleMongo_Driver_Manager, addSubscriber)
+PHP_METHOD(AsyncMongo_Driver_Manager, addSubscriber)
 {
     zval *sub;
     swm_manager_obj *m = THIS_MANAGER();
@@ -2325,7 +2515,7 @@ PHP_METHOD(SwooleMongo_Driver_Manager, addSubscriber)
     swm_client_add_subscriber(m->client, sub);
 }
 
-PHP_METHOD(SwooleMongo_Driver_Manager, removeSubscriber)
+PHP_METHOD(AsyncMongo_Driver_Manager, removeSubscriber)
 {
     zval *sub;
     swm_manager_obj *m = THIS_MANAGER();
@@ -2336,7 +2526,26 @@ PHP_METHOD(SwooleMongo_Driver_Manager, removeSubscriber)
     swm_client_remove_subscriber(m->client, sub);
 }
 
-PHP_METHOD(SwooleMongo_Driver_Manager, createClientEncryption)
+/* AsyncMongo\Driver\Monitoring\addSubscriber() / removeSubscriber(): subscribers notified for every Manager */
+PHP_FUNCTION(swm_monitoring_add_subscriber)
+{
+    zval *sub;
+    ZEND_PARSE_PARAMETERS_START(1, 1)
+        Z_PARAM_OBJECT_OF_CLASS(sub, swm_ce_Subscriber)
+    ZEND_PARSE_PARAMETERS_END();
+    swm_client_add_subscriber(NULL, sub);
+}
+
+PHP_FUNCTION(swm_monitoring_remove_subscriber)
+{
+    zval *sub;
+    ZEND_PARSE_PARAMETERS_START(1, 1)
+        Z_PARAM_OBJECT_OF_CLASS(sub, swm_ce_Subscriber)
+    ZEND_PARSE_PARAMETERS_END();
+    swm_client_remove_subscriber(NULL, sub);
+}
+
+PHP_METHOD(AsyncMongo_Driver_Manager, createClientEncryption)
 {
     zval *o;
     ZEND_PARSE_PARAMETERS_START(1, 1)
@@ -2351,7 +2560,7 @@ PHP_METHOD(SwooleMongo_Driver_Manager, createClientEncryption)
         ENSURE_MANAGER(m);
         swm_error_init(&err);
         if (kv && Z_TYPE_P(kv) != IS_NULL && (Z_TYPE_P(kv) != IS_OBJECT || Z_OBJCE_P(kv) != swm_ce_Manager)) {
-            swm_throw(swm_ce_InvalidArgumentException, "Expected \"keyVaultClient\" option to be SwooleMongo\\Driver\\Manager");
+            swm_throw(swm_ce_InvalidArgumentException, "Expected \"keyVaultClient\" option to be AsyncMongo\\Driver\\Manager");
             RETURN_THROWS();
         }
         kvc = kv && Z_TYPE_P(kv) == IS_OBJECT ? swm_manager_from(Z_OBJ_P(kv))->client : m->client;
@@ -2365,12 +2574,12 @@ PHP_METHOD(SwooleMongo_Driver_Manager, createClientEncryption)
         }
     }
 #else
-    swm_throw(swm_ce_RuntimeException, "Client-side field level encryption was not compiled in; rebuild swoole-mongo with --with-swoole-mongo-mongocrypt");
+    swm_throw(swm_ce_RuntimeException, "Client-side field level encryption was not compiled in; rebuild async-mongo with --with-async-mongo-mongocrypt");
 #endif
 }
 
 /* @internal entry point for background coroutines (topology monitoring) */
-PHP_METHOD(SwooleMongo_Driver_Manager, __swmTask)
+PHP_METHOD(AsyncMongo_Driver_Manager, __swmTask)
 {
     zend_long id;
     zend_string *address;
@@ -2382,7 +2591,7 @@ PHP_METHOD(SwooleMongo_Driver_Manager, __swmTask)
 }
 
 /* the connection string with credentials redacted, built from the parsed components */
-PHP_METHOD(SwooleMongo_Driver_Manager, __toString)
+PHP_METHOD(AsyncMongo_Driver_Manager, __toString)
 {
     swm_manager_obj *m = THIS_MANAGER();
     ZEND_PARSE_PARAMETERS_NONE();
@@ -2391,7 +2600,7 @@ PHP_METHOD(SwooleMongo_Driver_Manager, __toString)
 }
 
 /* @internal parses a connection string without connecting (connection-string spec tests) */
-PHP_METHOD(SwooleMongo_Driver_Manager, __swmParseUri)
+PHP_METHOD(AsyncMongo_Driver_Manager, __swmParseUri)
 {
     zend_string *uri;
     zval *uri_options = NULL;
@@ -2412,7 +2621,7 @@ PHP_METHOD(SwooleMongo_Driver_Manager, __swmParseUri)
     swm_client_release(c);
 }
 
-PHP_METHOD(SwooleMongo_Driver_Manager, close)
+PHP_METHOD(AsyncMongo_Driver_Manager, close)
 {
     swm_manager_obj *m = THIS_MANAGER();
     ZEND_PARSE_PARAMETERS_NONE();
@@ -2423,35 +2632,35 @@ PHP_METHOD(SwooleMongo_Driver_Manager, close)
 #define THIS_SERVER() swm_server_from(THIS_OBJ)
 #define ENSURE_SERVER(s) do { if (!(s)->client) { swm_throw(swm_ce_LogicException, "Server is not initialized"); RETURN_THROWS(); } } while (0)
 
-PHP_METHOD(SwooleMongo_Driver_Server, executeCommand)
+PHP_METHOD(AsyncMongo_Driver_Server, executeCommand)
 {
     swm_server_obj *s = THIS_SERVER();
     EXEC_PARAMS_DB
     ENSURE_SERVER(s);
     exec_command(s->client, s->address, db, cmd, options, EXEC_GENERIC, return_value);
 }
-PHP_METHOD(SwooleMongo_Driver_Server, executeReadCommand)
+PHP_METHOD(AsyncMongo_Driver_Server, executeReadCommand)
 {
     swm_server_obj *s = THIS_SERVER();
     EXEC_PARAMS_DB
     ENSURE_SERVER(s);
     exec_command(s->client, s->address, db, cmd, options, EXEC_READ, return_value);
 }
-PHP_METHOD(SwooleMongo_Driver_Server, executeWriteCommand)
+PHP_METHOD(AsyncMongo_Driver_Server, executeWriteCommand)
 {
     swm_server_obj *s = THIS_SERVER();
     EXEC_PARAMS_DB
     ENSURE_SERVER(s);
     exec_command(s->client, s->address, db, cmd, options, EXEC_WRITE, return_value);
 }
-PHP_METHOD(SwooleMongo_Driver_Server, executeReadWriteCommand)
+PHP_METHOD(AsyncMongo_Driver_Server, executeReadWriteCommand)
 {
     swm_server_obj *s = THIS_SERVER();
     EXEC_PARAMS_DB
     ENSURE_SERVER(s);
     exec_command(s->client, s->address, db, cmd, options, EXEC_READWRITE, return_value);
 }
-PHP_METHOD(SwooleMongo_Driver_Server, executeQuery)
+PHP_METHOD(AsyncMongo_Driver_Server, executeQuery)
 {
     swm_server_obj *s = THIS_SERVER();
     zend_string *ns;
@@ -2465,7 +2674,7 @@ PHP_METHOD(SwooleMongo_Driver_Server, executeQuery)
     ENSURE_SERVER(s);
     exec_query(s->client, s->address, ns, q, options, return_value);
 }
-PHP_METHOD(SwooleMongo_Driver_Server, executeBulkWriteCommand)
+PHP_METHOD(AsyncMongo_Driver_Server, executeBulkWriteCommand)
 {
     swm_server_obj *s = THIS_SERVER();
     zval *b, *options = NULL;
@@ -2478,7 +2687,7 @@ PHP_METHOD(SwooleMongo_Driver_Server, executeBulkWriteCommand)
     exec_bulk_command(s->client, s->address, b, options, return_value);
 }
 
-PHP_METHOD(SwooleMongo_Driver_Server, executeBulkWrite)
+PHP_METHOD(AsyncMongo_Driver_Server, executeBulkWrite)
 {
     swm_server_obj *s = THIS_SERVER();
     zend_string *ns;
@@ -2503,7 +2712,7 @@ static int server_info(swm_server_obj *s, zval *info)
 }
 
 #define SERVER_INFO_METHOD(name, body) \
-PHP_METHOD(SwooleMongo_Driver_Server, name) \
+PHP_METHOD(AsyncMongo_Driver_Server, name) \
 { \
     zval info, *v; \
     ZEND_PARSE_PARAMETERS_NONE(); \
@@ -2579,10 +2788,7 @@ static int normalize_txn_opts(zval *src, zval *dst, swm_error *err)
     }
     if (opt_object(src, "readPreference", swm_ce_ReadPreference, &v, err) == FAILURE) return FAILURE;
     if (v) {
-        if (strcmp(Z_STRVAL_P(PROP(Z_OBJ_P(v), 0)), "primary") != 0) {
-            swm_error_set(err, SWM_ERR_ARG, 0, "Read preference in a transaction must be primary");
-            return FAILURE;
-        }
+        /* a non-primary read preference is accepted here; reads in the transaction then fail */
         Z_ADDREF_P(v);
         zend_hash_str_update(Z_ARRVAL_P(dst), ZEND_STRL("readPreference"), v);
     }
@@ -2595,7 +2801,7 @@ static int normalize_txn_opts(zval *src, zval *dst, swm_error *err)
     return SUCCESS;
 }
 
-PHP_METHOD(SwooleMongo_Driver_Manager, startSession)
+PHP_METHOD(AsyncMongo_Driver_Manager, startSession)
 {
     zval *options = NULL, *v;
     swm_manager_obj *m = THIS_MANAGER();
@@ -2655,6 +2861,24 @@ static int session_start_txn(swm_session_obj *s, zval *options, swm_error *err)
     zval_ptr_dtor(&s->txn_opts);
     ZVAL_ARR(&s->txn_opts, zend_array_dup(Z_ARRVAL(s->default_txn_opts)));
     if (normalize_txn_opts(options, &s->txn_opts, err) == FAILURE) return FAILURE;
+    {
+        /* startTransaction options, then the session's defaultTransactionOptions, then the client's concerns */
+        static const char *inherit[] = {"readConcern", "writeConcern"};
+        for (int i = 0; i < 2; i++) {
+            zval d;
+            if (hfind(&s->txn_opts, inherit[i])) continue;
+            swm_client_get_option(s->client, inherit[i], &d);
+            if (Z_TYPE(d) == IS_ARRAY && zend_hash_num_elements(Z_ARRVAL(d))) zend_hash_str_update(Z_ARRVAL(s->txn_opts), inherit[i], strlen(inherit[i]), &d);
+            else zval_ptr_dtor(&d);
+        }
+        {
+            zval *wc = hfind(&s->txn_opts, "writeConcern"), *w = wc ? hfind(wc, "w") : NULL;
+            if (w && Z_TYPE_P(w) == IS_LONG && Z_LVAL_P(w) == 0) {
+                swm_error_set(err, SWM_ERR_ARG, 0, "Transactions do not support unacknowledged write concern");
+                return FAILURE;
+            }
+        }
+    }
     zval_ptr_dtor(&s->txn_opts_user);
     if (options) ZVAL_COPY(&s->txn_opts_user, options); else array_init(&s->txn_opts_user);
     if (s->pinned_conn) { swm_conn_unpin(s->client, s->pinned_conn, 0); s->pinned_conn = NULL; }
@@ -2707,6 +2931,12 @@ static int session_finish(swm_session_obj *s, const char *cmd_name, zend_bool re
             zend_long code = zval_get_long(hfind(wce, "code") ? hfind(wce, "code") : &EG(uninitialized_zval));
             swm_error_set(err, SWM_ERR_SERVER, code, "%s", msg && Z_TYPE_P(msg) == IS_STRING ? Z_STRVAL_P(msg) : "Write concern error");
             ZVAL_COPY(&err->reply, &reply);
+            {
+                zval *labels = hfind(&reply, "errorLabels"), *l;
+                if (labels && Z_TYPE_P(labels) == IS_ARRAY) {
+                    ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(labels), l) { if (Z_TYPE_P(l) == IS_STRING) swm_error_add_label(err, Z_STRVAL_P(l)); } ZEND_HASH_FOREACH_END();
+                }
+            }
             if (code != 79 && code != 100) swm_error_add_label(err, "UnknownTransactionCommitResult");
             rc = FAILURE;
         }
@@ -2721,7 +2951,7 @@ static int session_commit(swm_session_obj *s, swm_error *err)
     if (s->ended) { swm_error_set(err, SWM_ERR_LOGIC, 0, "Cannot use a session that has ended"); return FAILURE; }
     switch (s->state) {
         case SWM_TXN_NONE:
-            swm_error_set(err, SWM_ERR_LOGIC, 0, "There is no active transaction");
+            swm_error_set(err, SWM_ERR_LOGIC, 0, "No transaction started");
             return FAILURE;
         case SWM_TXN_ABORTED:
             swm_error_set(err, SWM_ERR_LOGIC, 0, "Cannot call commitTransaction after calling abortTransaction");
@@ -2747,7 +2977,7 @@ static int session_abort(swm_session_obj *s, swm_error *err)
     if (s->ended) { swm_error_set(err, SWM_ERR_LOGIC, 0, "Cannot use a session that has ended"); return FAILURE; }
     switch (s->state) {
         case SWM_TXN_NONE:
-            swm_error_set(err, SWM_ERR_LOGIC, 0, "There is no active transaction");
+            swm_error_set(err, SWM_ERR_LOGIC, 0, "No transaction started");
             return FAILURE;
         case SWM_TXN_COMMITTED:
             swm_error_set(err, SWM_ERR_LOGIC, 0, "Cannot call abortTransaction after calling commitTransaction");
@@ -2773,7 +3003,7 @@ static int session_abort(swm_session_obj *s, swm_error *err)
 #define THIS_SESSION() swm_session_from(THIS_OBJ)
 #define SESSION_CALL(expr) do { swm_error err; swm_error_init(&err); if ((expr) == FAILURE) THROW_ERR(err); } while (0)
 
-PHP_METHOD(SwooleMongo_Driver_Session, startTransaction)
+PHP_METHOD(AsyncMongo_Driver_Session, startTransaction)
 {
     zval *options = NULL;
     ZEND_PARSE_PARAMETERS_START(0, 1)
@@ -2783,13 +3013,13 @@ PHP_METHOD(SwooleMongo_Driver_Session, startTransaction)
     SESSION_CALL(session_start_txn(THIS_SESSION(), options, &err));
 }
 
-PHP_METHOD(SwooleMongo_Driver_Session, commitTransaction)
+PHP_METHOD(AsyncMongo_Driver_Session, commitTransaction)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     SESSION_CALL(session_commit(THIS_SESSION(), &err));
 }
 
-PHP_METHOD(SwooleMongo_Driver_Session, abortTransaction)
+PHP_METHOD(AsyncMongo_Driver_Session, abortTransaction)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     SESSION_CALL(session_abort(THIS_SESSION(), &err));
@@ -2810,7 +3040,7 @@ static zend_bool exception_has_label(zend_object *ex, const char *label)
 /* Session::withTransaction(callable $callback, ?array $transactionOptions = null): mixed
  * Convenient transaction API: retries TransientTransactionError and
  * UnknownTransactionCommitResult for up to 120 seconds. */
-PHP_METHOD(SwooleMongo_Driver_Session, withTransaction)
+PHP_METHOD(AsyncMongo_Driver_Session, withTransaction)
 {
     zend_fcall_info fci;
     zend_fcall_info_cache fcc;
@@ -2883,7 +3113,7 @@ PHP_METHOD(SwooleMongo_Driver_Session, withTransaction)
     }
 }
 
-PHP_METHOD(SwooleMongo_Driver_Session, endSession)
+PHP_METHOD(AsyncMongo_Driver_Session, endSession)
 {
     swm_session_obj *s = THIS_SESSION();
     ZEND_PARSE_PARAMETERS_NONE();
@@ -2900,7 +3130,7 @@ PHP_METHOD(SwooleMongo_Driver_Session, endSession)
     s->ended = 1;
 }
 
-PHP_METHOD(SwooleMongo_Driver_Session, getLogicalSessionId)
+PHP_METHOD(AsyncMongo_Driver_Session, getLogicalSessionId)
 {
     swm_session_obj *s = THIS_SESSION();
     zval id;
@@ -2911,13 +3141,13 @@ PHP_METHOD(SwooleMongo_Driver_Session, getLogicalSessionId)
     zval_ptr_dtor(&id);
 }
 
-PHP_METHOD(SwooleMongo_Driver_Session, getTransactionState)
+PHP_METHOD(AsyncMongo_Driver_Session, getTransactionState)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     RETURN_STRING(txn_state_name(THIS_SESSION()->state));
 }
 
-PHP_METHOD(SwooleMongo_Driver_Session, getTransactionOptions)
+PHP_METHOD(AsyncMongo_Driver_Session, getTransactionOptions)
 {
     swm_session_obj *s = THIS_SESSION();
     ZEND_PARSE_PARAMETERS_NONE();
@@ -2925,20 +3155,20 @@ PHP_METHOD(SwooleMongo_Driver_Session, getTransactionOptions)
     RETURN_NULL();
 }
 
-PHP_METHOD(SwooleMongo_Driver_Session, isInTransaction)
+PHP_METHOD(AsyncMongo_Driver_Session, isInTransaction)
 {
     swm_session_obj *s = THIS_SESSION();
     ZEND_PARSE_PARAMETERS_NONE();
     RETURN_BOOL(s->state == SWM_TXN_STARTING || s->state == SWM_TXN_IN_PROGRESS);
 }
 
-PHP_METHOD(SwooleMongo_Driver_Session, isDirty)
+PHP_METHOD(AsyncMongo_Driver_Session, isDirty)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     RETURN_BOOL(THIS_SESSION()->ss.dirty);
 }
 
-PHP_METHOD(SwooleMongo_Driver_Session, getOperationTime)
+PHP_METHOD(AsyncMongo_Driver_Session, getOperationTime)
 {
     swm_session_obj *s = THIS_SESSION();
     ZEND_PARSE_PARAMETERS_NONE();
@@ -2946,7 +3176,7 @@ PHP_METHOD(SwooleMongo_Driver_Session, getOperationTime)
     RETURN_COPY(&s->operation_time);
 }
 
-PHP_METHOD(SwooleMongo_Driver_Session, getClusterTime)
+PHP_METHOD(AsyncMongo_Driver_Session, getClusterTime)
 {
     swm_session_obj *s = THIS_SESSION();
     ZEND_PARSE_PARAMETERS_NONE();
@@ -2954,7 +3184,7 @@ PHP_METHOD(SwooleMongo_Driver_Session, getClusterTime)
     swm_array_to_object_doc(&s->cluster_time, return_value);
 }
 
-PHP_METHOD(SwooleMongo_Driver_Session, getServer)
+PHP_METHOD(AsyncMongo_Driver_Session, getServer)
 {
     swm_session_obj *s = THIS_SESSION();
     ZEND_PARSE_PARAMETERS_NONE();
@@ -2962,7 +3192,7 @@ PHP_METHOD(SwooleMongo_Driver_Session, getServer)
     swm_new_server(return_value, s->client, s->pinned);
 }
 
-PHP_METHOD(SwooleMongo_Driver_Session, advanceOperationTime)
+PHP_METHOD(AsyncMongo_Driver_Session, advanceOperationTime)
 {
     zval *ts;
     swm_session_obj *s = THIS_SESSION();
@@ -2975,7 +3205,7 @@ PHP_METHOD(SwooleMongo_Driver_Session, advanceOperationTime)
     }
 }
 
-PHP_METHOD(SwooleMongo_Driver_Session, advanceClusterTime)
+PHP_METHOD(AsyncMongo_Driver_Session, advanceClusterTime)
 {
     zval *ct, arr, *ts, *cur;
     swm_session_obj *s = THIS_SESSION();
@@ -3023,15 +3253,15 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_MASK_EX(ai_bool_null, 0, 0, MAY_BE_BOOL | MAY_BE
 ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_MASK_EX(ai_w, 0, 0, MAY_BE_STRING | MAY_BE_LONG | MAY_BE_NULL)
 ZEND_END_ARG_INFO()
-ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_server, 0, 0, SwooleMongo\\Driver\\Server, 0)
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_server, 0, 0, AsyncMongo\\Driver\\Server, 0)
 ZEND_END_ARG_INFO()
-ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_server_null, 0, 0, SwooleMongo\\Driver\\Server, 1)
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_server_null, 0, 0, AsyncMongo\\Driver\\Server, 1)
 ZEND_END_ARG_INFO()
-ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_wce_null, 0, 0, SwooleMongo\\Driver\\WriteConcernError, 1)
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_wce_null, 0, 0, AsyncMongo\\Driver\\WriteConcernError, 1)
 ZEND_END_ARG_INFO()
-ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_int64, 0, 0, SwooleMongo\\BSON\\Int64, 0)
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_int64, 0, 0, AsyncMongo\\BSON\\Int64, 0)
 ZEND_END_ARG_INFO()
-ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_ts_null, 0, 0, SwooleMongo\\BSON\\Timestamp, 1)
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_ts_null, 0, 0, AsyncMongo\\BSON\\Timestamp, 1)
 ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_exception, 0, 0, Exception, 0)
 ZEND_END_ARG_INFO()
@@ -3051,39 +3281,39 @@ ZEND_BEGIN_ARG_INFO_EX(ai_mgr_ctor, 0, 0, 0)
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, uriOptions, IS_ARRAY, 1, "null")
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, driverOptions, IS_ARRAY, 1, "null")
 ZEND_END_ARG_INFO()
-ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_exec_cmd, 0, 2, SwooleMongo\\Driver\\Cursor, 0)
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_exec_cmd, 0, 2, AsyncMongo\\Driver\\Cursor, 0)
     ZEND_ARG_TYPE_INFO(0, db, IS_STRING, 0)
-    ZEND_ARG_OBJ_INFO(0, command, SwooleMongo\\Driver\\Command, 0)
+    ZEND_ARG_OBJ_INFO(0, command, AsyncMongo\\Driver\\Command, 0)
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, options, IS_ARRAY, 1, "null")
 ZEND_END_ARG_INFO()
-ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_exec_query, 0, 2, SwooleMongo\\Driver\\Cursor, 0)
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_exec_query, 0, 2, AsyncMongo\\Driver\\Cursor, 0)
     ZEND_ARG_TYPE_INFO(0, namespace, IS_STRING, 0)
-    ZEND_ARG_OBJ_INFO(0, query, SwooleMongo\\Driver\\Query, 0)
+    ZEND_ARG_OBJ_INFO(0, query, AsyncMongo\\Driver\\Query, 0)
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, options, IS_ARRAY, 1, "null")
 ZEND_END_ARG_INFO()
-ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_exec_bulk, 0, 2, SwooleMongo\\Driver\\WriteResult, 0)
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_exec_bulk, 0, 2, AsyncMongo\\Driver\\WriteResult, 0)
     ZEND_ARG_TYPE_INFO(0, namespace, IS_STRING, 0)
-    ZEND_ARG_OBJ_INFO(0, bulk, SwooleMongo\\Driver\\BulkWrite, 0)
+    ZEND_ARG_OBJ_INFO(0, bulk, AsyncMongo\\Driver\\BulkWrite, 0)
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, options, IS_ARRAY, 1, "null")
 ZEND_END_ARG_INFO()
-ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_select, 0, 0, SwooleMongo\\Driver\\Server, 0)
-    ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, readPreference, SwooleMongo\\Driver\\ReadPreference, 1, "null")
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_select, 0, 0, AsyncMongo\\Driver\\Server, 0)
+    ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, readPreference, AsyncMongo\\Driver\\ReadPreference, 1, "null")
 ZEND_END_ARG_INFO()
-ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_get_rp, 0, 0, SwooleMongo\\Driver\\ReadPreference, 0)
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_get_rp, 0, 0, AsyncMongo\\Driver\\ReadPreference, 0)
 ZEND_END_ARG_INFO()
-ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_get_rc, 0, 0, SwooleMongo\\Driver\\ReadConcern, 0)
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_get_rc, 0, 0, AsyncMongo\\Driver\\ReadConcern, 0)
 ZEND_END_ARG_INFO()
-ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_get_wc, 0, 0, SwooleMongo\\Driver\\WriteConcern, 0)
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_get_wc, 0, 0, AsyncMongo\\Driver\\WriteConcern, 0)
 ZEND_END_ARG_INFO()
-ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_start_session, 0, 0, SwooleMongo\\Driver\\Session, 0)
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_start_session, 0, 0, AsyncMongo\\Driver\\Session, 0)
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, options, IS_ARRAY, 1, "null")
 ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(ai_subscriber, 0, 1, IS_VOID, 0)
-    ZEND_ARG_OBJ_INFO(0, subscriber, SwooleMongo\\Driver\\Monitoring\\Subscriber, 0)
+    ZEND_ARG_OBJ_INFO(0, subscriber, AsyncMongo\\Driver\\Monitoring\\Subscriber, 0)
 ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_MASK_EX(ai_get_efm, 0, 0, MAY_BE_ARRAY | MAY_BE_OBJECT | MAY_BE_NULL)
 ZEND_END_ARG_INFO()
-ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_cce, 0, 1, SwooleMongo\\Driver\\ClientEncryption, 0)
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_cce, 0, 1, AsyncMongo\\Driver\\ClientEncryption, 0)
     ZEND_ARG_TYPE_INFO(0, options, IS_ARRAY, 0)
 ZEND_END_ARG_INFO()
 
@@ -3134,26 +3364,26 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(ai_with_txn, 0, 1, IS_MIXED, 0)
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, transactionOptions, IS_ARRAY, 1, "null")
 ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(ai_adv_op, 0, 1, IS_VOID, 0)
-    ZEND_ARG_OBJ_INFO(0, operationTime, SwooleMongo\\BSON\\Timestamp, 0)
+    ZEND_ARG_OBJ_INFO(0, operationTime, AsyncMongo\\BSON\\Timestamp, 0)
 ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(ai_adv_ct, 0, 1, IS_VOID, 0)
     ZEND_ARG_TYPE_MASK(0, clusterTime, MAY_BE_ARRAY | MAY_BE_OBJECT, NULL)
 ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(ai_ev_started, 0, 1, IS_VOID, 0)
-    ZEND_ARG_OBJ_INFO(0, event, SwooleMongo\\Driver\\Monitoring\\CommandStartedEvent, 0)
+    ZEND_ARG_OBJ_INFO(0, event, AsyncMongo\\Driver\\Monitoring\\CommandStartedEvent, 0)
 ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(ai_ev_succeeded, 0, 1, IS_VOID, 0)
-    ZEND_ARG_OBJ_INFO(0, event, SwooleMongo\\Driver\\Monitoring\\CommandSucceededEvent, 0)
+    ZEND_ARG_OBJ_INFO(0, event, AsyncMongo\\Driver\\Monitoring\\CommandSucceededEvent, 0)
 ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(ai_ev_failed, 0, 1, IS_VOID, 0)
-    ZEND_ARG_OBJ_INFO(0, event, SwooleMongo\\Driver\\Monitoring\\CommandFailedEvent, 0)
+    ZEND_ARG_OBJ_INFO(0, event, AsyncMongo\\Driver\\Monitoring\\CommandFailedEvent, 0)
 ZEND_END_ARG_INFO()
 
-#define ME(cls, name, ai) PHP_ME(SwooleMongo_Driver_##cls, name, ai, ZEND_ACC_PUBLIC)
-#define ME_FINAL(cls, name, ai) PHP_ME(SwooleMongo_Driver_##cls, name, ai, ZEND_ACC_PUBLIC | ZEND_ACC_FINAL)
+#define ME(cls, name, ai) PHP_ME(AsyncMongo_Driver_##cls, name, ai, ZEND_ACC_PUBLIC)
+#define ME_FINAL(cls, name, ai) PHP_ME(AsyncMongo_Driver_##cls, name, ai, ZEND_ACC_PUBLIC | ZEND_ACC_FINAL)
 
-ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_exec_bwc, 0, 1, SwooleMongo\\Driver\\BulkWriteCommandResult, 0)
-    ZEND_ARG_OBJ_INFO(0, bulkWrite, SwooleMongo\\Driver\\BulkWriteCommand, 0)
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_exec_bwc, 0, 1, AsyncMongo\\Driver\\BulkWriteCommandResult, 0)
+    ZEND_ARG_OBJ_INFO(0, bulkWrite, AsyncMongo\\Driver\\BulkWriteCommand, 0)
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, options, IS_ARRAY, 1, "null")
 ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(ai_bwc_insert, 0, 2, IS_MIXED, 0)
@@ -3171,9 +3401,9 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(ai_bwc_delete, 0, 2, IS_VOID, 0)
     ZEND_ARG_TYPE_MASK(0, filter, MAY_BE_ARRAY | MAY_BE_OBJECT, NULL)
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, options, IS_ARRAY, 1, "null")
 ZEND_END_ARG_INFO()
-ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_doc_null, 0, 0, SwooleMongo\\BSON\\Document, 1)
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_doc_null, 0, 0, AsyncMongo\\BSON\\Document, 1)
 ZEND_END_ARG_INFO()
-ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_bwcr_null, 0, 0, SwooleMongo\\Driver\\BulkWriteCommandResult, 1)
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_bwcr_null, 0, 0, AsyncMongo\\Driver\\BulkWriteCommandResult, 1)
 ZEND_END_ARG_INFO()
 static const zend_function_entry bwc_methods[] = {
     ME(BulkWriteCommand, __construct, ai_bulk_ctor)
@@ -3227,8 +3457,8 @@ static const zend_function_entry manager_methods[] = {
     ME(Manager, removeSubscriber, ai_subscriber)
     ME(Manager, createClientEncryption, ai_cce)
     ME(Manager, close, ai_void)
-    PHP_ME(SwooleMongo_Driver_Manager, __swmTask, ai_swm_task, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
-    PHP_ME(SwooleMongo_Driver_Manager, __swmParseUri, ai_swm_parse_uri, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+    PHP_ME(AsyncMongo_Driver_Manager, __swmTask, ai_swm_task, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+    PHP_ME(AsyncMongo_Driver_Manager, __swmParseUri, ai_swm_parse_uri, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_FE_END
 };
 static const zend_function_entry server_methods[] = {
@@ -3275,6 +3505,7 @@ static const zend_function_entry wc_methods[] = {
     ME(WriteConcern, getWtimeout, ai_long)
     ME(WriteConcern, getJournal, ai_bool_null)
     ME(WriteConcern, isDefault, ai_bool)
+    ME(WriteConcern, isAcknowledged, ai_bool)
     ME(WriteConcern, bsonSerialize, ai_bsonserialize)
     PHP_FE_END
 };
@@ -3315,6 +3546,7 @@ static const zend_function_entry wr_methods[] = {
     ME(WriteResult, getWriteConcernError, ai_wce_null)
     ME(WriteResult, isAcknowledged, ai_bool)
     ME(WriteResult, getServer, ai_server)
+    ME(WriteResult, getErrorReplies, ai_array)
     PHP_FE_END
 };
 static const zend_function_entry we_methods[] = {
@@ -3344,14 +3576,15 @@ static const zend_function_entry cursor_methods[] = {
     ME(Cursor, bufferedCount, ai_long)
     ME(Cursor, getPostBatchResumeToken, ai_object_null)
     ME(Cursor, kill, ai_void)
+    ME(Cursor, __swmOperationTime, ai_mixed)
     PHP_FE_END
 };
 static const zend_function_entry cursor_iface_methods[] = {
-    ZEND_ABSTRACT_ME_WITH_FLAGS(SwooleMongo_Driver_CursorInterface, getId, ai_int64, ZEND_ACC_PUBLIC | ZEND_ACC_ABSTRACT)
-    ZEND_ABSTRACT_ME_WITH_FLAGS(SwooleMongo_Driver_CursorInterface, getServer, ai_server, ZEND_ACC_PUBLIC | ZEND_ACC_ABSTRACT)
-    ZEND_ABSTRACT_ME_WITH_FLAGS(SwooleMongo_Driver_CursorInterface, isDead, ai_bool, ZEND_ACC_PUBLIC | ZEND_ACC_ABSTRACT)
-    ZEND_ABSTRACT_ME_WITH_FLAGS(SwooleMongo_Driver_CursorInterface, setTypeMap, ai_set_tm, ZEND_ACC_PUBLIC | ZEND_ACC_ABSTRACT)
-    ZEND_ABSTRACT_ME_WITH_FLAGS(SwooleMongo_Driver_CursorInterface, toArray, ai_array, ZEND_ACC_PUBLIC | ZEND_ACC_ABSTRACT)
+    ZEND_ABSTRACT_ME_WITH_FLAGS(AsyncMongo_Driver_CursorInterface, getId, ai_int64, ZEND_ACC_PUBLIC | ZEND_ACC_ABSTRACT)
+    ZEND_ABSTRACT_ME_WITH_FLAGS(AsyncMongo_Driver_CursorInterface, getServer, ai_server, ZEND_ACC_PUBLIC | ZEND_ACC_ABSTRACT)
+    ZEND_ABSTRACT_ME_WITH_FLAGS(AsyncMongo_Driver_CursorInterface, isDead, ai_bool, ZEND_ACC_PUBLIC | ZEND_ACC_ABSTRACT)
+    ZEND_ABSTRACT_ME_WITH_FLAGS(AsyncMongo_Driver_CursorInterface, setTypeMap, ai_set_tm, ZEND_ACC_PUBLIC | ZEND_ACC_ABSTRACT)
+    ZEND_ABSTRACT_ME_WITH_FLAGS(AsyncMongo_Driver_CursorInterface, toArray, ai_array, ZEND_ACC_PUBLIC | ZEND_ACC_ABSTRACT)
     PHP_FE_END
 };
 static const zend_function_entry session_methods[] = {
@@ -3372,8 +3605,8 @@ static const zend_function_entry session_methods[] = {
     ME_FINAL(Session, advanceClusterTime, ai_adv_ct)
     PHP_FE_END
 };
-#define EV(cls, name, ai) PHP_ME(SwooleMongo_Driver_Monitoring_##cls, name, ai, ZEND_ACC_PUBLIC | ZEND_ACC_FINAL)
-#define EV_ALIAS(name, target, ai) PHP_MALIAS(SwooleMongo_Driver_Monitoring_CommandStartedEvent, name, target, ai, ZEND_ACC_PUBLIC | ZEND_ACC_FINAL)
+#define EV(cls, name, ai) PHP_ME(AsyncMongo_Driver_Monitoring_##cls, name, ai, ZEND_ACC_PUBLIC | ZEND_ACC_FINAL)
+#define EV_ALIAS(name, target, ai) PHP_MALIAS(AsyncMongo_Driver_Monitoring_CommandStartedEvent, name, target, ai, ZEND_ACC_PUBLIC | ZEND_ACC_FINAL)
 static const zend_function_entry started_methods[] = {
     EV(CommandStartedEvent, getCommandName, ai_string)
     EV(CommandStartedEvent, getDatabaseName, ai_string)
@@ -3383,6 +3616,7 @@ static const zend_function_entry started_methods[] = {
     EV(CommandStartedEvent, getPort, ai_long)
     EV(CommandStartedEvent, getCommand, ai_object)
     EV(CommandStartedEvent, getServiceId, ai_mixed)
+    EV(CommandStartedEvent, getServerConnectionId, ai_mixed)
     PHP_FE_END
 };
 static const zend_function_entry succeeded_methods[] = {
@@ -3393,6 +3627,7 @@ static const zend_function_entry succeeded_methods[] = {
     EV_ALIAS(getHost, getHost, ai_string)
     EV_ALIAS(getPort, getPort, ai_long)
     EV_ALIAS(getServiceId, getServiceId, ai_mixed)
+    EV_ALIAS(getServerConnectionId, getServerConnectionId, ai_mixed)
     EV(CommandSucceededEvent, getDurationMicros, ai_long)
     EV(CommandSucceededEvent, getReply, ai_object)
     PHP_FE_END
@@ -3405,19 +3640,20 @@ static const zend_function_entry failed_methods[] = {
     EV_ALIAS(getHost, getHost, ai_string)
     EV_ALIAS(getPort, getPort, ai_long)
     EV_ALIAS(getServiceId, getServiceId, ai_mixed)
-    PHP_MALIAS(SwooleMongo_Driver_Monitoring_CommandSucceededEvent, getDurationMicros, getDurationMicros, ai_long, ZEND_ACC_PUBLIC | ZEND_ACC_FINAL)
-    PHP_MALIAS(SwooleMongo_Driver_Monitoring_CommandSucceededEvent, getReply, getReply, ai_object, ZEND_ACC_PUBLIC | ZEND_ACC_FINAL)
+    EV_ALIAS(getServerConnectionId, getServerConnectionId, ai_mixed)
+    PHP_MALIAS(AsyncMongo_Driver_Monitoring_CommandSucceededEvent, getDurationMicros, getDurationMicros, ai_long, ZEND_ACC_PUBLIC | ZEND_ACC_FINAL)
+    PHP_MALIAS(AsyncMongo_Driver_Monitoring_CommandSucceededEvent, getReply, getReply, ai_object, ZEND_ACC_PUBLIC | ZEND_ACC_FINAL)
     EV(CommandFailedEvent, getError, ai_exception)
     PHP_FE_END
 };
-ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_sd, 0, 0, SwooleMongo\\Driver\\ServerDescription, 0)
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_sd, 0, 0, AsyncMongo\\Driver\\ServerDescription, 0)
 ZEND_END_ARG_INFO()
-ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_td, 0, 0, SwooleMongo\\Driver\\TopologyDescription, 0)
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_td, 0, 0, AsyncMongo\\Driver\\TopologyDescription, 0)
 ZEND_END_ARG_INFO()
-ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_oid, 0, 0, SwooleMongo\\BSON\\ObjectId, 0)
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(ai_oid, 0, 0, AsyncMongo\\BSON\\ObjectId, 0)
 ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(ai_has_readable, 0, 0, _IS_BOOL, 0)
-    ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, readPreference, SwooleMongo\\Driver\\ReadPreference, 1, "null")
+    ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, readPreference, AsyncMongo\\Driver\\ReadPreference, 1, "null")
 ZEND_END_ARG_INFO()
 static const zend_function_entry sd_methods[] = {
     ME(ServerDescription, getHost, ai_string)
@@ -3435,34 +3671,34 @@ static const zend_function_entry td_methods[] = {
     ME(TopologyDescription, hasWritableServer, ai_bool)
     PHP_FE_END
 };
-#define SDE(name, ai) PHP_MALIAS(SwooleMongo_Driver_Monitoring_ServerChangedEvent, name, name, ai, ZEND_ACC_PUBLIC | ZEND_ACC_FINAL)
-#define HB_AWAIT PHP_MALIAS(SwooleMongo_Driver_Monitoring_ServerHeartbeatStartedEvent, isAwaited, isAwaited, ai_bool, ZEND_ACC_PUBLIC | ZEND_ACC_FINAL)
+#define SDE(name, ai) PHP_MALIAS(AsyncMongo_Driver_Monitoring_ServerChangedEvent, name, name, ai, ZEND_ACC_PUBLIC | ZEND_ACC_FINAL)
+#define HB_AWAIT PHP_MALIAS(AsyncMongo_Driver_Monitoring_ServerHeartbeatStartedEvent, isAwaited, isAwaited, ai_bool, ZEND_ACC_PUBLIC | ZEND_ACC_FINAL)
 static const zend_function_entry ev_server_changed[] = { SDE(getHost, ai_string) SDE(getPort, ai_long) SDE(getTopologyId, ai_oid) SDE(getNewDescription, ai_sd) SDE(getPreviousDescription, ai_sd) PHP_FE_END };
 static const zend_function_entry ev_server_oc[] = { SDE(getHost, ai_string) SDE(getPort, ai_long) SDE(getTopologyId, ai_oid) PHP_FE_END };
 static const zend_function_entry ev_hb_started[] = { SDE(getHost, ai_string) SDE(getPort, ai_long) HB_AWAIT PHP_FE_END };
 static const zend_function_entry ev_hb_succeeded[] = { SDE(getHost, ai_string) SDE(getPort, ai_long) HB_AWAIT
-    PHP_MALIAS(SwooleMongo_Driver_Monitoring_ServerHeartbeatSucceededEvent, getDurationMicros, getDurationMicros, ai_long, ZEND_ACC_PUBLIC | ZEND_ACC_FINAL)
-    PHP_MALIAS(SwooleMongo_Driver_Monitoring_ServerHeartbeatSucceededEvent, getReply, getReply, ai_object, ZEND_ACC_PUBLIC | ZEND_ACC_FINAL) PHP_FE_END };
+    PHP_MALIAS(AsyncMongo_Driver_Monitoring_ServerHeartbeatSucceededEvent, getDurationMicros, getDurationMicros, ai_long, ZEND_ACC_PUBLIC | ZEND_ACC_FINAL)
+    PHP_MALIAS(AsyncMongo_Driver_Monitoring_ServerHeartbeatSucceededEvent, getReply, getReply, ai_object, ZEND_ACC_PUBLIC | ZEND_ACC_FINAL) PHP_FE_END };
 static const zend_function_entry ev_hb_failed[] = { SDE(getHost, ai_string) SDE(getPort, ai_long) HB_AWAIT
-    PHP_MALIAS(SwooleMongo_Driver_Monitoring_ServerHeartbeatSucceededEvent, getDurationMicros, getDurationMicros, ai_long, ZEND_ACC_PUBLIC | ZEND_ACC_FINAL)
-    PHP_MALIAS(SwooleMongo_Driver_Monitoring_ServerHeartbeatFailedEvent, getError, getError, ai_exception, ZEND_ACC_PUBLIC | ZEND_ACC_FINAL) PHP_FE_END };
+    PHP_MALIAS(AsyncMongo_Driver_Monitoring_ServerHeartbeatSucceededEvent, getDurationMicros, getDurationMicros, ai_long, ZEND_ACC_PUBLIC | ZEND_ACC_FINAL)
+    PHP_MALIAS(AsyncMongo_Driver_Monitoring_ServerHeartbeatFailedEvent, getError, getError, ai_exception, ZEND_ACC_PUBLIC | ZEND_ACC_FINAL) PHP_FE_END };
 static const zend_function_entry ev_topo_changed[] = {
-    PHP_MALIAS(SwooleMongo_Driver_Monitoring_ServerChangedEvent, getNewDescription, getNewDescription, ai_td, ZEND_ACC_PUBLIC | ZEND_ACC_FINAL)
-    PHP_MALIAS(SwooleMongo_Driver_Monitoring_ServerChangedEvent, getPreviousDescription, getPreviousDescription, ai_td, ZEND_ACC_PUBLIC | ZEND_ACC_FINAL)
+    PHP_MALIAS(AsyncMongo_Driver_Monitoring_ServerChangedEvent, getNewDescription, getNewDescription, ai_td, ZEND_ACC_PUBLIC | ZEND_ACC_FINAL)
+    PHP_MALIAS(AsyncMongo_Driver_Monitoring_ServerChangedEvent, getPreviousDescription, getPreviousDescription, ai_td, ZEND_ACC_PUBLIC | ZEND_ACC_FINAL)
     SDE(getTopologyId, ai_oid) PHP_FE_END };
 static const zend_function_entry ev_topo_oc[] = { SDE(getTopologyId, ai_oid) PHP_FE_END };
 
 #define SDAM_ARG(n, cls) ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(n, 0, 1, IS_VOID, 0) ZEND_ARG_OBJ_INFO(0, event, cls, 0) ZEND_END_ARG_INFO()
-SDAM_ARG(ai_s_changed, SwooleMongo\\Driver\\Monitoring\\ServerChangedEvent)
-SDAM_ARG(ai_s_opening, SwooleMongo\\Driver\\Monitoring\\ServerOpeningEvent)
-SDAM_ARG(ai_s_closed, SwooleMongo\\Driver\\Monitoring\\ServerClosedEvent)
-SDAM_ARG(ai_hb_started, SwooleMongo\\Driver\\Monitoring\\ServerHeartbeatStartedEvent)
-SDAM_ARG(ai_hb_succeeded, SwooleMongo\\Driver\\Monitoring\\ServerHeartbeatSucceededEvent)
-SDAM_ARG(ai_hb_failed, SwooleMongo\\Driver\\Monitoring\\ServerHeartbeatFailedEvent)
-SDAM_ARG(ai_t_changed, SwooleMongo\\Driver\\Monitoring\\TopologyChangedEvent)
-SDAM_ARG(ai_t_opening, SwooleMongo\\Driver\\Monitoring\\TopologyOpeningEvent)
-SDAM_ARG(ai_t_closed, SwooleMongo\\Driver\\Monitoring\\TopologyClosedEvent)
-#define SDAM_ABS(name, ai) ZEND_ABSTRACT_ME_WITH_FLAGS(SwooleMongo_Driver_Monitoring_SDAMSubscriber, name, ai, ZEND_ACC_PUBLIC | ZEND_ACC_ABSTRACT)
+SDAM_ARG(ai_s_changed, AsyncMongo\\Driver\\Monitoring\\ServerChangedEvent)
+SDAM_ARG(ai_s_opening, AsyncMongo\\Driver\\Monitoring\\ServerOpeningEvent)
+SDAM_ARG(ai_s_closed, AsyncMongo\\Driver\\Monitoring\\ServerClosedEvent)
+SDAM_ARG(ai_hb_started, AsyncMongo\\Driver\\Monitoring\\ServerHeartbeatStartedEvent)
+SDAM_ARG(ai_hb_succeeded, AsyncMongo\\Driver\\Monitoring\\ServerHeartbeatSucceededEvent)
+SDAM_ARG(ai_hb_failed, AsyncMongo\\Driver\\Monitoring\\ServerHeartbeatFailedEvent)
+SDAM_ARG(ai_t_changed, AsyncMongo\\Driver\\Monitoring\\TopologyChangedEvent)
+SDAM_ARG(ai_t_opening, AsyncMongo\\Driver\\Monitoring\\TopologyOpeningEvent)
+SDAM_ARG(ai_t_closed, AsyncMongo\\Driver\\Monitoring\\TopologyClosedEvent)
+#define SDAM_ABS(name, ai) ZEND_ABSTRACT_ME_WITH_FLAGS(AsyncMongo_Driver_Monitoring_SDAMSubscriber, name, ai, ZEND_ACC_PUBLIC | ZEND_ACC_ABSTRACT)
 static const zend_function_entry sdam_subscriber_methods[] = {
     SDAM_ABS(serverChanged, ai_s_changed) SDAM_ABS(serverClosed, ai_s_closed) SDAM_ABS(serverOpening, ai_s_opening)
     SDAM_ABS(serverHeartbeatFailed, ai_hb_failed) SDAM_ABS(serverHeartbeatStarted, ai_hb_started) SDAM_ABS(serverHeartbeatSucceeded, ai_hb_succeeded)
@@ -3471,9 +3707,9 @@ static const zend_function_entry sdam_subscriber_methods[] = {
 };
 
 static const zend_function_entry command_subscriber_methods[] = {
-    ZEND_ABSTRACT_ME_WITH_FLAGS(SwooleMongo_Driver_Monitoring_CommandSubscriber, commandStarted, ai_ev_started, ZEND_ACC_PUBLIC | ZEND_ACC_ABSTRACT)
-    ZEND_ABSTRACT_ME_WITH_FLAGS(SwooleMongo_Driver_Monitoring_CommandSubscriber, commandSucceeded, ai_ev_succeeded, ZEND_ACC_PUBLIC | ZEND_ACC_ABSTRACT)
-    ZEND_ABSTRACT_ME_WITH_FLAGS(SwooleMongo_Driver_Monitoring_CommandSubscriber, commandFailed, ai_ev_failed, ZEND_ACC_PUBLIC | ZEND_ACC_ABSTRACT)
+    ZEND_ABSTRACT_ME_WITH_FLAGS(AsyncMongo_Driver_Monitoring_CommandSubscriber, commandStarted, ai_ev_started, ZEND_ACC_PUBLIC | ZEND_ACC_ABSTRACT)
+    ZEND_ABSTRACT_ME_WITH_FLAGS(AsyncMongo_Driver_Monitoring_CommandSubscriber, commandSucceeded, ai_ev_succeeded, ZEND_ACC_PUBLIC | ZEND_ACC_ABSTRACT)
+    ZEND_ABSTRACT_ME_WITH_FLAGS(AsyncMongo_Driver_Monitoring_CommandSubscriber, commandFailed, ai_ev_failed, ZEND_ACC_PUBLIC | ZEND_ACC_ABSTRACT)
     PHP_FE_END
 };
 
@@ -3512,51 +3748,52 @@ void swm_driver_minit(void)
     static const char *p_query[] = {"filter", "options", NULL};
     static const char *p_bulk[] = {"ops", "options", "executed", NULL};
     static const char *p_wr[] = {"nInserted", "nMatched", "nModified", "nRemoved", "nUpserted", "upsertedIds", "writeErrors",
-                                 "writeConcernError", "acknowledged", "server", NULL};
+                                 "writeConcernError", "acknowledged", "server", "errorReplies", NULL};
     static const char *p_we[] = {"code", "index", "message", "info", NULL};
     static const char *p_wce[] = {"code", "message", "info", NULL};
     static const char *p_ev[] = {"commandName", "databaseName", "operationId", "requestId", "host", "port", "durationMicros",
-                                 "document", "error", NULL};
+                                 "document", "error", "serverConnectionId", "serviceId", NULL};
 
-    swm_ce_Manager = reg_custom("SwooleMongo\\Driver\\Manager", manager_methods, manager_create, &manager_handlers,
+    swm_ce_Manager = reg_custom("AsyncMongo\\Driver\\Manager", manager_methods, manager_create, &manager_handlers,
                                 XtOffsetOf(swm_manager_obj, std), manager_free);
-    swm_ce_Server = reg_custom("SwooleMongo\\Driver\\Server", server_methods, server_create, &server_handlers,
+    swm_ce_Server = reg_custom("AsyncMongo\\Driver\\Server", server_methods, server_create, &server_handlers,
                                XtOffsetOf(swm_server_obj, std), server_free);
-    swm_ce_Session = reg_custom("SwooleMongo\\Driver\\Session", session_methods, session_create, &session_handlers,
+    swm_ce_Session = reg_custom("AsyncMongo\\Driver\\Session", session_methods, session_create, &session_handlers,
                                 XtOffsetOf(swm_session_obj, std), session_free);
-    swm_ce_Cursor = reg_custom("SwooleMongo\\Driver\\Cursor", cursor_methods, cursor_create, &cursor_handlers,
+    swm_ce_Cursor = reg_custom("AsyncMongo\\Driver\\Cursor", cursor_methods, cursor_create, &cursor_handlers,
                                XtOffsetOf(swm_cursor_obj, std), cursor_free);
-    INIT_CLASS_ENTRY(ce, "SwooleMongo\\Driver\\CursorInterface", cursor_iface_methods);
+    cursor_handlers.dtor_obj = cursor_dtor;
+    INIT_CLASS_ENTRY(ce, "AsyncMongo\\Driver\\CursorInterface", cursor_iface_methods);
     swm_ce_CursorInterface = zend_register_internal_interface(&ce);
     zend_class_implements(swm_ce_CursorInterface, 1, zend_ce_traversable);
     zend_class_implements(swm_ce_Cursor, 2, zend_ce_iterator, swm_ce_CursorInterface);
 
-    swm_ce_ReadPreference = reg_value("SwooleMongo\\Driver\\ReadPreference", rp_methods, p_rp);
-    swm_ce_ReadConcern = reg_value("SwooleMongo\\Driver\\ReadConcern", rc_methods, p_rc);
-    swm_ce_WriteConcern = reg_value("SwooleMongo\\Driver\\WriteConcern", wc_methods, p_wc);
+    swm_ce_ReadPreference = reg_value("AsyncMongo\\Driver\\ReadPreference", rp_methods, p_rp);
+    swm_ce_ReadConcern = reg_value("AsyncMongo\\Driver\\ReadConcern", rc_methods, p_rc);
+    swm_ce_WriteConcern = reg_value("AsyncMongo\\Driver\\WriteConcern", wc_methods, p_wc);
     zend_class_implements(swm_ce_ReadPreference, 1, swm_ce_Serializable);
     zend_class_implements(swm_ce_ReadConcern, 1, swm_ce_Serializable);
     zend_class_implements(swm_ce_WriteConcern, 1, swm_ce_Serializable);
     {
         static const char *p_api[] = {"version", "strict", "deprecationErrors", NULL};
-        swm_ce_ServerApi = reg_value("SwooleMongo\\Driver\\ServerApi", api_methods, p_api);
+        swm_ce_ServerApi = reg_value("AsyncMongo\\Driver\\ServerApi", api_methods, p_api);
         zend_class_implements(swm_ce_ServerApi, 1, swm_ce_Serializable);
         zend_declare_class_constant_string(swm_ce_ServerApi, ZEND_STRL("V1"), "1");
     }
-    swm_ce_Command = reg_value("SwooleMongo\\Driver\\Command", command_methods, p_cmd);
-    swm_ce_Query = reg_value("SwooleMongo\\Driver\\Query", query_methods, p_query);
-    swm_ce_BulkWrite = reg_value("SwooleMongo\\Driver\\BulkWrite", bulk_methods, p_bulk);
+    swm_ce_Command = reg_value("AsyncMongo\\Driver\\Command", command_methods, p_cmd);
+    swm_ce_Query = reg_value("AsyncMongo\\Driver\\Query", query_methods, p_query);
+    swm_ce_BulkWrite = reg_value("AsyncMongo\\Driver\\BulkWrite", bulk_methods, p_bulk);
     zend_class_implements(swm_ce_BulkWrite, 1, zend_ce_countable);
-    swm_ce_WriteResult = reg_value("SwooleMongo\\Driver\\WriteResult", wr_methods, p_wr);
+    swm_ce_WriteResult = reg_value("AsyncMongo\\Driver\\WriteResult", wr_methods, p_wr);
     {
         static const char *p_bwc[] = {"ops", "options", "executed", NULL};
         static const char *p_bwcr[] = {"insertedCount", "matchedCount", "modifiedCount", "upsertedCount", "deletedCount",
                                        "insertResults", "updateResults", "deleteResults", "acknowledged", NULL};
         zend_class_entry ce2;
-        swm_ce_BulkWriteCommand = reg_value("SwooleMongo\\Driver\\BulkWriteCommand", bwc_methods, p_bwc);
+        swm_ce_BulkWriteCommand = reg_value("AsyncMongo\\Driver\\BulkWriteCommand", bwc_methods, p_bwc);
         zend_class_implements(swm_ce_BulkWriteCommand, 1, zend_ce_countable);
-        swm_ce_BulkWriteCommandResult = reg_value("SwooleMongo\\Driver\\BulkWriteCommandResult", bwcr_methods, p_bwcr);
-        INIT_CLASS_ENTRY(ce2, "SwooleMongo\\Driver\\Exception\\BulkWriteCommandException", bwce_methods);
+        swm_ce_BulkWriteCommandResult = reg_value("AsyncMongo\\Driver\\BulkWriteCommandResult", bwcr_methods, p_bwcr);
+        INIT_CLASS_ENTRY(ce2, "AsyncMongo\\Driver\\Exception\\BulkWriteCommandException", bwce_methods);
         swm_ce_BulkWriteCommandException = zend_register_internal_class_ex(&ce2, swm_ce_ServerException);
         swm_ce_BulkWriteCommandException->ce_flags |= ZEND_ACC_FINAL;
         zend_declare_property_null(swm_ce_BulkWriteCommandException, ZEND_STRL("partialResult"), ZEND_ACC_PRIVATE);
@@ -3564,17 +3801,17 @@ void swm_driver_minit(void)
         zend_declare_property_null(swm_ce_BulkWriteCommandException, ZEND_STRL("writeConcernErrors"), ZEND_ACC_PRIVATE);
         zend_declare_property_null(swm_ce_BulkWriteCommandException, ZEND_STRL("errorReply"), ZEND_ACC_PRIVATE);
     }
-    swm_ce_WriteError = reg_value("SwooleMongo\\Driver\\WriteError", we_methods, p_we);
-    swm_ce_WriteConcernError = reg_value("SwooleMongo\\Driver\\WriteConcernError", wce_methods, p_wce);
+    swm_ce_WriteError = reg_value("AsyncMongo\\Driver\\WriteError", we_methods, p_we);
+    swm_ce_WriteConcernError = reg_value("AsyncMongo\\Driver\\WriteConcernError", wce_methods, p_wce);
 
-    INIT_CLASS_ENTRY(ce, "SwooleMongo\\Driver\\Monitoring\\Subscriber", NULL);
+    INIT_CLASS_ENTRY(ce, "AsyncMongo\\Driver\\Monitoring\\Subscriber", NULL);
     swm_ce_Subscriber = zend_register_internal_interface(&ce);
-    INIT_CLASS_ENTRY(ce, "SwooleMongo\\Driver\\Monitoring\\CommandSubscriber", command_subscriber_methods);
+    INIT_CLASS_ENTRY(ce, "AsyncMongo\\Driver\\Monitoring\\CommandSubscriber", command_subscriber_methods);
     swm_ce_CommandSubscriber = zend_register_internal_interface(&ce);
     zend_class_implements(swm_ce_CommandSubscriber, 1, swm_ce_Subscriber);
-    swm_ce_CommandStartedEvent = reg_value("SwooleMongo\\Driver\\Monitoring\\CommandStartedEvent", started_methods, p_ev);
-    swm_ce_CommandSucceededEvent = reg_value("SwooleMongo\\Driver\\Monitoring\\CommandSucceededEvent", succeeded_methods, p_ev);
-    swm_ce_CommandFailedEvent = reg_value("SwooleMongo\\Driver\\Monitoring\\CommandFailedEvent", failed_methods, p_ev);
+    swm_ce_CommandStartedEvent = reg_value("AsyncMongo\\Driver\\Monitoring\\CommandStartedEvent", started_methods, p_ev);
+    swm_ce_CommandSucceededEvent = reg_value("AsyncMongo\\Driver\\Monitoring\\CommandSucceededEvent", succeeded_methods, p_ev);
+    swm_ce_CommandFailedEvent = reg_value("AsyncMongo\\Driver\\Monitoring\\CommandFailedEvent", failed_methods, p_ev);
     {
         static const char *p_sd[] = {"host", "port", "type", "helloResponse", "lastUpdateTime", "roundTripTime", NULL};
         static const char *p_td[] = {"type", "servers", NULL};
@@ -3590,15 +3827,15 @@ void swm_driver_minit(void)
             {"TYPE_REPLICA_SET_NO_PRIMARY", "ReplicaSetNoPrimary"}, {"TYPE_REPLICA_SET_WITH_PRIMARY", "ReplicaSetWithPrimary"},
             {"TYPE_LOAD_BALANCED", "LoadBalanced"}, {NULL, NULL}};
         char buf[128];
-        swm_ce_ServerDescription = reg_value("SwooleMongo\\Driver\\ServerDescription", sd_methods, p_sd);
-        swm_ce_TopologyDescription = reg_value("SwooleMongo\\Driver\\TopologyDescription", td_methods, p_td);
+        swm_ce_ServerDescription = reg_value("AsyncMongo\\Driver\\ServerDescription", sd_methods, p_sd);
+        swm_ce_TopologyDescription = reg_value("AsyncMongo\\Driver\\TopologyDescription", td_methods, p_td);
         for (int i = 0; sd_types[i][0]; i++) zend_declare_class_constant_string(swm_ce_ServerDescription, sd_types[i][0], strlen(sd_types[i][0]), sd_types[i][1]);
         for (int i = 0; td_types[i][0]; i++) zend_declare_class_constant_string(swm_ce_TopologyDescription, td_types[i][0], strlen(td_types[i][0]), td_types[i][1]);
         for (int i = 0; i < 9; i++) {
-            snprintf(buf, sizeof(buf), "SwooleMongo\\Driver\\Monitoring\\%s", names[i]);
+            snprintf(buf, sizeof(buf), "AsyncMongo\\Driver\\Monitoring\\%s", names[i]);
             sdam_ce[i] = reg_value(buf, tables[i], p_sev);
         }
-        INIT_CLASS_ENTRY(ce, "SwooleMongo\\Driver\\Monitoring\\SDAMSubscriber", sdam_subscriber_methods);
+        INIT_CLASS_ENTRY(ce, "AsyncMongo\\Driver\\Monitoring\\SDAMSubscriber", sdam_subscriber_methods);
         swm_ce_SDAMSubscriber = zend_register_internal_interface(&ce);
         zend_class_implements(swm_ce_SDAMSubscriber, 1, swm_ce_Subscriber);
     }

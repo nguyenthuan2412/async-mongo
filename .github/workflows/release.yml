@@ -16,15 +16,15 @@ jobs:
           tools: pecl
       - name: Check the tag matches the extension version
         run: |
-          v=$(sed -n 's/.*PHP_SWOOLE_MONGO_VERSION "\(.*\)".*/\1/p' php_swoole_mongo.h)
+          v=$(sed -n 's/.*PHP_ASYNC_MONGO_VERSION "\(.*\)".*/\1/p' php_async_mongo.h)
           test "v$v" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME != version $v"; exit 1; }
       - name: Build package
         run: php tools/package.php
       - name: Test install from the package
         run: |
-          sudo pecl install -f "$(ls swoole_mongo-*.tgz)" < /dev/null
-          php -d extension=swoole_mongo -r 'echo SWOOLE_MONGO_VERSION, PHP_EOL; var_dump(class_exists("SwooleMongo\\Client"));'
+          sudo pecl install -f "$(ls async_mongo-*.tgz)" < /dev/null
+          php -d extension=async_mongo -r 'echo ASYNC_MONGO_VERSION, PHP_EOL; var_dump(class_exists("AsyncMongo\\Client"));'
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" swoole_mongo-*.tgz --title "swoole-mongo $GITHUB_REF_NAME" --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" async_mongo-*.tgz --title "async-mongo $GITHUB_REF_NAME" --generate-notes

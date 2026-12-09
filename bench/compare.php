@@ -1,9 +1,16 @@
 <?php
 /**
- * php bench/compare.php php.json node.json [java.json]  ->  markdown table (ops/s, higher is better)
+ * php bench/compare.php label=file.json ...  ->  markdown table (ops/s, higher is better)
+ *   e.g. php compare.php "async-mongo (Swoole)=php.json" "Node.js=node.json" "Java=java.json"
+ * (plain file names get the labels async-mongo, Node.js, Java in that order)
  * Rows are matched by workload name; Java's extra "(platform threads)" rows are listed at the end.
  */
-$sets = ['swoole-mongo' => $argv[1], 'Node.js' => $argv[2]] + (isset($argv[3]) ? ['Java' => $argv[3]] : []);
+$sets = [];
+$defaults = ['async-mongo', 'Node.js', 'Java'];
+foreach (array_slice($argv, 1) as $i => $arg) {
+    [$label, $file] = str_contains($arg, '=') ? explode('=', $arg, 2) : [$defaults[$i] ?? "set $i", $arg];
+    $sets[$label] = $file;
+}
 $data = [];
 foreach ($sets as $label => $file) {
     foreach (json_decode(file_get_contents($file), true) as $r) $data[$r['name']][$label] = $r;

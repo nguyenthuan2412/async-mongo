@@ -8,10 +8,10 @@
  */
 declare(strict_types=1);
 
-use SwooleMongo\{Client, ClientBulkWrite};
-use SwooleMongo\Driver\{Command, ServerApi, Session, WriteConcern};
-use SwooleMongo\Driver\Exception\{BulkWriteCommandException, ExecutionTimeoutException, InvalidArgumentException};
-use SwooleMongo\Driver\Monitoring as M;
+use AsyncMongo\{Client, ClientBulkWrite};
+use AsyncMongo\Driver\{Command, ServerApi, Session, WriteConcern};
+use AsyncMongo\Driver\Exception\{BulkWriteCommandException, ExecutionTimeoutException, InvalidArgumentException, ServerException};
+use AsyncMongo\Driver\Monitoring as M;
 
 Swoole\Runtime::enableCoroutine(SWOOLE_HOOK_ALL);
 $pass = $fail = $skip = 0;
@@ -36,7 +36,7 @@ Swoole\Coroutine\run(function () {
         $s = $c->startSession();
         $s->withTransaction(fn (Session $s) => $c->selectCollection('swm_feat', 'c')->insertOne(['tx' => 1], ['session' => $s]));
         try { $c->selectDatabase('swm_feat')->command(['collStats' => 'c']); ok(false, 'collStats allowed'); }
-        catch (SwooleMongo\Driver\Exception\CommandException $e) { ok($e->getCode() === 323); }
+        catch (AsyncMongo\Driver\Exception\CommandException $e) { ok($e->getCode() === 323); }
     });
     t('w:0 uses moreToCome (no reply)', null, function () use ($coll) {
         $r = $coll->insertOne(['unack' => 1], ['writeConcern' => new WriteConcern(0)]);
@@ -56,7 +56,7 @@ Swoole\Coroutine\run(function () {
         $n1 = $coll->countDocuments([], ['session' => $s]);
         $coll->insertOne(['later' => 1]);
         ok($n1 === $coll->countDocuments([], ['session' => $s]));
-        try { $coll->insertOne(['x' => 1], ['session' => $s]); ok(false); } catch (InvalidArgumentException) {}
+        try { $coll->insertOne(['x' => 1], ['session' => $s]); ok(false); } catch (ServerException) {} // the server rejects writes in snapshot sessions
     });
     t('SDAM events', null, function () use ($RS) {
         $sub = new class implements M\SDAMSubscriber {
@@ -71,7 +71,7 @@ Swoole\Coroutine\run(function () {
             public function topologyClosed(M\TopologyClosedEvent $e): void { $this->e[] = 'topologyClosed'; }
             public function topologyOpening(M\TopologyOpeningEvent $e): void { $this->e[] = 'topologyOpening'; }
         };
-        $m = new SwooleMongo\Driver\Manager($RS);
+        $m = new AsyncMongo\Driver\Manager($RS);
         $m->addSubscriber($sub);
         $m->executeCommand('admin', new Command(['ping' => 1]));
         $m->close();

@@ -34,4 +34,4 @@ run-tests.php
 *.dSYM/
 swm_library.h
 package.xml
-swoole_mongo-*.tgz
+async_mongo-*.tgz

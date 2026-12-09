@@ -8,9 +8,9 @@
  */
 declare(strict_types=1);
 
-use SwooleMongo\Client;
-use SwooleMongo\Driver\Exception\Exception as DriverException;
-use SwooleMongo\Driver\WriteConcern;
+use AsyncMongo\Client;
+use AsyncMongo\Driver\Exception\Exception as DriverException;
+use AsyncMongo\Driver\WriteConcern;
 
 Swoole\Runtime::enableCoroutine(SWOOLE_HOOK_ALL);
 $uri = getenv('SWM_RS3_URI');
@@ -58,9 +58,9 @@ Swoole\Coroutine\run(function () use ($uri, $rounds, &$failed) {
         $before = primary($admin);
         for ($try = 1; $try <= 10; $try++) {
             try {
-                $admin->getManager()->executeCommand('admin', new SwooleMongo\Driver\Command(['replSetStepDown' => 10, 'secondaryCatchUpPeriodSecs' => 10]));
+                $admin->getManager()->executeCommand('admin', new AsyncMongo\Driver\Command(['replSetStepDown' => 10, 'secondaryCatchUpPeriodSecs' => 10]));
                 break;
-            } catch (SwooleMongo\Driver\Exception\CommandException $e) {
+            } catch (AsyncMongo\Driver\Exception\CommandException $e) {
                 /* e.g. "No electable secondaries caught up": the server refused, try again */
                 echo "  step down $r refused ({$e->getMessage()}), retrying\n";
                 Swoole\Coroutine::sleep(2);
@@ -80,7 +80,7 @@ Swoole\Coroutine\run(function () use ($uri, $rounds, &$failed) {
     $stop = true;
     $wg->wait();
 
-    $count = $coll->countDocuments([], ['readConcern' => new SwooleMongo\Driver\ReadConcern('majority')]);
+    $count = $coll->countDocuments([], ['readConcern' => new AsyncMongo\Driver\ReadConcern('majority')]);
     $checks = [
         'no operation failed (retryable writes/reads hid every failover)' => !$errors,
         "every acknowledged insert is stored once ($inserted acknowledged, $count stored)" => $count === $inserted,

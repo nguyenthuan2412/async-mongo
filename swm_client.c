@@ -9,7 +9,7 @@
  * (topology, pools) is only mutated between I/O calls; objects that must
  * survive a yield are reference counted.
  */
-#include "php_swoole_mongo.h"
+#include "php_async_mongo.h"
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include "ext/standard/base64.h"
@@ -89,6 +89,11 @@ typedef struct _swm_conn {
     zend_bool pinned;
     zend_bool more_to_come_next; /* next message is an unacknowledged write */
     int64_t deadline;            /* CSOT deadline for the next round trip (0 = none) */
+    int64_t io_timeout;          /* per read / write timeout in us (0 = none), for the fiber runtimes */
+    zend_bool nonblock;          /* stream is in non blocking mode (revolt / react) */
+    zend_bool timed_out;         /* the last failed read / write timed out */
+    zend_long server_conn_id;    /* hello "connectionId" (0 = unknown) */
+    zval service_id;             /* hello "serviceId" (load balanced), UNDEF otherwise */
 } swm_conn;
 
 struct _swm_server {
@@ -202,27 +207,36 @@ static int64_t g_operation_id = 0;
 static void check_hooks(swm_client *c, zend_bool is_unix)
 {
     static zend_bool warned = 0;
-    zend_string *n;
     zend_class_entry *ce;
     zval r;
     zval *flag;
     zend_long need;
-    if (warned || !SWMG(warn_blocking) || !swm_in_coroutine()) return;
-    n = zend_string_init(ZEND_STRL("swoole\\runtime"), 0);
-    ce = zend_lookup_class_ex(n, NULL, ZEND_FETCH_CLASS_NO_AUTOLOAD);
-    zend_string_release(n);
+    int kind;
+    const char *cname;
+    if (warned || !SWMG(warn_blocking)) return;
+    kind = swm_rt_current();
+    if (kind != SWM_RT_SWOOLE && kind != SWM_RT_OPENSWOOLE) return;
+    ce = zend_hash_str_find_ptr(EG(class_table), ZEND_STRL("openswoole\\runtime"));
+    if (!ce || kind == SWM_RT_SWOOLE) ce = zend_hash_str_find_ptr(EG(class_table), ZEND_STRL("swoole\\runtime"));
     if (!ce) return;
-    flag = zend_get_constant_str(is_unix ? "SWOOLE_HOOK_UNIX" : (c->tls ? "SWOOLE_HOOK_SSL" : "SWOOLE_HOOK_TCP"),
-                                 is_unix ? 16 : 15);
+    cname = is_unix ? "SWOOLE_HOOK_UNIX" : (c->tls ? "SWOOLE_HOOK_SSL" : "SWOOLE_HOOK_TCP");
+    flag = zend_get_constant_str(cname, strlen(cname));
+    if (!flag) {
+        /* OpenSwoole 22: OpenSwoole\Runtime::HOOK_* class constants */
+        zend_class_constant *cc = zend_hash_str_find_ptr(&ce->constants_table, cname + 7, strlen(cname + 7));
+        flag = cc ? &cc->value : NULL;
+    }
     if (!flag || Z_TYPE_P(flag) != IS_LONG) return;
     need = Z_LVAL_P(flag);
     zend_call_method(NULL, ce, NULL, ZEND_STRL("gethookflags"), &r, 0, NULL, NULL);
+    if (EG(exception)) zend_clear_exception();
     if (Z_TYPE(r) == IS_LONG && !(Z_LVAL(r) & need)) {
         warned = 1;
         php_error_docref(NULL, E_WARNING,
-            "swoole-mongo is running inside a Swoole coroutine but the runtime hook for this transport is disabled; "
-            "MongoDB I/O will block the whole worker. Call Swoole\\Runtime::enableCoroutine(SWOOLE_HOOK_ALL) "
-            "or set 'hook_flags' => SWOOLE_HOOK_ALL");
+            "async-mongo is running inside a %s coroutine but the runtime hook for this transport is disabled; "
+            "MongoDB I/O will block the whole worker. Call %s\\Runtime::enableCoroutine(%s) or set 'hook_flags' => SWOOLE_HOOK_ALL",
+            kind == SWM_RT_OPENSWOOLE ? "OpenSwoole" : "Swoole", kind == SWM_RT_OPENSWOOLE ? "OpenSwoole" : "Swoole",
+            kind == SWM_RT_OPENSWOOLE ? "OpenSwoole\\Runtime::HOOK_ALL" : "SWOOLE_HOOK_ALL");
     }
     zval_ptr_dtor(&r);
 }
@@ -745,7 +759,7 @@ static int interpret_options(swm_client *c, zend_bool srv, swm_error *err)
     }
 #ifndef SWM_HAVE_GSSAPI
     if (c->auth_mechanism && zend_string_equals_literal_ci(c->auth_mechanism, "GSSAPI")) {
-        swm_error_set(err, SWM_ERR_ARG, 0, "GSSAPI (Kerberos) support was not compiled in; rebuild swoole-mongo with --with-swoole-mongo-gssapi");
+        swm_error_set(err, SWM_ERR_ARG, 0, "GSSAPI (Kerberos) support was not compiled in; rebuild async-mongo with --with-async-mongo-gssapi");
         return FAILURE;
     }
 #endif
@@ -1038,6 +1052,7 @@ static void conn_close(swm_conn *conn)
         conn->stream = NULL;
     }
     if (conn->server) server_release(conn->server);
+    zval_ptr_dtor(&conn->service_id);
     efree(conn);
 }
 
@@ -1052,18 +1067,29 @@ static void io_error(swm_conn *conn, const char *what, swm_error *err)
         timed_out = t && Z_TYPE_P(t) == IS_TRUE;
     }
     zval_ptr_dtor(&meta);
-    if (timed_out) {
+    if (timed_out || conn->timed_out) {
         swm_error_set(err, SWM_ERR_TIMEOUT, 0, "Socket timed out while %s %s", what, ZSTR_VAL(conn->server->address));
     } else {
         swm_error_set(err, SWM_ERR_NETWORK, 0, "Connection to %s closed while %s", ZSTR_VAL(conn->server->address), what);
     }
 }
 
+/* Read / write timeout: PHP's socket timeout for blocking and hooked streams, conn->io_timeout for the event loop
+ * runtimes (non blocking streams). us <= 0: no timeout. */
+static void conn_set_timeout(swm_conn *conn, int64_t us)
+{
+    struct timeval tv;
+    if (us > 0) { tv.tv_sec = (time_t) (us / 1000000); tv.tv_usec = (suseconds_t) (us % 1000000); }
+    else { tv.tv_sec = -1; tv.tv_usec = 0; }
+    php_stream_set_option(conn->stream, PHP_STREAM_OPTION_READ_TIMEOUT, 0, &tv);
+    conn->io_timeout = us > 0 ? us : 0;
+}
+
 static int write_all(swm_conn *conn, const char *buf, size_t len, swm_error *err)
 {
     while (len > 0) {
-        ssize_t n = php_stream_write(conn->stream, buf, len);
-        if (n <= 0) { io_error(conn, "writing to", err); return FAILURE; }
+        ssize_t n = swm_io_write(conn->stream, &conn->nonblock, buf, len, conn->io_timeout);
+        if (n <= 0) { conn->timed_out = n == -2; io_error(conn, "writing to", err); return FAILURE; }
         buf += n;
         len -= (size_t) n;
     }
@@ -1073,8 +1099,8 @@ static int write_all(swm_conn *conn, const char *buf, size_t len, swm_error *err
 static int read_all(swm_conn *conn, char *buf, size_t len, swm_error *err)
 {
     while (len > 0) {
-        ssize_t n = php_stream_read(conn->stream, buf, len);
-        if (n <= 0) { io_error(conn, "reading from", err); return FAILURE; }
+        ssize_t n = swm_io_read(conn->stream, &conn->nonblock, buf, len, conn->io_timeout);
+        if (n <= 0) { conn->timed_out = n == -2; io_error(conn, "reading from", err); return FAILURE; }
         buf += n;
         len -= (size_t) n;
     }
@@ -1092,6 +1118,26 @@ static zend_bool compressible(zval *cmd)
     if (!k) return 0;
     for (int i = 0; never[i]; i++) if (strcasecmp(ZSTR_VAL(k), never[i]) == 0) return 0;
     return 1;
+}
+
+/* Puts OP_MSG document sequences ({id: [docs]}) back into the command document (array) as plain arrays */
+static void fold_sequences(zval *cmd, zval *sequences)
+{
+    zend_string *id;
+    zval *docs, *d;
+    ZEND_HASH_FOREACH_STR_KEY_VAL(Z_ARRVAL_P(sequences), id, docs) {
+        zval list;
+        if (!id || Z_TYPE_P(docs) != IS_ARRAY) continue;
+        array_init(&list);
+        ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(docs), d) {
+            zval item;
+            ZVAL_DEREF(d);
+            if (Z_TYPE_P(d) == IS_STRING) swm_new_document_raw(&item, swm_ce_Document, Z_STRVAL_P(d), Z_STRLEN_P(d));
+            else ZVAL_COPY(&item, d);
+            add_next_index_zval(&list, &item);
+        } ZEND_HASH_FOREACH_END();
+        zend_hash_update(Z_ARRVAL_P(cmd), id, &list);
+    } ZEND_HASH_FOREACH_END();
 }
 
 static int encode_sequences(smart_str *body, zval *sequences, swm_error *err)
@@ -1205,15 +1251,12 @@ static int conn_command(swm_client *c, swm_conn *conn, const char *db, zval *cmd
 
     if (deadline) {
         int64_t rem = deadline - swm_now_us();
-        struct timeval tv;
         if (rem <= 0) {
             smart_str_free(&msg);
             swm_error_set(err, SWM_ERR_SERVER, 50, "Operation exceeded the timeoutMS limit");
             return FAILURE;
         }
-        tv.tv_sec = (time_t) (rem / 1000000);
-        tv.tv_usec = (suseconds_t) (rem % 1000000);
-        php_stream_set_option(conn->stream, PHP_STREAM_OPTION_READ_TIMEOUT, 0, &tv);
+        conn_set_timeout(conn, rem);
     }
     if (write_all(conn, ZSTR_VAL(msg.s), ZSTR_LEN(msg.s), err) == FAILURE) { smart_str_free(&msg); return FAILURE; }
     smart_str_free(&msg);
@@ -1225,7 +1268,7 @@ static int conn_command(swm_client *c, swm_conn *conn, const char *db, zval *cmd
     }
 
     if (read_all(conn, hdr, 16, err) == FAILURE) {
-        if (deadline && swm_now_us() >= deadline) swm_error_set(err, SWM_ERR_SERVER, 50, "Operation exceeded the timeoutMS limit");
+        if (deadline && (conn->timed_out || swm_now_us() >= deadline)) swm_error_set(err, SWM_ERR_SERVER, 50, "Operation exceeded the timeoutMS limit");
         return FAILURE;
     }
     mlen = rd_i32(hdr);
@@ -1238,6 +1281,7 @@ static int conn_command(swm_client *c, swm_conn *conn, const char *db, zval *cmd
     payload = zend_string_alloc((size_t) mlen - 16, 0);
     if (read_all(conn, ZSTR_VAL(payload), (size_t) mlen - 16, err) == FAILURE) {
         zend_string_release(payload);
+        if (deadline && (conn->timed_out || swm_now_us() >= deadline)) swm_error_set(err, SWM_ERR_SERVER, 50, "Operation exceeded the timeoutMS limit");
         return FAILURE;
     }
     if (opcode == OP_COMPRESSED) {
@@ -1319,12 +1363,7 @@ static int conn_command(swm_client *c, swm_conn *conn, const char *db, zval *cmd
         return FAILURE;
     }
     ZVAL_COPY_VALUE(reply, &doc);
-    if (deadline) {
-        struct timeval tv;
-        if (c->socket_timeout > 0) { tv.tv_sec = (time_t) (c->socket_timeout / 1000000); tv.tv_usec = (suseconds_t) (c->socket_timeout % 1000000); }
-        else { tv.tv_sec = -1; tv.tv_usec = 0; }
-        php_stream_set_option(conn->stream, PHP_STREAM_OPTION_READ_TIMEOUT, 0, &tv);
-    }
+    if (deadline) conn_set_timeout(conn, c->socket_timeout);
     return SUCCESS;
 proto:
     zend_string_release(payload);
@@ -1824,7 +1863,7 @@ static int aws_credentials(swm_client *c, zend_string **key, zend_string **secre
             ejwt = php_url_encode(ZSTR_VAL(jwt), ZSTR_LEN(jwt));
             erole = php_url_encode(role, strlen(role));
             url = zend_strpprintf(0, "https://sts.amazonaws.com/?Action=AssumeRoleWithWebIdentity&RoleSessionName=%s&RoleArn=%s&WebIdentityToken=%s&Version=2011-06-15",
-                                  sess && *sess ? sess : "swoole-mongo", ZSTR_VAL(erole), ZSTR_VAL(ejwt));
+                                  sess && *sess ? sess : "async-mongo", ZSTR_VAL(erole), ZSTR_VAL(ejwt));
             resp = http_request("GET", ZSTR_VAL(url), "Accept: application/json\r\n", NULL, err);
             zend_string_release(url); zend_string_release(ejwt); zend_string_release(erole); zend_string_release(jwt);
             if (resp && json_decode_assoc(resp, &j) == SUCCESS) {
@@ -2309,12 +2348,16 @@ static void build_hello(swm_client *c, zval *cmd, zend_bool legacy, zend_bool ha
         array_init(&client);
         array_init(&driver);
         add_assoc_string(&driver, "name", SWM_DRIVER_NAME);
-        add_assoc_string(&driver, "version", PHP_SWOOLE_MONGO_VERSION);
+        add_assoc_string(&driver, "version", PHP_ASYNC_MONGO_VERSION);
         add_assoc_zval(&client, "driver", &driver);
         array_init(&os);
         add_assoc_string(&os, "type", PHP_OS_FAMILY);
         add_assoc_zval(&client, "os", &os);
-        add_assoc_str(&client, "platform", zend_strpprintf(0, "PHP %s%s", PHP_VERSION, swm_swoole_co_ce() ? " / Swoole" : ""));
+        {
+        int kind = swm_rt_current();
+        add_assoc_str(&client, "platform", zend_strpprintf(0, "PHP %s%s%s", PHP_VERSION, kind != SWM_RT_BLOCKING ? " / " : "",
+                                                           kind != SWM_RT_BLOCKING ? swm_rt_name(kind) : ""));
+    }
         if (c->appname) {
             zval app;
             array_init(&app);
@@ -2334,7 +2377,7 @@ static void build_hello(swm_client *c, zval *cmd, zend_bool legacy, zend_bool ha
 }
 
 /* RFC 1928 SOCKS5 CONNECT (+ RFC 1929 username/password), then optional TLS */
-static php_stream_context *conn_tls_ctx(swm_client *c, swm_server *s);
+static php_stream_context *conn_tls_ctx(swm_client *c, swm_server *s, zend_bool php_openssl);
 
 static int socks5_connect(swm_client *c, swm_conn *conn, swm_server *s, swm_error *err)
 {
@@ -2371,15 +2414,29 @@ static int socks5_connect(swm_client *c, swm_conn *conn, swm_server *s, swm_erro
         if (read_all(conn, (char *) buf, skip + 2, err) == FAILURE) goto out;
     }
     if (c->tls) {
-        php_stream_context *ctx = conn_tls_ctx(c, s);
+        php_stream_context *ctx = conn_tls_ctx(c, s, conn->nonblock);
         php_stream_context_set(conn->stream, ctx);
         zend_list_delete(ctx->res);
-        if (php_stream_xport_crypto_setup(conn->stream, STREAM_CRYPTO_METHOD_TLS_CLIENT, NULL) < 0
-            || php_stream_xport_crypto_enable(conn->stream, 1) < 0) {
+        int kind = swm_io_prepare(conn->stream, &conn->nonblock);
+        zend_string *why = NULL;
+        int hs;
+        if (conn->nonblock) {
+            hs = swm_io_tls_handshake(kind, conn->stream, c->connect_timeout, &why);
+        } else {
+            swm_quiet q;
+            swm_quiet_begin(&q);
+            hs = php_stream_xport_crypto_setup(conn->stream, STREAM_CRYPTO_METHOD_TLS_CLIENT, NULL) < 0
+                 || php_stream_xport_crypto_enable(conn->stream, 1) < 0 ? FAILURE : SUCCESS;
+            why = swm_quiet_end(&q);
+        }
+        if (hs == FAILURE) {
             conn->broken = 1;
-            swm_error_set(err, SWM_ERR_NETWORK, 0, "TLS handshake with %s through the SOCKS5 proxy failed", ZSTR_VAL(s->address));
+            swm_error_set(err, SWM_ERR_NETWORK, 0, "TLS handshake with %s through the SOCKS5 proxy failed%s%s", ZSTR_VAL(s->address),
+                          why ? ": " : "", why ? ZSTR_VAL(why) : "");
+            if (why) zend_string_release(why);
             goto out;
         }
+        if (why) zend_string_release(why);
     }
     rc = SUCCESS;
 out:
@@ -2391,7 +2448,7 @@ out:
 /* A TLS context for one connection: the client's ssl options plus peer_name = the host being dialled (the shared
  * context cannot carry it: concurrent connects to different hosts would race). The caller releases it with
  * zend_list_delete() once the stream holds its own reference. */
-static php_stream_context *conn_tls_ctx(swm_client *c, swm_server *s)
+static php_stream_context *conn_tls_ctx(swm_client *c, swm_server *s, zend_bool php_openssl)
 {
     php_stream_context *ctx = php_stream_context_alloc();
     zval peer, *opts;
@@ -2402,7 +2459,7 @@ static php_stream_context *conn_tls_ctx(swm_client *c, swm_server *s)
     }
     /* Swoole checks the host name whenever peer_name is set and ignores verify_peer_name, so leave it unset when
      * host name verification is disabled (tlsAllowInvalidHostnames / tlsInsecure) */
-    if (!opt_bool(c, "tlsinsecure", 0) && !opt_bool(c, "tlsallowinvalidcertificates", 0) && !opt_bool(c, "tlsallowinvalidhostnames", 0)) {
+    if (php_openssl || (!opt_bool(c, "tlsinsecure", 0) && !opt_bool(c, "tlsallowinvalidcertificates", 0) && !opt_bool(c, "tlsallowinvalidhostnames", 0))) {
         ZVAL_STR_COPY(&peer, s->host);
         php_stream_context_set_option(ctx, "ssl", "peer_name", &peer);
         zval_ptr_dtor(&peer);
@@ -2418,6 +2475,8 @@ static swm_conn *conn_open(swm_client *c, swm_server *s, zend_bool do_auth, zval
     php_stream *stream;
     swm_conn *conn;
     zval cmd, reply;
+    int kind = swm_rt_current();
+    zend_bool polling_connect = swm_rt_polling_connect(kind);
 
     zend_string *proxy = s->is_unix ? NULL : opt_str(c, "proxyhost");
     zend_bool proxy_used = proxy != NULL;
@@ -2434,14 +2493,38 @@ static swm_conn *conn_open(swm_client *c, swm_server *s, zend_bool do_auth, zval
     tv.tv_sec = (time_t) (c->connect_timeout / 1000000);
     tv.tv_usec = (suseconds_t) (c->connect_timeout % 1000000);
     {
-        php_stream_context *ctx = c->tls && !proxy_used && !s->is_unix ? conn_tls_ctx(c, s) : c->ctx;
-        stream = php_stream_xport_create(ZSTR_VAL(target), ZSTR_LEN(target), 0,
-                                         STREAM_XPORT_CLIENT | STREAM_XPORT_CONNECT, NULL, &tv, ctx, &errstr, &errcode);
+        php_stream_context *ctx = c->tls && !proxy_used && !s->is_unix ? conn_tls_ctx(c, s, polling_connect) : c->ctx;
+        if (polling_connect) {
+            /* event loop runtimes: non blocking connect and TLS handshake, waiting through the loop */
+            zend_string *proxy2 = proxy_used ? opt_str(c, "proxyhost") : NULL;
+            stream = swm_io_connect(kind, s->is_unix ? "unix" : "tcp", proxy2 ? ZSTR_VAL(proxy2) : ZSTR_VAL(s->host),
+                                    proxy2 ? (int) opt_long(c, "proxyport", 1080) : s->port, c->connect_timeout, ctx, &errstr, &errcode);
+            if (proxy2) zend_string_release(proxy2);
+            if (stream && c->tls && !proxy_used && !s->is_unix && swm_io_tls_handshake(kind, stream, c->connect_timeout, &errstr) == FAILURE) {
+                php_stream_close(stream);
+                stream = NULL;
+            }
+            if (EG(exception) && stream) { php_stream_close(stream); stream = NULL; }
+        } else {
+            swm_quiet q;
+            zend_string *why;
+            swm_quiet_begin(&q);
+            stream = php_stream_xport_create(ZSTR_VAL(target), ZSTR_LEN(target), 0,
+                                             STREAM_XPORT_CLIENT | STREAM_XPORT_CONNECT, NULL, &tv, ctx, &errstr, &errcode);
+            why = swm_quiet_end(&q);
+            if (!stream && why && (!errstr || !zend_string_equals(errstr, why))) {
+                /* TLS: the stream layer only says "Failed to enable crypto"; the OpenSSL reason was the warning */
+                zend_string *full = errstr ? zend_strpprintf(0, "%s (%s)", ZSTR_VAL(errstr), ZSTR_VAL(why)) : zend_string_copy(why);
+                if (errstr) zend_string_release(errstr);
+                errstr = full;
+            }
+            if (why) zend_string_release(why);
+        }
         if (ctx != c->ctx) zend_list_delete(ctx->res);
     }
     zend_string_release(target);
     if (!stream) {
-        if (c->tls && !proxy_used && zend_hash_str_exists(&module_registry, ZEND_STRL("swoole")) && !zend_get_constant_str(ZEND_STRL("SWOOLE_SSL"))) {
+        if (c->tls && !proxy_used && (kind == SWM_RT_SWOOLE || kind == SWM_RT_OPENSWOOLE) && !zend_get_constant_str(ZEND_STRL("SWOOLE_SSL"))) {
             /* Swoole's hooked tls:// transport needs Swoole itself built with OpenSSL; otherwise it fails without a reason */
             swm_error_set(err, SWM_ERR_NETWORK, errcode, "Failed to connect to %s: TLS requires Swoole built with OpenSSL "
                           "(pecl install -D 'enable-openssl=\"yes\"' swoole)", ZSTR_VAL(s->address));
@@ -2454,14 +2537,6 @@ static swm_conn *conn_open(swm_client *c, swm_server *s, zend_bool do_auth, zval
         return NULL;
     }
     if (errstr) zend_string_release(errstr);
-    if (c->socket_timeout > 0) {
-        tv.tv_sec = (time_t) (c->socket_timeout / 1000000);
-        tv.tv_usec = (suseconds_t) (c->socket_timeout % 1000000);
-    } else {
-        tv.tv_sec = -1;
-        tv.tv_usec = 0;
-    }
-    php_stream_set_option(stream, PHP_STREAM_OPTION_READ_TIMEOUT, 0, &tv);
     if (!s->is_unix) {
         /* like the Node.js / Java drivers: no Nagle delay on the last segment of a message */
         php_socket_t fd;
@@ -2473,6 +2548,8 @@ static swm_conn *conn_open(swm_client *c, swm_server *s, zend_bool do_auth, zval
 
     conn = ecalloc(1, sizeof(*conn));
     conn->stream = stream;
+    conn->nonblock = polling_connect; /* the actual socket mode; swm_io_prepare() switches it for the runtime in use */
+    conn_set_timeout(conn, c->socket_timeout);
     conn->server = s;
     server_addref(s);
     conn->generation = s->generation;
@@ -2500,6 +2577,8 @@ static swm_conn *conn_open(swm_client *c, swm_server *s, zend_bool do_auth, zval
         conn_close(conn);
         return NULL;
     }
+    conn->server_conn_id = zv_long(hfind(&reply, "connectionId"), 0);
+    if (hfind(&reply, "serviceId")) ZVAL_COPY(&conn->service_id, hfind(&reply, "serviceId"));
     if (c->load_balanced) {
         if (!hfind(&reply, "serviceId")) {
             zval_ptr_dtor(&reply);
@@ -2543,21 +2622,56 @@ fail_cmd:
     return NULL;
 }
 
+/* ============================================================ subscribers */
+/* global subscribers (AsyncMongo\Driver\Monitoring\addSubscriber): notified for every client, request scoped */
+static zval g_global_subs;
+
+static zend_bool global_subs_empty(void)
+{
+    return Z_TYPE(g_global_subs) != IS_ARRAY || zend_hash_num_elements(Z_ARRVAL(g_global_subs)) == 0;
+}
+
+static zend_bool has_subscribers(swm_client *c)
+{
+    return (Z_TYPE(c->subscribers) == IS_ARRAY && zend_hash_num_elements(Z_ARRVAL(c->subscribers))) || !global_subs_empty();
+}
+
+/* global subscribers first, then the client's own; a subscriber registered in both is notified once */
+static void collect_subscribers(swm_client *c, zval *out)
+{
+    zval *v, *w;
+    if (global_subs_empty()) {
+        if (Z_TYPE(c->subscribers) == IS_ARRAY) ZVAL_COPY(out, &c->subscribers); else array_init(out);
+        return;
+    }
+    array_init(out);
+    ZEND_HASH_FOREACH_VAL(Z_ARRVAL(g_global_subs), v) { Z_TRY_ADDREF_P(v); add_next_index_zval(out, v); } ZEND_HASH_FOREACH_END();
+    if (Z_TYPE(c->subscribers) != IS_ARRAY) return;
+    ZEND_HASH_FOREACH_VAL(Z_ARRVAL(c->subscribers), v) {
+        zend_bool dup = 0;
+        ZEND_HASH_FOREACH_VAL(Z_ARRVAL(g_global_subs), w) { if (Z_OBJ_P(w) == Z_OBJ_P(v)) { dup = 1; break; } } ZEND_HASH_FOREACH_END();
+        if (!dup) { Z_TRY_ADDREF_P(v); add_next_index_zval(out, v); }
+    } ZEND_HASH_FOREACH_END();
+}
+
 /* =============================================================== topology */
 static zend_bool has_sdam(swm_client *c)
 {
-    zval *sub;
-    if (Z_TYPE(c->subscribers) != IS_ARRAY) return 0;
-    ZEND_HASH_FOREACH_VAL(Z_ARRVAL(c->subscribers), sub) {
-        if (Z_TYPE_P(sub) == IS_OBJECT && instanceof_function(Z_OBJCE_P(sub), swm_ce_SDAMSubscriber)) return 1;
+    zval *sub, subs;
+    zend_bool found = 0;
+    if (!has_subscribers(c)) return 0;
+    collect_subscribers(c, &subs);
+    ZEND_HASH_FOREACH_VAL(Z_ARRVAL(subs), sub) {
+        if (Z_TYPE_P(sub) == IS_OBJECT && instanceof_function(Z_OBJCE_P(sub), swm_ce_SDAMSubscriber)) { found = 1; break; }
     } ZEND_HASH_FOREACH_END();
-    return 0;
+    zval_ptr_dtor(&subs);
+    return found;
 }
 
 static void notify_sdam(swm_client *c, const char *method, zval *event)
 {
     zval *sub, subs;
-    ZVAL_COPY(&subs, &c->subscribers);
+    collect_subscribers(c, &subs);
     ZEND_HASH_FOREACH_VAL(Z_ARRVAL(subs), sub) {
         zval ret;
         if (Z_TYPE_P(sub) != IS_OBJECT || !instanceof_function(Z_OBJCE_P(sub), swm_ce_SDAMSubscriber)) continue;
@@ -2828,28 +2942,17 @@ static void update_topology_type(swm_client *c)
 
 static swm_client *client_by_id(zend_long id);
 
-/* Spawns Swoole\Coroutine::create("SwooleMongo\Driver\Manager::__swmTask", id, address).
+/* Runs AsyncMongo\Driver\Manager::__swmTask(id, address) concurrently (coroutine / fiber, see swm_runtime.c).
  * address == NULL means "background topology refresh". */
 static int spawn_task(swm_client *c, zend_string *address)
 {
-    zval args[3], fn, ret;
+    zval args[2];
     int rc;
-    if (!swm_in_coroutine()) return FAILURE;
-    ZVAL_STRING(&fn, "Swoole\\Coroutine::create");
-    ZVAL_STRING(&args[0], "SwooleMongo\\Driver\\Manager::__swmTask");
-    ZVAL_LONG(&args[1], c->id);
-    if (address) ZVAL_STR_COPY(&args[2], address); else ZVAL_EMPTY_STRING(&args[2]);
-    rc = call_user_function(NULL, NULL, &fn, &ret, 3, args);
-    zval_ptr_dtor(&fn);
-    zval_ptr_dtor(&args[0]);
-    zval_ptr_dtor(&args[2]);
-    if (rc != SUCCESS || EG(exception) || Z_TYPE(ret) == IS_FALSE) {
-        if (EG(exception)) zend_clear_exception();
-        zval_ptr_dtor(&ret);
-        return FAILURE;
-    }
-    zval_ptr_dtor(&ret);
-    return SUCCESS;
+    ZVAL_LONG(&args[0], c->id);
+    if (address) ZVAL_STR_COPY(&args[1], address); else ZVAL_EMPTY_STRING(&args[1]);
+    rc = swm_rt_spawn("AsyncMongo\\Driver\\Manager::__swmTask", 2, args);
+    zval_ptr_dtor(&args[1]);
+    return rc;
 }
 
 static void topology_scan(swm_client *c)
@@ -2901,7 +3004,7 @@ static void topology_scan(swm_client *c)
             snap[k++] = s;
         }
         if (k == 0) { efree(snap); break; }
-        parallel = k > 1 && swm_in_coroutine();
+        parallel = k > 1 && swm_rt_current() != SWM_RT_BLOCKING;
         if (parallel) {
             int64_t deadline;
             for (int i = 0; i < k; i++) {
@@ -3145,7 +3248,8 @@ static swm_server *select_server(swm_client *c, readpref *rp, zend_bool write, z
 /* =================================================================== pool */
 static zend_bool conn_alive(swm_conn *conn)
 {
-    return php_stream_set_option(conn->stream, PHP_STREAM_OPTION_CHECK_LIVENESS, -1, NULL) != PHP_STREAM_OPTION_RETURN_ERR;
+    /* 0: poll without waiting. -1 would wait up to the socket timeout (default_socket_timeout when none is set) */
+    return php_stream_set_option(conn->stream, PHP_STREAM_OPTION_CHECK_LIVENESS, 0, NULL) != PHP_STREAM_OPTION_RETURN_ERR;
 }
 
 static swm_conn *pool_checkout(swm_client *c, swm_server *s, swm_error *err)
@@ -3296,7 +3400,7 @@ swm_client *swm_client_create(zend_string *uri, zval *uri_options, zval *driver_
         if (api && Z_TYPE_P(api) != IS_NULL) {
             zval *p;
             if (Z_TYPE_P(api) != IS_OBJECT || Z_OBJCE_P(api) != swm_ce_ServerApi) {
-                swm_error_set(err, SWM_ERR_ARG, 0, "Expected \"serverApi\" driver option to be SwooleMongo\\Driver\\ServerApi");
+                swm_error_set(err, SWM_ERR_ARG, 0, "Expected \"serverApi\" driver option to be AsyncMongo\\Driver\\ServerApi");
                 swm_client_release(c);
                 return NULL;
             }
@@ -3324,7 +3428,7 @@ swm_client *swm_client_create(zend_string *uri, zval *uri_options, zval *driver_
             }
             if (kv && Z_TYPE_P(kv) != IS_NULL) {
                 if (Z_TYPE_P(kv) != IS_OBJECT || Z_OBJCE_P(kv) != swm_ce_Manager) {
-                    swm_error_set(err, SWM_ERR_ARG, 0, "Expected \"keyVaultClient\" option to be SwooleMongo\\Driver\\Manager");
+                    swm_error_set(err, SWM_ERR_ARG, 0, "Expected \"keyVaultClient\" option to be AsyncMongo\\Driver\\Manager");
                     swm_client_release(c);
                     return NULL;
                 }
@@ -3333,7 +3437,7 @@ swm_client *swm_client_create(zend_string *uri, zval *uri_options, zval *driver_
             c->crypt = swm_crypt_new(c, ae, 1, kvc, err);
             if (!c->crypt) { swm_client_release(c); return NULL; }
 #else
-            swm_error_set(err, SWM_ERR_ARG, 0, "Client-side field level encryption was not compiled in; rebuild swoole-mongo with --with-swoole-mongo-mongocrypt");
+            swm_error_set(err, SWM_ERR_ARG, 0, "Client-side field level encryption was not compiled in; rebuild async-mongo with --with-async-mongo-mongocrypt");
             swm_client_release(c);
             return NULL;
 #endif
@@ -3351,6 +3455,13 @@ swm_client *swm_client_create(zend_string *uri, zval *uri_options, zval *driver_
 void swm_client_addref(swm_client *c) { c->refcount++; }
 
 static zend_bool g_shutting_down = 0;
+
+/* Commands may be sent now (not closed, not in module shutdown) */
+zend_bool swm_client_can_io(swm_client *c)
+{
+    return !c->closed && !g_shutting_down;
+}
+
 
 void swm_client_close(swm_client *c)
 {
@@ -3484,10 +3595,18 @@ zval *swm_client_encrypted_fields_map(swm_client *c)
 }
 
 /* Called from RSHUTDOWN: streams must be closed before the resource list is torn down. */
+void swm_client_rinit(void)
+{
+    g_shutting_down = 0;
+    ZVAL_UNDEF(&g_global_subs);
+}
+
 void swm_client_close_all(void)
 {
     g_shutting_down = 1;
     for (int i = 0; i < g_nclients; i++) swm_client_close(g_clients[i]);
+    if (Z_TYPE(g_global_subs) == IS_ARRAY) zval_ptr_dtor(&g_global_subs);
+    ZVAL_UNDEF(&g_global_subs);
 }
 
 zend_string *swm_client_select(swm_client *c, zval *read_pref, zend_bool write, swm_error *err)
@@ -3567,23 +3686,27 @@ void swm_client_get_option(swm_client *c, const char *what, zval *out)
     } else ZVAL_NULL(out);
 }
 
+/* c == NULL: global subscriber */
 void swm_client_add_subscriber(swm_client *c, zval *sub)
 {
-    zval *v;
-    ZEND_HASH_FOREACH_VAL(Z_ARRVAL(c->subscribers), v) {
+    zval *v, *list;
+    if (!c && Z_TYPE(g_global_subs) != IS_ARRAY) array_init(&g_global_subs);
+    list = c ? &c->subscribers : &g_global_subs;
+    ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(list), v) {
         if (Z_OBJ_P(v) == Z_OBJ_P(sub)) return;
     } ZEND_HASH_FOREACH_END();
     Z_ADDREF_P(sub);
-    add_next_index_zval(&c->subscribers, sub);
+    add_next_index_zval(list, sub);
 }
 
 void swm_client_remove_subscriber(swm_client *c, zval *sub)
 {
     zend_ulong idx;
-    zval *v;
-    ZEND_HASH_FOREACH_NUM_KEY_VAL(Z_ARRVAL(c->subscribers), idx, v) {
+    zval *v, *list = c ? &c->subscribers : &g_global_subs;
+    if (Z_TYPE_P(list) != IS_ARRAY) return;
+    ZEND_HASH_FOREACH_NUM_KEY_VAL(Z_ARRVAL_P(list), idx, v) {
         if (Z_OBJ_P(v) == Z_OBJ_P(sub)) {
-            zend_hash_index_del(Z_ARRVAL(c->subscribers), idx);
+            zend_hash_index_del(Z_ARRVAL_P(list), idx);
             return;
         }
     } ZEND_HASH_FOREACH_END();
@@ -3634,7 +3757,7 @@ static void notify(swm_client *c, const char *method, zval *event)
 {
     zval *sub;
     zval subs;
-    ZVAL_COPY(&subs, &c->subscribers);
+    collect_subscribers(c, &subs);
     ZEND_HASH_FOREACH_VAL(Z_ARRVAL(subs), sub) {
         zval ret;
         if (Z_TYPE_P(sub) != IS_OBJECT || !instanceof_function(Z_OBJCE_P(sub), swm_ce_CommandSubscriber)) continue;
@@ -3743,6 +3866,18 @@ static void merge_read_concern(zval *final, zval *base, zval *after)
     }
 }
 
+/* Command monitoring spec: security sensitive commands are published with empty command and reply documents */
+static zend_bool sensitive_command(zend_string *name, zval *cmd)
+{
+    static const char *never[] = {"authenticate", "saslstart", "saslcontinue", "getnonce", "createuser", "updateuser",
+                                  "copydbgetnonce", "copydbsaslstart", "copydb", NULL};
+    if (!name) return 0;
+    for (int i = 0; never[i]; i++) if (strcasecmp(ZSTR_VAL(name), never[i]) == 0) return 1;
+    if ((strcasecmp(ZSTR_VAL(name), "hello") == 0 || strcasecmp(ZSTR_VAL(name), "ismaster") == 0)
+        && Z_TYPE_P(cmd) == IS_ARRAY && hfind(cmd, "speculativeAuthenticate")) return 1;
+    return 0;
+}
+
 static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opts *o, zval *reply, zend_string **raw,
                 zend_string **used_server, swm_error *err);
 
@@ -3764,23 +3899,7 @@ int swm_execute(swm_client *c, zend_string *db, zval *cmd, swm_exec_opts *o, zva
             smart_str_free(&b);
             if (rc == FAILURE) return FAILURE;
         }
-        if (seq && Z_TYPE_P(seq) == IS_ARRAY) {
-            zend_string *id;
-            zval *docs, *d;
-            ZEND_HASH_FOREACH_STR_KEY_VAL(Z_ARRVAL_P(seq), id, docs) {
-                zval list;
-                if (!id || Z_TYPE_P(docs) != IS_ARRAY) continue;
-                array_init(&list);
-                ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(docs), d) {
-                    zval item;
-                    ZVAL_DEREF(d);
-                    if (Z_TYPE_P(d) == IS_STRING) swm_new_document_raw(&item, swm_ce_Document, Z_STRVAL_P(d), Z_STRLEN_P(d));
-                    else ZVAL_COPY(&item, d);
-                    add_next_index_zval(&list, &item);
-                } ZEND_HASH_FOREACH_END();
-                zend_hash_update(Z_ARRVAL(enc), id, &list);
-            } ZEND_HASH_FOREACH_END();
-        }
+        if (seq && Z_TYPE_P(seq) == IS_ARRAY) fold_sequences(&enc, seq);
         if (swm_crypt_auto_encrypt(c->crypt, db, &enc, err) == FAILURE) { zval_ptr_dtor(&enc); return FAILURE; }
         o->sequences = NULL;
         rc = execute_inner(c, db, &enc, o, reply, raw ? raw : &own_raw, used_server, err);
@@ -3801,16 +3920,22 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
                 zend_string **used_server, swm_error *err)
 {
     swm_session_obj *sess = o->session ? swm_session_from(Z_OBJ_P(o->session)) : NULL;
-    swm_server_session implicit;
-    zend_bool have_implicit = 0, use_txn = 0, retryable, in_txn, write = o->write;
+    swm_server_session implicit, *iss = o->implicit_in; /* implicit session: own (have_implicit) or the cursor's */
+    zend_bool have_implicit = 0, use_txn = 0, retryable, in_txn, write = o->write, label_based = 0, sensitive = 0;
+    swm_error first_err;
+    zend_long ev_conn_id = 0;   /* connection the started event was published for */
+    zval ev_service_id;
+    zend_bool started_emitted = 0;
     int attempts = 0;
     int64_t txn_number = 0;
     readpref rp;
     zend_string *cmd_name = NULL;
     int64_t timeout = o->timeout_us > 0 ? o->timeout_us : c->timeout, deadline = timeout ? swm_now_us() + timeout : 0;
-    zend_bool unack = 0;
+    zend_bool unack = 0, cmd_w0 = 0;
 
     ZVAL_UNDEF(reply);
+    swm_error_init(&first_err);
+    ZVAL_UNDEF(&ev_service_id);
     if (c->closed) {
         swm_error_set(err, SWM_ERR_LOGIC, 0, "The client has been closed");
         return FAILURE;
@@ -3829,12 +3954,19 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
     }
     in_txn = sess && (sess->state == SWM_TXN_STARTING || sess->state == SWM_TXN_IN_PROGRESS);
     if (in_txn || o->txn_control) {
+        /* an explicit read preference, else the transaction's (startTransaction / defaultTransactionOptions), else
+         * the client's; reads in a transaction must be primary */
         zval *trp = in_txn ? hfind(&sess->txn_opts, "readPreference") : NULL;
+        if (in_txn && !o->txn_control) {
+            if (o->read_pref) trp = o->read_pref;
+            else if (!trp) trp = &c->read_pref;
+        }
         if (parse_read_pref(trp, &rp, err) == FAILURE) return FAILURE;
         if (in_txn && !write && rp.mode != RP_PRIMARY && !o->txn_control) {
-            /* reads in a transaction must use the transaction read preference */
+            swm_error_set(err, SWM_ERR_ARG, 0, "read preference in a transaction must be primary");
+            return FAILURE;
         }
-        if (o->txn_control) rp.mode = RP_PRIMARY;
+        if (o->txn_control || in_txn) { rp.mode = RP_PRIMARY; rp.tags = NULL; rp.max_staleness = -1; }
     } else if (write) {
         rp.mode = RP_PRIMARY; rp.tags = NULL; rp.max_staleness = -1;
     } else if (parse_read_pref(o->read_pref ? o->read_pref : &c->read_pref, &rp, err) == FAILURE) {
@@ -3842,7 +3974,7 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
     }
     retryable = o->retryable && (write ? c->retry_writes : c->retry_reads);
     if (in_txn && !o->txn_control) retryable = 0;
-    if (o->txn_control) retryable = c->retry_writes;
+    if (o->txn_control) retryable = 1; /* commit / abort are retried once whatever retryWrites says (transactions spec) */
     if (write && !in_txn && !o->txn_control && Z_TYPE_P(cmd) == IS_ARRAY) {
         zval *wcv = hfind(cmd, "writeConcern"), *wv, *jv;
         if (wcv && (wv = hfind(wcv, "w")) && Z_TYPE_P(wv) == IS_LONG && Z_LVAL_P(wv) == 0
@@ -3855,14 +3987,16 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
             retryable = 0;
         }
     }
-    if (sess && sess->snapshot && write) {
-        swm_error_set(err, SWM_ERR_ARG, 0, "Write operations are not supported in snapshot sessions");
-        return FAILURE;
+    if (Z_TYPE_P(cmd) == IS_ARRAY) {
+        zval *wcv = hfind(cmd, "writeConcern"), *wv, *jv;
+        cmd_w0 = wcv && (wv = hfind(wcv, "w")) && Z_TYPE_P(wv) == IS_LONG && Z_LVAL_P(wv) == 0
+                 && !((jv = hfind(wcv, "j")) && zend_is_true(jv));
     }
 
     if (!o->no_flush) flush_kill_queue(c);
 
     for (;;) {
+        started_emitted = 0;
         swm_server *s;
         swm_conn *conn;
         zval final;
@@ -3891,20 +4025,28 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
         }
         if (write && retryable && !o->txn_control && !use_txn) {
             swm_server_session *ss;
-            if (!sess) { swm_session_pool_acquire(c, &implicit); have_implicit = 1; ss = &implicit; }
-            else ss = &sess->ss;
+            if (!sess) {
+                if (!iss) { swm_session_pool_acquire(c, &implicit); have_implicit = 1; iss = &implicit; }
+                ss = iss;
+            } else ss = &sess->ss;
             txn_number = ++ss->txn_number;
             use_txn = 1;
+        }
+        /* sessions spec: every acknowledged command gets an implicit session when the deployment supports them */
+        if (!sess && !iss && !unack && !cmd_w0 && s->session_timeout >= 0) {
+            swm_session_pool_acquire(c, &implicit);
+            have_implicit = 1;
+            iss = &implicit;
         }
         if (copy_command(cmd, &final, err) == FAILURE) { server_release(s); goto fail; }
         if (!cmd_name) cmd_name = command_name(&final);
 
         /* session / transaction fields */
-        if ((sess || have_implicit) && s->session_timeout >= 0) {
+        if ((sess || iss) && s->session_timeout >= 0) {
             zval lsid;
-            lsid_doc(sess ? &sess->ss : &implicit, &lsid);
+            lsid_doc(sess ? &sess->ss : iss, &lsid);
             add_assoc_zval(&final, "lsid", &lsid);
-            (sess ? &sess->ss : &implicit)->last_use = swm_now_us();
+            (sess ? &sess->ss : iss)->last_use = swm_now_us();
         }
         if (sess && (in_txn || o->txn_control)) {
             zval tn;
@@ -3934,7 +4076,8 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
                 swm_new_int64(&tn, txn_number);
                 add_assoc_zval(&final, "txnNumber", &tn);
             }
-            if (sess && sess->snapshot && o->causal_read) {
+            if (sess && sess->snapshot && !zend_string_equals_literal(cmd_name, "getMore")
+                && !zend_string_equals_literal(cmd_name, "killCursors")) {
                 zval rcz;
                 array_init(&rcz);
                 add_assoc_string(&rcz, "level", "snapshot");
@@ -3968,7 +4111,7 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
                 add_assoc_zval(&final, "$readPreference", &d);
             }
         }
-        if (c->api_version && !zend_string_equals_literal(cmd_name, "getMore")) {
+        if (c->api_version) {
             add_assoc_str(&final, "apiVersion", zend_string_copy(c->api_version));
             if (c->api_strict >= 0) add_assoc_bool(&final, "apiStrict", c->api_strict);
             if (c->api_deprecation >= 0) add_assoc_bool(&final, "apiDeprecationErrors", c->api_deprecation);
@@ -3985,13 +4128,7 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
         t0 = swm_now_us();
         op_id = ++g_operation_id;
         add_assoc_str(&final, "$db", zend_string_copy(db));
-        if (zend_hash_num_elements(Z_ARRVAL(c->subscribers))) {
-            zval ev;
-            swm_new_command_event(&ev, 0, cmd_name, db, &final, s->address, 0, op_id, op_id, NULL);
-            notify(c, "commandstarted", &ev);
-            zval_ptr_dtor(&ev);
-        }
-
+        sensitive = sensitive_command(cmd_name, &final);
         {
             swm_conn *use = (swm_conn *) o->use_conn;
             if (!use && sess && sess->pinned_conn && (in_txn || o->txn_control)) use = (swm_conn *) sess->pinned_conn;
@@ -4004,6 +4141,27 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
         } else {
             conn->more_to_come_next = unack;
             conn->deadline = deadline;
+            /* command monitoring: started is published once a connection is checked out (it carries its id) */
+            if (has_subscribers(c)) {
+                started_emitted = 1;
+                ev_conn_id = conn->server_conn_id;
+                zval_ptr_dtor(&ev_service_id);
+                ZVAL_COPY(&ev_service_id, &conn->service_id);
+                zval ev;
+                zval shown;
+                /* like ext-mongodb, the event shows OP_MSG document sequences as arrays inside the command */
+                if (o->sequences && Z_TYPE_P(o->sequences) == IS_ARRAY && zend_hash_num_elements(Z_ARRVAL_P(o->sequences))) {
+                    ZVAL_ARR(&shown, zend_array_dup(Z_ARRVAL(final)));
+                    fold_sequences(&shown, o->sequences);
+                } else {
+                    ZVAL_COPY(&shown, &final);
+                }
+                if (sensitive) { zval_ptr_dtor(&shown); array_init(&shown); }
+                swm_new_command_event(&ev, 0, cmd_name, db, &shown, s->address, 0, op_id, op_id, NULL, conn->server_conn_id, &conn->service_id);
+                zval_ptr_dtor(&shown);
+                notify(c, "commandstarted", &ev);
+                zval_ptr_dtor(&ev);
+            }
             rc = conn_command(c, conn, ZSTR_VAL(db), &final, o->sequences, reply, raw, 1, err);
             if (rc == SUCCESS && !reply_ok(reply) && zv_long(hfind(reply, "code"), 0) == 391
                 && c->auth_mechanism && zend_string_equals_literal_ci(c->auth_mechanism, "MONGODB-OIDC")) {
@@ -4060,28 +4218,49 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
                 if (wce && retryable && write && attempts == 0) {
                     zend_long code = zv_long(hfind(wce, "code"), 0);
                     zval *v;
-                    if (code_in(code, retryable_codes)) wce_retry = 1;
+                    /* MongoDB 4.4+ labels retryable write errors itself: retry on the label only */
+                    if (s->max_wire < 9 && code_in(code, retryable_codes)) wce_retry = 1;
                     if (lbl && Z_TYPE_P(lbl) == IS_ARRAY) {
                         ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(lbl), v) {
                             if (Z_TYPE_P(v) == IS_STRING && !strcmp(Z_STRVAL_P(v), "RetryableWriteError")) wce_retry = 1;
                         } ZEND_HASH_FOREACH_END();
                     }
                 }
+                /* ok: 1 is a succeeded command, even with a writeConcernError that gets retried */
+                if (has_subscribers(c) && started_emitted) {
+                    zval ev;
+                    zval empty;
+                    array_init(&empty);
+                    swm_new_command_event(&ev, 1, cmd_name, db, sensitive ? &empty : reply, s->address, swm_now_us() - t0, op_id, op_id, NULL, ev_conn_id, &ev_service_id);
+                    zval_ptr_dtor(&empty);
+                    notify(c, "commandsucceeded", &ev);
+                    zval_ptr_dtor(&ev);
+                }
+                started_emitted = 0;
                 if (!wce_retry) {
-                    if (zend_hash_num_elements(Z_ARRVAL(c->subscribers))) {
-                        zval ev;
-                        swm_new_command_event(&ev, 1, cmd_name, db, reply, s->address, swm_now_us() - t0, op_id, op_id, NULL);
-                        notify(c, "commandsucceeded", &ev);
-                        zval_ptr_dtor(&ev);
-                    }
                     if (used_server) *used_server = zend_string_copy(s->address);
                     server_release(s);
+                    if (have_implicit && o->keep_implicit) {
+                        /* a cursor stays open: it keeps the session for getMore / killCursors */
+                        zval *cid = hfind(hfind(reply, "cursor"), "id");
+                        if (cid && zv_long(cid, 0) != 0) {
+                            o->implicit_out = implicit;
+                            o->implicit_kept = 1;
+                            have_implicit = 0;
+                        }
+                    }
                     if (have_implicit) swm_session_pool_release(c, &implicit);
                     if (cmd_name) zend_string_release(cmd_name);
+                    swm_error_clear(&first_err);
+                    zval_ptr_dtor(&ev_service_id);
                     return SUCCESS;
                 }
                 swm_error_set(err, SWM_ERR_SERVER, zv_long(hfind(wce, "code"), 0), "Write concern error");
                 ZVAL_COPY(&err->reply, reply);
+                if (lbl && Z_TYPE_P(lbl) == IS_ARRAY) {
+                    zval *l;
+                    ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(lbl), l) { if (Z_TYPE_P(l) == IS_STRING) swm_error_add_label(err, Z_STRVAL_P(l)); } ZEND_HASH_FOREACH_END();
+                }
                 swm_error_add_label(err, "RetryableWriteError");
             } else {
                 error_from_reply(err, reply);
@@ -4091,10 +4270,10 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
             if (raw && *raw) { zend_string_release(*raw); *raw = NULL; }
         }
 
-        if (zend_hash_num_elements(Z_ARRVAL(c->subscribers))) {
+        if (has_subscribers(c) && started_emitted) {
             zval ev;
-            swm_new_command_event(&ev, 2, cmd_name, db, Z_TYPE(err->reply) == IS_ARRAY ? &err->reply : NULL, s->address,
-                                  swm_now_us() - t0, op_id, op_id, err);
+            swm_new_command_event(&ev, 2, cmd_name, db, Z_TYPE(err->reply) == IS_ARRAY && !sensitive ? &err->reply : NULL, s->address,
+                                  swm_now_us() - t0, op_id, op_id, err, ev_conn_id, &ev_service_id);
             notify(c, "commandfailed", &ev);
             zval_ptr_dtor(&ev);
         }
@@ -4103,7 +4282,7 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
         if (network) {
             if (!c->load_balanced) server_set_unknown(c, s, err->msg ? ZSTR_VAL(err->msg) : "network error", 1);
             if (sess) sess->ss.dirty = 1;
-            if (have_implicit) implicit.dirty = 1;
+            if (iss) iss->dirty = 1;
             if (in_txn && !o->txn_control) swm_error_add_label(err, "TransientTransactionError");
             if (retryable && write) swm_error_add_label(err, "RetryableWriteError");
         } else if (!c->load_balanced && err->kind == SWM_ERR_SERVER && code_in(err->code, state_change_codes)) {
@@ -4114,13 +4293,16 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
                 && (code_in(err->code, retryable_codes) || err->code == 50 || swm_error_has_label(err, "RetryableWriteError"))))) {
             swm_error_add_label(err, "UnknownTransactionCommitResult");
         }
+        label_based = s->max_wire >= 9;
         server_release(s);
 
         if (!retryable || attempts > 0) goto fail;
         if (deadline && swm_now_us() >= deadline) goto fail;
-        if (!network && !(err->kind == SWM_ERR_SERVER
-                          && (code_in(err->code, retryable_codes) || swm_error_has_label(err, "RetryableWriteError")))) {
-            goto fail;
+        if (!network) {
+            zend_bool lbl_retry = swm_error_has_label(err, "RetryableWriteError");
+            if (err->kind != SWM_ERR_SERVER) goto fail;
+            /* writes on MongoDB 4.4+: the server decides with the RetryableWriteError label; reads: by error code */
+            if (write && label_based ? !lbl_retry : !(code_in(err->code, retryable_codes) || lbl_retry)) goto fail;
         }
         /* a retryable write against a server that adds labels itself must carry the label */
         if (write && err->kind == SWM_ERR_SERVER && !network && !code_in(err->code, retryable_codes)
@@ -4128,9 +4310,17 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
             goto fail;
         }
         attempts++;
-        swm_error_clear(err);
+        /* keep the first error: if the retry cannot even select a server, that error is the one to report */
+        swm_error_clear(&first_err);
+        first_err = *err;
+        swm_error_init(err);
     }
 fail:
+    zval_ptr_dtor(&ev_service_id);
+    if (first_err.kind != SWM_ERR_NONE) {
+        if (err->kind == SWM_ERR_SELECTION) { swm_error_clear(err); *err = first_err; }
+        else swm_error_clear(&first_err);
+    }
     if (have_implicit) swm_session_pool_release(c, &implicit);
     if (cmd_name) zend_string_release(cmd_name);
     return FAILURE;

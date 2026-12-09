@@ -1,11 +1,11 @@
 <?php
 declare(strict_types=1);
 
-namespace SwooleMongo\Exception;
+namespace AsyncMongo\Exception;
 
-use SwooleMongo\Driver\Exception\InvalidArgumentException as DriverInvalidArgumentException;
-use SwooleMongo\Driver\Exception\RuntimeException as DriverRuntimeException;
-use SwooleMongo\Driver\Exception\UnexpectedValueException as DriverUnexpectedValueException;
+use AsyncMongo\Driver\Exception\InvalidArgumentException as DriverInvalidArgumentException;
+use AsyncMongo\Driver\Exception\RuntimeException as DriverRuntimeException;
+use AsyncMongo\Driver\Exception\UnexpectedValueException as DriverUnexpectedValueException;
 
 interface Exception extends \Throwable
 {
@@ -67,7 +67,7 @@ class UnsupportedException extends RuntimeException
 
     public static function clientEncryptionNotSupported(): self
     {
-        return new self('Client-side field level encryption was not compiled in; rebuild swoole-mongo with --with-swoole-mongo-mongocrypt');
+        return new self('Client-side field level encryption was not compiled in; rebuild async-mongo with --with-async-mongo-mongocrypt');
     }
 }
 
@@ -98,17 +98,17 @@ class CreateEncryptedCollectionException extends RuntimeException
     }
 }
 
-namespace SwooleMongo;
+namespace AsyncMongo;
 
-use SwooleMongo\BSON\Document;
-use SwooleMongo\BSON\PackedArray;
-use SwooleMongo\BSON\Serializable;
-use SwooleMongo\Driver\Manager;
-use SwooleMongo\Driver\ReadPreference;
-use SwooleMongo\Driver\Server;
-use SwooleMongo\Driver\Session;
-use SwooleMongo\Driver\WriteConcern;
-use SwooleMongo\Exception\InvalidArgumentException;
+use AsyncMongo\BSON\Document;
+use AsyncMongo\BSON\PackedArray;
+use AsyncMongo\BSON\Serializable;
+use AsyncMongo\Driver\Manager;
+use AsyncMongo\Driver\ReadPreference;
+use AsyncMongo\Driver\Server;
+use AsyncMongo\Driver\Session;
+use AsyncMongo\Driver\WriteConcern;
+use AsyncMongo\Exception\InvalidArgumentException;
 
 /**
  * Helper functions of mongodb/mongodb (functions.php) exposed as static methods.
@@ -254,7 +254,8 @@ final class Functions
             return $server;
         }
         $readPreference = $options['readPreference'] ?? null;
-        if (!$readPreference instanceof ReadPreference) {
+        if (!$readPreference instanceof ReadPreference || self::isInTransaction($options)) {
+            /* a transaction runs on the primary; the driver rejects a non-primary read preference when the read runs */
             $readPreference = new ReadPreference(ReadPreference::PRIMARY);
         }
         return $manager->selectServer($readPreference);

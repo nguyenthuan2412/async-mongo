@@ -1,18 +1,18 @@
 <?php
 declare(strict_types=1);
 
-namespace SwooleMongo;
+namespace AsyncMongo;
 
-use SwooleMongo\BSON\Document;
-use SwooleMongo\BSON\Int64;
-use SwooleMongo\Driver\Command;
-use SwooleMongo\Driver\Cursor;
-use SwooleMongo\Driver\Exception\ConnectionException;
-use SwooleMongo\Driver\Exception\RuntimeException as DriverRuntimeException;
-use SwooleMongo\Driver\Exception\ServerException;
-use SwooleMongo\Driver\Manager;
-use SwooleMongo\Driver\Server;
-use SwooleMongo\Exception\ResumeTokenException;
+use AsyncMongo\BSON\Document;
+use AsyncMongo\BSON\Int64;
+use AsyncMongo\Driver\Command;
+use AsyncMongo\Driver\Cursor;
+use AsyncMongo\Driver\Exception\ConnectionException;
+use AsyncMongo\Driver\Exception\RuntimeException as DriverRuntimeException;
+use AsyncMongo\Driver\Exception\ServerException;
+use AsyncMongo\Driver\Manager;
+use AsyncMongo\Driver\Server;
+use AsyncMongo\Exception\ResumeTokenException;
 
 /**
  * Iterator over a change stream (mirrors MongoDB\ChangeStream).
@@ -40,6 +40,9 @@ class ChangeStream implements \Iterator
     private bool $returnedAny = false;
     private ?string $serverAddress = null;
     private array $typeMap;
+    private bool $firstBatchEmpty = false;
+    private ?object $operationTime = null;
+    private int $maxWireVersion = 0;
 
     /** @internal use Collection::watch(), Database::watch() or Client::watch() */
     public function __construct(
@@ -68,6 +71,8 @@ class ChangeStream implements \Iterator
             else $stage['resumeAfter'] = $this->resumeToken;
         } elseif (isset($this->options['startAtOperationTime'])) {
             $stage['startAtOperationTime'] = $this->options['startAtOperationTime'];
+        } elseif ($this->operationTime !== null) {
+            $stage['startAtOperationTime'] = $this->operationTime;
         }
         $cmd = [
             'aggregate' => $this->collectionName ?? 1,
@@ -87,16 +92,29 @@ class ChangeStream implements \Iterator
         $this->cursor = $server->executeReadCommand($this->databaseName ?? 'admin', $command, $execOptions);
         $this->cursor->setTypeMap($this->typeMap);
         $this->serverAddress = $server->getHost() . ':' . $server->getPort();
+        $this->maxWireVersion = (int) ($server->getInfo()['maxWireVersion'] ?? 0);
         $this->hasAdvanced = false;
         $this->current = null;
+        // change streams spec: an empty first batch caches its postBatchResumeToken; without any token, resume at the
+        // operationTime of the aggregate
+        $this->firstBatchEmpty = $this->cursor->bufferedCount() === 0;
+        if ($this->firstBatchEmpty && ($pbrt = $this->cursor->getPostBatchResumeToken()) !== null) {
+            $this->resumeToken = $pbrt;
+        }
+        if ($this->resumeToken === null && !isset($this->options['startAtOperationTime']) && $this->operationTime === null
+            && $this->firstBatchEmpty && $this->maxWireVersion >= 7) {
+            $this->operationTime = $this->cursor->__swmOperationTime();
+        }
     }
 
-    private static function isResumable(\Throwable $e): bool
+    /** Change streams spec: network errors, CursorNotFound, then the ResumableChangeStreamError label (4.4+) or codes */
+    private function isResumable(\Throwable $e): bool
     {
         if ($e instanceof ConnectionException) return true;
         if ($e instanceof ServerException) {
-            return $e->hasErrorLabel('ResumableChangeStreamError') || in_array($e->getCode(), self::RESUMABLE_CODES, true)
-                || $e->getCode() === self::CURSOR_NOT_FOUND;
+            if ($e->getCode() === self::CURSOR_NOT_FOUND) return true;
+            if ($this->maxWireVersion >= 9) return $e->hasErrorLabel('ResumableChangeStreamError');
+            return in_array($e->getCode(), self::RESUMABLE_CODES, true);
         }
         return false;
     }
@@ -140,9 +158,10 @@ class ChangeStream implements \Iterator
                 $step();
                 return;
             } catch (DriverRuntimeException $e) {
-                if ($attempt > 0 || !self::isResumable($e)) throw $e;
+                if ($attempt > 0 || !$this->isResumable($e)) throw $e;
                 try { $this->cursor?->kill(); } catch (\Throwable) {}
                 $this->createCursor();
+                if ($this->firstBatchEmpty) return; // the next getMore happens on the next iteration
                 $this->cursor->rewind();
                 $this->onIteration($this->returnedAny);
                 if ($this->cursor->valid()) return;
@@ -154,7 +173,7 @@ class ChangeStream implements \Iterator
     public function rewind(): void
     {
         $this->withResume(function () {
-            if ($this->hasAdvanced) return;
+            if ($this->hasAdvanced || $this->firstBatchEmpty) return; // no getMore on rewind
             $this->cursor->rewind();
             $this->onIteration(false);
         });

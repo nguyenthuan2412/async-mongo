@@ -1,0 +1,6 @@
+{
+    "description": "AMPHP v3 for the async-mongo benchmark (BENCH_RUNTIME=amp)",
+    "require": {
+        "amphp/amp": "^3"
+    }
+}

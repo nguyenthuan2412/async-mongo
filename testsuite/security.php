@@ -9,10 +9,10 @@
  */
 declare(strict_types=1);
 
-use SwooleMongo\Client;
-use SwooleMongo\BSON\Binary;
-use SwooleMongo\Driver\ClientEncryption;
-use SwooleMongo\Driver\Exception\{AuthenticationException, EncryptionException};
+use AsyncMongo\Client;
+use AsyncMongo\BSON\Binary;
+use AsyncMongo\Driver\ClientEncryption;
+use AsyncMongo\Driver\Exception\{AuthenticationException, EncryptionException};
 
 Swoole\Runtime::enableCoroutine(SWOOLE_HOOK_ALL);
 $pass = $fail = $skip = 0;
@@ -70,7 +70,7 @@ Swoole\Coroutine\run(function () {
     });
 
     if (!$hasCrypt) {
-        echo "  - client-side encryption (skipped, swoole-mongo built without libmongocrypt)\n";
+        echo "  - client-side encryption (skipped, async-mongo built without libmongocrypt)\n";
     } else {
         $kms = ['local' => ['key' => new Binary(random_bytes(96), Binary::TYPE_GENERIC)]];
         $plain = new Client($RS);

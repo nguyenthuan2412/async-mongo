@@ -4,8 +4,27 @@ set -e
 cd /src
 php-sanitize -v | head -1
 uname -m
-for t in run features leak compression security tls failover bson_corpus uri_spec fuzz_bson; do
+rt=$(php-sanitize -r 'foreach (["swoole", "openswoole", "swow"] as $e) if (extension_loaded($e)) { echo $e; exit; } echo "none";' 2>/dev/null)
+echo "coroutine runtime: $rt"
+if [ "$rt" = swoole ]; then
+  suites="run features leak compression security tls failover bson_corpus uri_spec fuzz_bson"
+else
+  suites="bson_corpus uri_spec"   # the other suites drive concurrency through Swoole
+fi
+for t in $suites; do
   [ -f "testsuite/$t.php" ] || continue
   echo "== testsuite/$t.php"
   php-sanitize "testsuite/$t.php"
+done
+# the same scenarios under every runtime available in this image
+for r in $rt amp react blocking; do
+  [ "$r" = none ] && continue
+  echo "== testsuite/runtimes.php $r"
+  case $r in amp|react) v=/opt/$r/vendor/autoload.php ;; *) v= ;; esac
+  SWM_VENDOR=$v php-sanitize testsuite/runtimes.php $r
+done
+# AMPHP and ReactPHP installed together: the Fiber in use decides the loop
+for r in amp react; do
+  echo "== testsuite/runtimes.php $r (amp + react installed)"
+  SWM_VENDOR=/opt/both/vendor/autoload.php php-sanitize testsuite/runtimes.php $r
 done

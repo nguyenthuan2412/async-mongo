@@ -1,13 +1,13 @@
-# swoole-mongo user guide
+# async-mongo user guide
 
 **English** · [Tiếng Việt](guide.vi.md) · [Back to README](../README.md)
 
-This guide walks through everyday use of swoole-mongo, from the first connection to transactions, change streams, GridFS,
-error handling and production patterns for Swoole servers. Every example uses the high level `SwooleMongo\Client` API,
+This guide walks through everyday use of async-mongo, from the first connection to transactions, change streams, GridFS,
+error handling and production patterns for Swoole, OpenSwoole, Swow, AMPHP and ReactPHP applications. Every example uses the high level `AsyncMongo\Client` API,
 which matches [mongodb/mongodb](https://www.mongodb.com/docs/php-library/current/). Code written for that library
-usually only needs its namespace changed from `MongoDB\` to `SwooleMongo\`.
+usually only needs its namespace changed from `MongoDB\` to `AsyncMongo\`.
 
-1. [Running code in coroutines](#1-running-code-in-coroutines)
+1. [Running code concurrently: coroutines and fibers](#1-running-code-concurrently-coroutines-and-fibers)
 2. [Connecting](#2-connecting)
 3. [Databases and collections](#3-databases-and-collections)
 4. [Inserting documents](#4-inserting-documents)
@@ -32,31 +32,56 @@ usually only needs its namespace changed from `MongoDB\` to `SwooleMongo\`.
 
 ---
 
-## 1. Running code in coroutines
+## 1. Running code concurrently: coroutines and fibers
 
-swoole-mongo is only non-blocking inside a Swoole coroutine with the runtime hooks enabled:
+async-mongo is non-blocking under every common PHP async runtime and detects the one in use by itself:
 
 ```php
-// CLI script: Co\run() creates a coroutine and enables SWOOLE_HOOK_ALL
-Co\run(function () {
-    $client = new SwooleMongo\Client('mongodb://localhost:27017');
-    // ...
+// Swoole (OpenSwoole: OpenSwoole\Coroutine::run, OpenSwoole\Runtime::HOOK_ALL)
+Co\run(function () {                                 // Co\run() enables SWOOLE_HOOK_ALL
+    $client = new AsyncMongo\Client('mongodb://localhost:27017');
+    go(fn () => $client->selectCollection('app', 'a')->findOne());
+    go(fn () => $client->selectCollection('app', 'b')->findOne());
 });
+// Swoole server: $server->set(['hook_flags' => SWOOLE_HOOK_ALL]);
 ```
 
 ```php
-// Swoole server: enable the hooks in the server settings
-$server->set(['hook_flags' => SWOOLE_HOOK_ALL]);
+// Swow: the stream hooks are always on and the main script is a coroutine
+Swow\Coroutine::run(fn () => $client->selectCollection('app', 'a')->findOne());
 ```
 
-Without Swoole (php-fpm, plain CLI) the same code works synchronously, like any other driver.
-If you call the driver inside a coroutine while the hooks are disabled, swoole-mongo prints a warning, because each call would block the whole worker.
-To silence it, set `swoole_mongo.warn_blocking=0`.
+```php
+// AMPHP v3 (Revolt event loop)
+[$a, $b] = Amp\Future\await([
+    Amp\async(fn () => $client->selectCollection('app', 'a')->findOne()),
+    Amp\async(fn () => $client->selectCollection('app', 'b')->findOne()),
+]);
+```
+
+```php
+// ReactPHP with react/async 4
+$promise = React\Async\async(fn () => $client->selectCollection('app', 'a')->findOne())();
+$doc = React\Async\await($promise);
+```
+
+Without a runtime (php-fpm, plain CLI) the same code works synchronously, like any other driver.
+
+Under AMPHP and ReactPHP the driver puts its sockets in non-blocking mode and waits through the event loop
+(`onReadable` / `addReadStream`), suspending only the fiber that issued the query. A call from `{main}` runs the loop
+while it waits, so other fibers keep making progress.
+
+If you call the driver inside a Swoole or OpenSwoole coroutine while the hooks are disabled, async-mongo prints a warning,
+because each call would block the whole worker. To silence it, set `async_mongo.warn_blocking=0`.
+
+To force a runtime instead of auto detection (for example when both AMPHP and ReactPHP are installed and you use
+ReactPHP), set `async_mongo.runtime` to `swoole`, `openswoole`, `swow`, `revolt`, `react` or `blocking`, in php.ini or
+with `ini_set()` before the first query.
 
 ## 2. Connecting
 
 ```php
-use SwooleMongo\Client;
+use AsyncMongo\Client;
 
 $client = new Client('mongodb://localhost:27017');                        // standalone
 $client = new Client('mongodb://h1:27017,h2:27017/?replicaSet=rs0');      // replica set
@@ -79,7 +104,7 @@ $client = new Client('mongodb://localhost', [
 ], [
     // driver options
     'typeMap'   => ['root' => 'array', 'document' => 'array', 'array' => 'array'],
-    'serverApi' => new SwooleMongo\Driver\ServerApi(SwooleMongo\Driver\ServerApi::V1),
+    'serverApi' => new AsyncMongo\Driver\ServerApi(AsyncMongo\Driver\ServerApi::V1),
 ]);
 ```
 
@@ -121,8 +146,8 @@ $db->command(['ping' => 1])->toArray();           // any database command
 `withOptions()` returns a copy with other defaults. Nothing changes on the original object:
 
 ```php
-use SwooleMongo\Driver\ReadPreference;
-use SwooleMongo\Driver\WriteConcern;
+use AsyncMongo\Driver\ReadPreference;
+use AsyncMongo\Driver\WriteConcern;
 
 $fastWrites = $items->withOptions(['writeConcern' => new WriteConcern(1)]);
 $fromReplica = $items->withOptions(['readPreference' => new ReadPreference(ReadPreference::SECONDARY_PREFERRED)]);
@@ -132,7 +157,7 @@ $fromReplica = $items->withOptions(['readPreference' => new ReadPreference(ReadP
 
 ```php
 $result = $items->insertOne(['sku' => 'A-1', 'name' => 'Pen', 'price' => 1.5, 'tags' => ['office']]);
-$id = $result->getInsertedId();                    // SwooleMongo\BSON\ObjectId, generated by the driver
+$id = $result->getInsertedId();                    // AsyncMongo\BSON\ObjectId, generated by the driver
 
 $result = $items->insertMany([
     ['sku' => 'A-2', 'name' => 'Pencil'],
@@ -180,8 +205,8 @@ foreach ($cursor as $doc) {
 **Query operators**: the usual MongoDB operators all work, for example `$eq`, `$in`, `$regex`, `$exists`, `$elemMatch`, `$text` and `$geoWithin`.
 
 ```php
-use SwooleMongo\BSON\Regex;
-use SwooleMongo\BSON\UTCDateTime;
+use AsyncMongo\BSON\Regex;
+use AsyncMongo\BSON\UTCDateTime;
 
 $items->find(['name' => new Regex('^pen', 'i')]);
 $items->find(['createdAt' => ['$gte' => new UTCDateTime(strtotime('-1 day') * 1000)]]);
@@ -224,7 +249,7 @@ $items->updateOne(
 **Read and modify in one atomic step**:
 
 ```php
-use SwooleMongo\Operation\FindOneAndUpdate;
+use AsyncMongo\Operation\FindOneAndUpdate;
 
 $counter = $db->counters->findOneAndUpdate(
     ['_id' => 'invoice'],
@@ -266,7 +291,7 @@ $result->getUpsertedIds();
 **MongoDB 8.0+**: a single bulk write can span several collections and databases:
 
 ```php
-use SwooleMongo\ClientBulkWrite;
+use AsyncMongo\ClientBulkWrite;
 
 $bulk = ClientBulkWrite::createWithCollection($db->orders, ['ordered' => true]);
 $bulk->insertOne(['_id' => 1001, 'total' => 25], $orderId);
@@ -322,13 +347,13 @@ Atlas Search indexes use `createSearchIndex()`, `listSearchIndexes()`, `updateSe
 | `int`, `float`, `bool`, `string`, `null` | int32 / int64, double, bool, string, null |
 | list `[1, 2]` | array |
 | associative array, `stdClass` | document |
-| `SwooleMongo\BSON\ObjectId` | ObjectId |
+| `AsyncMongo\BSON\ObjectId` | ObjectId |
 | `UTCDateTime` | date (milliseconds) |
 | `Decimal128` | decimal128 (exact money values) |
 | `Int64`, `Binary`, `Regex`, `Timestamp`, `Javascript`, `MinKey`, `MaxKey` | matching BSON type |
 
 ```php
-use SwooleMongo\BSON\{ObjectId, UTCDateTime, Decimal128, Binary};
+use AsyncMongo\BSON\{ObjectId, UTCDateTime, Decimal128, Binary};
 
 $id = new ObjectId();
 $id->getTimestamp();                            // creation time
@@ -341,7 +366,7 @@ $uuid = Binary::fromUuid('1b4e28ba-2fa1-11d2-883f-0016d3cca427');   // (subtype 
 **Type maps** decide what documents become when they are read:
 
 ```php
-// default for Client: SwooleMongo\Model\BSONDocument / BSONArray (ArrayObject)
+// default for Client: AsyncMongo\Model\BSONDocument / BSONArray (ArrayObject)
 $client = new Client($uri);
 
 // plain PHP arrays everywhere (the fastest option)
@@ -351,10 +376,10 @@ $client = new Client($uri, [], ['typeMap' => ['root' => 'array', 'document' => '
 $items->findOne([], ['typeMap' => ['root' => 'array']]);
 ```
 
-**Mapping to your own classes**: implement `SwooleMongo\BSON\Persistable`. The class name is stored in `__pclass`, and documents read with an empty typeMap come back as that class:
+**Mapping to your own classes**: implement `AsyncMongo\BSON\Persistable`. The class name is stored in `__pclass`, and documents read with an empty typeMap come back as that class:
 
 ```php
-class Product implements SwooleMongo\BSON\Persistable
+class Product implements AsyncMongo\BSON\Persistable
 {
     public function __construct(public string $sku = '', public float $price = 0) {}
 
@@ -375,7 +400,7 @@ $items->insertOne(new Product('P-1', 9.5));
 $product = $items->findOne(['sku' => 'P-1'], ['typeMap' => []]);     // instance of Product
 ```
 
-**JSON**: use `SwooleMongo\BSON\Document::fromPHP($doc)->toRelaxedExtendedJSON()` or `Document::fromJSON($json)`.
+**JSON**: use `AsyncMongo\BSON\Document::fromPHP($doc)->toRelaxedExtendedJSON()` or `Document::fromJSON($json)`.
 
 ## 12. Sessions and transactions
 
@@ -386,7 +411,7 @@ Transactions need a replica set or a sharded cluster.
 ```php
 $session = $client->startSession();
 
-$session->withTransaction(function (SwooleMongo\Driver\Session $session) use ($db) {
+$session->withTransaction(function (AsyncMongo\Driver\Session $session) use ($db) {
     $db->accounts->updateOne(['_id' => 'alice'], ['$inc' => ['balance' => -100]], ['session' => $session]);
     $db->accounts->updateOne(['_id' => 'bob'],   ['$inc' => ['balance' => 100]],  ['session' => $session]);
     $db->transfers->insertOne(['from' => 'alice', 'to' => 'bob', 'amount' => 100], ['session' => $session]);
@@ -474,7 +499,7 @@ $bucket->delete($fileId);
 ## 15. Read and write concerns, read preference, timeouts
 
 ```php
-use SwooleMongo\Driver\{ReadConcern, ReadPreference, WriteConcern};
+use AsyncMongo\Driver\{ReadConcern, ReadPreference, WriteConcern};
 
 // durable write: acknowledged by the majority, journaled, wait at most 5 s
 $items->insertOne($doc, ['writeConcern' => new WriteConcern(WriteConcern::MAJORITY, 5000, true)]);
@@ -500,21 +525,21 @@ $items->find($filter, ['timeoutMS' => 500]);
 
 ## 16. Error handling
 
-All exceptions implement `SwooleMongo\Driver\Exception\Exception`.
+All exceptions implement `AsyncMongo\Driver\Exception\Exception`.
 
 | Exception | When |
 |---|---|
 | `ConnectionTimeoutException` | No suitable server within `serverSelectionTimeoutMS` / `timeoutMS` |
-| `ConnectionException` | Network error while talking to the server |
+| `ConnectionException` | Network error while talking to the server (inside `insertMany` / `bulkWrite` it arrives as a `BulkWriteException`) |
 | `AuthenticationException` | Wrong credentials or mechanism |
 | `ExecutionTimeoutException` | The operation exceeded `maxTimeMS` / `timeoutMS` |
-| `BulkWriteException` | A write failed (duplicate key, validation…); details in `getWriteResult()` |
+| `BulkWriteException` | A write failed (duplicate key, validation, write concern error, or a server / network error in the middle of the batch, as in ext-mongodb); partial counts in `getWriteResult()`, server error replies in `getWriteResult()->getErrorReplies()` |
 | `CommandException` | The server rejected a command; `getResultDocument()` has the reply |
 | `InvalidArgumentException` | Invalid option or argument |
 | `EncryptionException` | Client-side encryption error |
 
 ```php
-use SwooleMongo\Driver\Exception\{BulkWriteException, ConnectionTimeoutException, ExecutionTimeoutException, RuntimeException};
+use AsyncMongo\Driver\Exception\{BulkWriteException, ConnectionTimeoutException, ExecutionTimeoutException, RuntimeException};
 
 try {
     $users->insertOne(['email' => 'ann@example.com']);
@@ -540,7 +565,7 @@ Retryable reads and writes already retry once after a network error or a primary
 
 ## 17. Running many operations at once
 
-Inside one worker, start coroutines and wait for them:
+Inside one worker, start coroutines (or fibers) and wait for them. With Swoole:
 
 ```php
 use Swoole\Coroutine\WaitGroup;
@@ -562,10 +587,14 @@ Co\run(function () use ($client) {
 });
 ```
 
+The same with AMPHP is `Amp\Future\await(array_map(fn ($n) => Amp\async(fn () => $db->selectCollection($n)->estimatedDocumentCount()), $names))`,
+and with ReactPHP `React\Async\await(React\Promise\all(...))` over `React\Async\async(...)()` calls.
+
 Tips:
 - Each concurrent operation uses its own connection, up to `maxPoolSize` per server. Extra operations wait for a free connection (`waitQueueTimeoutMS`).
 - Bound the concurrency yourself for huge fan-outs, for example with a `Swoole\Coroutine\Channel` used as a semaphore.
-- A cursor or a session belongs to the coroutine using it. Do not iterate the same cursor from two coroutines.
+- A cursor or a session belongs to the coroutine or fiber using it. Do not iterate the same cursor from two of them.
+- Under AMPHP, create the client once and share it between fibers; the same for ReactPHP.
 
 ## 18. Swoole servers and connection pools
 
@@ -576,7 +605,7 @@ $server = new Swoole\Http\Server('0.0.0.0', 9501);
 $server->set(['worker_num' => swoole_cpu_num(), 'hook_flags' => SWOOLE_HOOK_ALL]);
 
 $server->on('workerStart', function () {
-    $GLOBALS['mongo'] = new SwooleMongo\Client(getenv('MONGO_URI'), ['maxPoolSize' => 64]);
+    $GLOBALS['mongo'] = new AsyncMongo\Client(getenv('MONGO_URI'), ['maxPoolSize' => 64]);
 });
 
 $server->on('request', function ($req, $res) {
@@ -593,7 +622,7 @@ $server->start();
 **External pool libraries** (for example a framework connection pool): give each pooled client a single connection and let the pool limit concurrency:
 
 ```php
-$pool = new Swoole\ConnectionPool(fn () => new SwooleMongo\Client($uri, ['maxPoolSize' => 1]), 32);
+$pool = new Swoole\ConnectionPool(fn () => new AsyncMongo\Client($uri, ['maxPoolSize' => 1]), 32);
 $client = $pool->get();
 try {
     $client->selectCollection('app', 'users')->insertOne($doc);
@@ -633,7 +662,7 @@ Client-side field level encryption is covered in the [README](../README.md#clien
 Subscribe to command events to log slow queries or collect metrics:
 
 ```php
-use SwooleMongo\Driver\Monitoring\{CommandSubscriber, CommandStartedEvent, CommandSucceededEvent, CommandFailedEvent};
+use AsyncMongo\Driver\Monitoring\{CommandSubscriber, CommandStartedEvent, CommandSucceededEvent, CommandFailedEvent};
 
 final class SlowQueryLogger implements CommandSubscriber
 {
@@ -657,12 +686,20 @@ $client->addSubscriber(new SlowQueryLogger());
 
 `SDAMSubscriber` reports topology changes, such as a new primary, a server going down or heartbeats.
 
-## 21. The low level driver API
-
-`SwooleMongo\Driver\*` mirrors ext-mongodb, for when you need full control:
+To subscribe for every client of the request at once, as with ext-mongodb, use the global functions:
 
 ```php
-use SwooleMongo\Driver\{Manager, Query, BulkWrite, Command};
+AsyncMongo\Driver\Monitoring\addSubscriber(new SlowQueryLogger());
+// ...
+AsyncMongo\Driver\Monitoring\removeSubscriber($logger);
+```
+
+## 21. The low level driver API
+
+`AsyncMongo\Driver\*` mirrors ext-mongodb, for when you need full control:
+
+```php
+use AsyncMongo\Driver\{Manager, Query, BulkWrite, Command};
 
 $manager = new Manager('mongodb://localhost:27017');      // or $client->getManager()
 
@@ -684,9 +721,10 @@ $reply = $manager->executeCommand('admin', new Command(['serverStatus' => 1]))->
 | Symptom | Cause and fix |
 |---|---|
 | Warning: *running inside a Swoole coroutine but the runtime hook … is disabled* | Enable `SWOOLE_HOOK_ALL` (`Co\run` does it; servers need `hook_flags`). |
+| AMPHP / ReactPHP: other fibers stall during queries | Check `php --ri async_mongo`; if AMPHP and ReactPHP are both installed and the query runs outside `Amp\async()` / `React\Async\async()`, set `async_mongo.runtime` to the loop you use. |
 | `ConnectionTimeoutException: No suitable server` | The URI host or port is wrong, a firewall blocks it, or the replica set advertises host names your app cannot resolve. Try `directConnection=true` to check. |
 | `AuthenticationException` | Wrong user/password or `authSource`. Users are often defined in `admin`. Passwords with special characters must be URL-encoded. |
 | Too many connections on the server | Lower `maxPoolSize` or `worker_num`; create clients only in `workerStart`. |
 | A request hangs on `ChangeStream` | Iterate change streams in their own coroutine; set `maxAwaitTimeMS`. |
-| `Class "SwooleMongo\Client" not found` | `swoole_mongo.enable_library` is `0`, or the extension is not loaded (`php --ri swoole_mongo`). |
-| `ClientEncryption` class missing | The extension was built without libmongocrypt; rebuild with `--with-swoole-mongo-mongocrypt`. |
+| `Class "AsyncMongo\Client" not found` | `async_mongo.enable_library` is `0`, or the extension is not loaded (`php --ri async_mongo`). |
+| `ClientEncryption` class missing | The extension was built without libmongocrypt; rebuild with `--with-async-mongo-mongocrypt`. |

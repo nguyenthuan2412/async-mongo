@@ -1,19 +1,19 @@
 <?php
 /**
- * Builds the PECL package: php tools/package.php  ->  swoole-mongo-<version>.tgz
+ * Builds the PECL package: php tools/package.php  ->  async-mongo-<version>.tgz
  * (writes package.xml, embeds library/*.php into swm_library.h and runs "pecl package").
  */
 $root = dirname(__DIR__);
 chdir($root);
-preg_match('/PHP_SWOOLE_MONGO_VERSION "([^"]+)"/', file_get_contents('php_swoole_mongo.h'), $m);
+preg_match('/PHP_ASYNC_MONGO_VERSION "([^"]+)"/', file_get_contents('php_async_mongo.h'), $m);
 $version = $m[1] ?? exit("version not found\n");
 passthru(PHP_BINARY . ' tools/gen_library.php', $rc);
 if ($rc) exit($rc);
 
 $roles = [
-    'src' => ['config.m4', 'php_swoole_mongo.h', 'swm_library.h', 'swoole_mongo.c', 'swm_bson.c', 'swm_client.c', 'swm_crypt.c', 'swm_driver.c', 'swm_util.c',
+    'src' => ['config.m4', 'php_async_mongo.h', 'swm_library.h', 'async_mongo.c', 'swm_bson.c', 'swm_client.c', 'swm_crypt.c', 'swm_driver.c', 'swm_util.c', 'swm_runtime.c',
         'tools/gen_library.php', ...glob('library/*.php')],
-    'doc' => ['README.md', 'README.vi.md', 'LICENSE', 'docs/guide.md', 'docs/guide.vi.md', 'examples/http_server.php'],
+    'doc' => ['README.md', 'README.vi.md', 'CHANGELOG.md', 'LICENSE', 'docs/guide.md', 'docs/guide.vi.md', 'examples/http_server.php'],
     'test' => glob('testsuite/*.php'),
 ];
 $files = '';
@@ -24,17 +24,19 @@ foreach ($roles as $role => $list) {
     }
 }
 $date = date('Y-m-d');
+$stability = preg_match('/^(\d+)\./', $version, $mm) && (int) $mm[1] >= 1 && !preg_match('/alpha|beta|rc/i', $version) ? 'stable' : 'beta';
 $xml = <<<XML
 <?xml version="1.0" encoding="UTF-8"?>
 <package packagerversion="1.10.0" version="2.0" xmlns="http://pear.php.net/dtd/package-2.0"
          xmlns:tasks="http://pear.php.net/dtd/tasks-1.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
          xsi:schemaLocation="http://pear.php.net/dtd/tasks-1.0 http://pear.php.net/dtd/tasks-1.0.xsd http://pear.php.net/dtd/package-2.0 http://pear.php.net/dtd/package-2.0.xsd">
-  <name>swoole_mongo</name>
+  <name>async_mongo</name>
   <channel>pecl.php.net</channel>
-  <summary>Non-blocking MongoDB driver for PHP and Swoole coroutines</summary>
+  <summary>Non-blocking MongoDB driver for PHP async runtimes (Swoole, OpenSwoole, Swow, AMPHP, ReactPHP)</summary>
   <description>
-    A MongoDB driver written in C whose socket I/O yields to other Swoole coroutines.
-    API compatible with ext-mongodb + mongodb/mongodb under the SwooleMongo namespace.
+    A MongoDB driver written in C whose socket I/O yields to the running async runtime: Swoole and OpenSwoole
+    coroutines, Swow, or PHP Fibers on the Revolt event loop (AMPHP v3) and ReactPHP; plain blocking PHP otherwise.
+    API compatible with ext-mongodb + mongodb/mongodb under the AsyncMongo namespace.
     Includes SCRAM/X509/AWS/OIDC/Kerberos auth, transactions, change streams, GridFS,
     CSFLE / Queryable Encryption (libmongocrypt) and the high level library embedded in the .so.
   </description>
@@ -50,11 +52,11 @@ $xml = <<<XML
     <api>$version</api>
   </version>
   <stability>
-    <release>beta</release>
-    <api>beta</api>
+    <release>$stability</release>
+    <api>$stability</api>
   </stability>
   <license uri="https://opensource.org/licenses/MIT">MIT</license>
-  <notes>See https://github.com/nguyenthuan2412/mongo-swoole</notes>
+  <notes>See https://github.com/nguyenthuan2412/async-mongo</notes>
   <contents>
     <dir name="/">
 $files    </dir>
@@ -66,12 +68,14 @@ $files    </dir>
     </required>
     <optional>
       <extension><name>swoole</name></extension>
+      <extension><name>openswoole</name></extension>
+      <extension><name>swow</name></extension>
     </optional>
   </dependencies>
-  <providesextension>swoole_mongo</providesextension>
+  <providesextension>async_mongo</providesextension>
   <extsrcrelease>
-    <configureoption name="with-swoole-mongo-gssapi" default="auto" prompt="Enable Kerberos (GSSAPI) auth? [auto/no/DIR]"/>
-    <configureoption name="with-swoole-mongo-mongocrypt" default="auto" prompt="Enable client-side encryption with libmongocrypt? [auto/no/DIR]"/>
+    <configureoption name="with-async-mongo-gssapi" default="auto" prompt="Enable Kerberos (GSSAPI) auth? [auto/no/DIR]"/>
+    <configureoption name="with-async-mongo-mongocrypt" default="auto" prompt="Enable client-side encryption with libmongocrypt? [auto/no/DIR]"/>
   </extsrcrelease>
 </package>
 

@@ -1,30 +1,49 @@
 {
-    "name": "nguyenthuan2412/swoole-mongo",
+    "name": "nguyenthuan2412/async-mongo",
     "type": "php-ext",
-    "description": "Non-blocking MongoDB driver for PHP and Swoole coroutines (ext-mongodb + mongodb/mongodb compatible API)",
-    "keywords": ["mongodb", "swoole", "coroutine", "async", "database", "driver", "extension"],
+    "description": "Non-blocking MongoDB driver extension for PHP: Swoole, OpenSwoole, Swow, AMPHP v3 (Revolt) and ReactPHP (ext-mongodb + mongodb/mongodb compatible API)",
+    "keywords": [
+        "mongodb",
+        "async",
+        "non-blocking",
+        "coroutine",
+        "fiber",
+        "swoole",
+        "openswoole",
+        "swow",
+        "amphp",
+        "revolt",
+        "reactphp",
+        "database",
+        "driver",
+        "extension"
+    ],
     "license": "MIT",
-    "homepage": "https://github.com/nguyenthuan2412/mongo-swoole",
+    "homepage": "https://github.com/nguyenthuan2412/async-mongo",
     "require": {
         "php": ">=8.1"
     },
     "suggest": {
-        "ext-swoole": "Coroutine (non-blocking) I/O",
+        "ext-swoole": "Coroutine I/O with Swoole (Runtime::enableCoroutine)",
+        "ext-openswoole": "Coroutine I/O with OpenSwoole",
+        "ext-swow": "Coroutine I/O with Swow",
+        "amphp/amp": "Fiber I/O on the Revolt event loop (AMPHP v3)",
+        "react/async": "Fiber I/O on the ReactPHP event loop",
         "ext-intl": "SASLprep for SCRAM-SHA-256 passwords with non ASCII characters",
         "ext-zstd": "zstd wire compression"
     },
     "php-ext": {
-        "extension-name": "swoole_mongo",
+        "extension-name": "async_mongo",
         "priority": 80,
         "support-zts": false,
         "configure-options": [
             {
-                "name": "with-swoole-mongo-gssapi",
+                "name": "with-async-mongo-gssapi",
                 "description": "Kerberos (GSSAPI) authentication, needs MIT krb5 (libkrb5-dev / brew krb5). Optional value: krb5 prefix",
                 "needs-value": false
             },
             {
-                "name": "with-swoole-mongo-mongocrypt",
+                "name": "with-async-mongo-mongocrypt",
                 "description": "Client-side field level encryption / Queryable Encryption, needs libmongocrypt >= 1.8 (found with pkg-config)",
                 "needs-value": false
             }

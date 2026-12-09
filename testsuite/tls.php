@@ -7,8 +7,8 @@
  */
 declare(strict_types=1);
 
-use SwooleMongo\Client;
-use SwooleMongo\Driver\Exception\ConnectionTimeoutException;
+use AsyncMongo\Client;
+use AsyncMongo\Driver\Exception\ConnectionTimeoutException;
 
 Swoole\Runtime::enableCoroutine(SWOOLE_HOOK_ALL);
 $pass = $fail = $skip = 0;

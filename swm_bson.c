@@ -1,12 +1,12 @@
 /*
- * SwooleMongo\BSON: value classes, Document / PackedArray, encoder,
+ * AsyncMongo\BSON: value classes, Document / PackedArray, encoder,
  * typeMap aware decoder and Extended JSON.
  *
  * Compiled with -mgeneral-regs-only on arm64 (see config.m4): floating point
  * values are only ever moved as raw bits here; formatting/parsing of doubles
  * lives in swm_util.c.
  */
-#include "php_swoole_mongo.h"
+#include "php_async_mongo.h"
 #include "ext/standard/base64.h"
 #include <sys/time.h>
 #include <unistd.h>
@@ -299,7 +299,7 @@ static zend_bool oid_valid(const char *s, size_t len)
     return 1;
 }
 
-PHP_METHOD(SwooleMongo_BSON_ObjectId, __construct)
+PHP_METHOD(AsyncMongo_BSON_ObjectId, __construct)
 {
     zend_string *id = NULL;
     ZEND_PARSE_PARAMETERS_START(0, 1)
@@ -321,13 +321,13 @@ PHP_METHOD(SwooleMongo_BSON_ObjectId, __construct)
     }
 }
 
-PHP_METHOD(SwooleMongo_BSON_ObjectId, __toString)
+PHP_METHOD(AsyncMongo_BSON_ObjectId, __toString)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     RETURN_COPY(PROP(Z_OBJ_P(ZEND_THIS), 0));
 }
 
-PHP_METHOD(SwooleMongo_BSON_ObjectId, getTimestamp)
+PHP_METHOD(AsyncMongo_BSON_ObjectId, getTimestamp)
 {
     uint8_t b[4];
     zval *hex = PROP(Z_OBJ_P(ZEND_THIS), 0);
@@ -336,7 +336,7 @@ PHP_METHOD(SwooleMongo_BSON_ObjectId, getTimestamp)
     RETURN_LONG(((zend_long) b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3]);
 }
 
-PHP_METHOD(SwooleMongo_BSON_ObjectId, jsonSerialize)
+PHP_METHOD(AsyncMongo_BSON_ObjectId, jsonSerialize)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     array_init(return_value);
@@ -344,7 +344,7 @@ PHP_METHOD(SwooleMongo_BSON_ObjectId, jsonSerialize)
     add_assoc_zval(return_value, "$oid", PROP(Z_OBJ_P(ZEND_THIS), 0));
 }
 
-PHP_METHOD(SwooleMongo_BSON_ObjectId, isValid)
+PHP_METHOD(AsyncMongo_BSON_ObjectId, isValid)
 {
     zend_string *s;
     ZEND_PARSE_PARAMETERS_START(1, 1)
@@ -379,7 +379,7 @@ static void new_utcdatetime(zval *out, int64_t ms)
     prop_set_long(Z_OBJ_P(out), 0, (zend_long) ms);
 }
 
-PHP_METHOD(SwooleMongo_BSON_UTCDateTime, __construct)
+PHP_METHOD(AsyncMongo_BSON_UTCDateTime, __construct)
 {
     zval *arg = NULL;
     int64_t ms;
@@ -421,25 +421,25 @@ static void utc_to_datetime(zval *self, const char *klass, zval *return_value)
     zval_ptr_dtor(&args[1]);
 }
 
-PHP_METHOD(SwooleMongo_BSON_UTCDateTime, toDateTime)
+PHP_METHOD(AsyncMongo_BSON_UTCDateTime, toDateTime)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     utc_to_datetime(ZEND_THIS, "DateTime", return_value);
 }
 
-PHP_METHOD(SwooleMongo_BSON_UTCDateTime, toDateTimeImmutable)
+PHP_METHOD(AsyncMongo_BSON_UTCDateTime, toDateTimeImmutable)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     utc_to_datetime(ZEND_THIS, "DateTimeImmutable", return_value);
 }
 
-PHP_METHOD(SwooleMongo_BSON_UTCDateTime, __toString)
+PHP_METHOD(AsyncMongo_BSON_UTCDateTime, __toString)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     RETURN_STR(zend_long_to_str(Z_LVAL_P(PROP(Z_OBJ_P(ZEND_THIS), 0))));
 }
 
-PHP_METHOD(SwooleMongo_BSON_UTCDateTime, jsonSerialize)
+PHP_METHOD(AsyncMongo_BSON_UTCDateTime, jsonSerialize)
 {
     zval inner;
     ZEND_PARSE_PARAMETERS_NONE();
@@ -484,7 +484,7 @@ static int parse_uuid(const char *s, size_t len, uint8_t b[16])
     return hex2bin(hex, 32, b);
 }
 
-PHP_METHOD(SwooleMongo_BSON_Binary, __construct)
+PHP_METHOD(AsyncMongo_BSON_Binary, __construct)
 {
     zend_string *data;
     zend_long type = 0;
@@ -505,19 +505,19 @@ PHP_METHOD(SwooleMongo_BSON_Binary, __construct)
     prop_set_long(Z_OBJ_P(ZEND_THIS), 1, type);
 }
 
-PHP_METHOD(SwooleMongo_BSON_Binary, getData)
+PHP_METHOD(AsyncMongo_BSON_Binary, getData)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     RETURN_COPY(PROP(Z_OBJ_P(ZEND_THIS), 0));
 }
 
-PHP_METHOD(SwooleMongo_BSON_Binary, getType)
+PHP_METHOD(AsyncMongo_BSON_Binary, getType)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     RETURN_COPY(PROP(Z_OBJ_P(ZEND_THIS), 1));
 }
 
-PHP_METHOD(SwooleMongo_BSON_Binary, fromUuid)
+PHP_METHOD(AsyncMongo_BSON_Binary, fromUuid)
 {
     zend_string *s = NULL;
     uint8_t b[16];
@@ -534,7 +534,7 @@ PHP_METHOD(SwooleMongo_BSON_Binary, fromUuid)
     swm_new_binary(return_value, (char *) b, 16, 4);
 }
 
-PHP_METHOD(SwooleMongo_BSON_Binary, toUuid)
+PHP_METHOD(AsyncMongo_BSON_Binary, toUuid)
 {
     zend_string *d = Z_STR_P(PROP(Z_OBJ_P(ZEND_THIS), 0));
     char hex[33];
@@ -547,7 +547,7 @@ PHP_METHOD(SwooleMongo_BSON_Binary, toUuid)
     RETURN_STR(zend_strpprintf(0, "%.8s-%.4s-%.4s-%.4s-%.12s", hex, hex + 8, hex + 12, hex + 16, hex + 20));
 }
 
-PHP_METHOD(SwooleMongo_BSON_Binary, jsonSerialize)
+PHP_METHOD(AsyncMongo_BSON_Binary, jsonSerialize)
 {
     zval inner;
     zend_string *d = Z_STR_P(PROP(Z_OBJ_P(ZEND_THIS), 0));
@@ -580,7 +580,7 @@ static void new_regex(zval *out, const char *pat, size_t plen, const char *flags
     prop_set_str(Z_OBJ_P(out), 1, sort_flags(flags, flen));
 }
 
-PHP_METHOD(SwooleMongo_BSON_Regex, __construct)
+PHP_METHOD(AsyncMongo_BSON_Regex, __construct)
 {
     zend_string *pat, *flags = NULL;
     ZEND_PARSE_PARAMETERS_START(1, 2)
@@ -596,22 +596,22 @@ PHP_METHOD(SwooleMongo_BSON_Regex, __construct)
     prop_set_str(Z_OBJ_P(ZEND_THIS), 1, flags ? sort_flags(ZSTR_VAL(flags), ZSTR_LEN(flags)) : ZSTR_EMPTY_ALLOC());
 }
 
-PHP_METHOD(SwooleMongo_BSON_Regex, getPattern)
+PHP_METHOD(AsyncMongo_BSON_Regex, getPattern)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     RETURN_COPY(PROP(Z_OBJ_P(ZEND_THIS), 0));
 }
-PHP_METHOD(SwooleMongo_BSON_Regex, getFlags)
+PHP_METHOD(AsyncMongo_BSON_Regex, getFlags)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     RETURN_COPY(PROP(Z_OBJ_P(ZEND_THIS), 1));
 }
-PHP_METHOD(SwooleMongo_BSON_Regex, __toString)
+PHP_METHOD(AsyncMongo_BSON_Regex, __toString)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     RETURN_STR(zend_strpprintf(0, "/%s/%s", Z_STRVAL_P(PROP(Z_OBJ_P(ZEND_THIS), 0)), Z_STRVAL_P(PROP(Z_OBJ_P(ZEND_THIS), 1))));
 }
-PHP_METHOD(SwooleMongo_BSON_Regex, jsonSerialize)
+PHP_METHOD(AsyncMongo_BSON_Regex, jsonSerialize)
 {
     zval inner;
     ZEND_PARSE_PARAMETERS_NONE();
@@ -641,7 +641,7 @@ int swm_timestamp_compare(zval *a, zval *b)
     return 0;
 }
 
-PHP_METHOD(SwooleMongo_BSON_Timestamp, __construct)
+PHP_METHOD(AsyncMongo_BSON_Timestamp, __construct)
 {
     zend_long inc, ts;
     ZEND_PARSE_PARAMETERS_START(2, 2)
@@ -655,23 +655,23 @@ PHP_METHOD(SwooleMongo_BSON_Timestamp, __construct)
     prop_set_long(Z_OBJ_P(ZEND_THIS), 0, inc);
     prop_set_long(Z_OBJ_P(ZEND_THIS), 1, ts);
 }
-PHP_METHOD(SwooleMongo_BSON_Timestamp, getIncrement)
+PHP_METHOD(AsyncMongo_BSON_Timestamp, getIncrement)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     RETURN_COPY(PROP(Z_OBJ_P(ZEND_THIS), 0));
 }
-PHP_METHOD(SwooleMongo_BSON_Timestamp, getTimestamp)
+PHP_METHOD(AsyncMongo_BSON_Timestamp, getTimestamp)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     RETURN_COPY(PROP(Z_OBJ_P(ZEND_THIS), 1));
 }
-PHP_METHOD(SwooleMongo_BSON_Timestamp, __toString)
+PHP_METHOD(AsyncMongo_BSON_Timestamp, __toString)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     RETURN_STR(zend_strpprintf(0, "[" ZEND_LONG_FMT ":" ZEND_LONG_FMT "]",
         Z_LVAL_P(PROP(Z_OBJ_P(ZEND_THIS), 0)), Z_LVAL_P(PROP(Z_OBJ_P(ZEND_THIS), 1))));
 }
-PHP_METHOD(SwooleMongo_BSON_Timestamp, jsonSerialize)
+PHP_METHOD(AsyncMongo_BSON_Timestamp, jsonSerialize)
 {
     zval inner;
     ZEND_PARSE_PARAMETERS_NONE();
@@ -700,7 +700,7 @@ int64_t swm_zval_to_int64(zval *v, zend_bool *ok)
     return 0;
 }
 
-PHP_METHOD(SwooleMongo_BSON_Int64, __construct)
+PHP_METHOD(AsyncMongo_BSON_Int64, __construct)
 {
     zval *v;
     zend_long lv;
@@ -717,12 +717,12 @@ PHP_METHOD(SwooleMongo_BSON_Int64, __construct)
     }
     prop_set_long(Z_OBJ_P(ZEND_THIS), 0, lv);
 }
-PHP_METHOD(SwooleMongo_BSON_Int64, __toString)
+PHP_METHOD(AsyncMongo_BSON_Int64, __toString)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     RETURN_STR(zend_long_to_str(Z_LVAL_P(PROP(Z_OBJ_P(ZEND_THIS), 0))));
 }
-PHP_METHOD(SwooleMongo_BSON_Int64, jsonSerialize)
+PHP_METHOD(AsyncMongo_BSON_Int64, jsonSerialize)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     array_init(return_value);
@@ -887,7 +887,7 @@ static void new_decimal(zval *out, uint64_t lo, uint64_t hi)
     prop_set_str(Z_OBJ_P(out), 0, dec128_to_string(lo, hi));
 }
 
-PHP_METHOD(SwooleMongo_BSON_Decimal128, __construct)
+PHP_METHOD(AsyncMongo_BSON_Decimal128, __construct)
 {
     zend_string *s;
     uint64_t lo, hi;
@@ -900,12 +900,12 @@ PHP_METHOD(SwooleMongo_BSON_Decimal128, __construct)
     }
     prop_set_str(Z_OBJ_P(ZEND_THIS), 0, dec128_to_string(lo, hi));
 }
-PHP_METHOD(SwooleMongo_BSON_Decimal128, __toString)
+PHP_METHOD(AsyncMongo_BSON_Decimal128, __toString)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     RETURN_COPY(PROP(Z_OBJ_P(ZEND_THIS), 0));
 }
-PHP_METHOD(SwooleMongo_BSON_Decimal128, jsonSerialize)
+PHP_METHOD(AsyncMongo_BSON_Decimal128, jsonSerialize)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     array_init(return_value);
@@ -914,13 +914,13 @@ PHP_METHOD(SwooleMongo_BSON_Decimal128, jsonSerialize)
 }
 
 /* ========================================================= MinKey/MaxKey */
-PHP_METHOD(SwooleMongo_BSON_MinKey, jsonSerialize)
+PHP_METHOD(AsyncMongo_BSON_MinKey, jsonSerialize)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     array_init(return_value);
     add_assoc_long(return_value, "$minKey", 1);
 }
-PHP_METHOD(SwooleMongo_BSON_MaxKey, jsonSerialize)
+PHP_METHOD(AsyncMongo_BSON_MaxKey, jsonSerialize)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     array_init(return_value);
@@ -941,37 +941,37 @@ static void new_dbpointer(zval *out, const char *ref, size_t rlen, const uint8_t
     prop_set_str(Z_OBJ_P(out), 0, zend_string_init(ref, rlen, 0));
     prop_set_str(Z_OBJ_P(out), 1, zend_string_init(hex, 24, 0));
 }
-PHP_METHOD(SwooleMongo_BSON_Deprecated, __construct) { ZEND_PARSE_PARAMETERS_NONE(); }
-PHP_METHOD(SwooleMongo_BSON_Symbol, __toString)
+PHP_METHOD(AsyncMongo_BSON_Deprecated, __construct) { ZEND_PARSE_PARAMETERS_NONE(); }
+PHP_METHOD(AsyncMongo_BSON_Symbol, __toString)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     RETURN_COPY(PROP(Z_OBJ_P(ZEND_THIS), 0));
 }
-PHP_METHOD(SwooleMongo_BSON_Symbol, jsonSerialize)
+PHP_METHOD(AsyncMongo_BSON_Symbol, jsonSerialize)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     array_init(return_value);
     Z_TRY_ADDREF_P(PROP(Z_OBJ_P(ZEND_THIS), 0));
     add_assoc_zval(return_value, "$symbol", PROP(Z_OBJ_P(ZEND_THIS), 0));
 }
-PHP_METHOD(SwooleMongo_BSON_Undefined, __toString)
+PHP_METHOD(AsyncMongo_BSON_Undefined, __toString)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     RETURN_EMPTY_STRING();
 }
-PHP_METHOD(SwooleMongo_BSON_Undefined, jsonSerialize)
+PHP_METHOD(AsyncMongo_BSON_Undefined, jsonSerialize)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     array_init(return_value);
     add_assoc_bool(return_value, "$undefined", 1);
 }
-PHP_METHOD(SwooleMongo_BSON_DBPointer, __toString)
+PHP_METHOD(AsyncMongo_BSON_DBPointer, __toString)
 {
     zend_object *o = Z_OBJ_P(ZEND_THIS);
     ZEND_PARSE_PARAMETERS_NONE();
     RETURN_STR(zend_strpprintf(0, "[%s/%s]", Z_STRVAL_P(PROP(o, 0)), Z_STRVAL_P(PROP(o, 1))));
 }
-PHP_METHOD(SwooleMongo_BSON_DBPointer, jsonSerialize)
+PHP_METHOD(AsyncMongo_BSON_DBPointer, jsonSerialize)
 {
     zend_object *o = Z_OBJ_P(ZEND_THIS);
     zval inner, id;
@@ -988,7 +988,7 @@ PHP_METHOD(SwooleMongo_BSON_DBPointer, jsonSerialize)
 }
 
 /* ============================================================== Javascript */
-PHP_METHOD(SwooleMongo_BSON_Javascript, __construct)
+PHP_METHOD(AsyncMongo_BSON_Javascript, __construct)
 {
     zend_string *code;
     zval *scope = NULL;
@@ -1004,12 +1004,12 @@ PHP_METHOD(SwooleMongo_BSON_Javascript, __construct)
     prop_set_str(Z_OBJ_P(ZEND_THIS), 0, zend_string_copy(code));
     if (scope) prop_set_zval(Z_OBJ_P(ZEND_THIS), 1, scope);
 }
-PHP_METHOD(SwooleMongo_BSON_Javascript, getCode)
+PHP_METHOD(AsyncMongo_BSON_Javascript, getCode)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     RETURN_COPY(PROP(Z_OBJ_P(ZEND_THIS), 0));
 }
-PHP_METHOD(SwooleMongo_BSON_Javascript, getScope)
+PHP_METHOD(AsyncMongo_BSON_Javascript, getScope)
 {
     zval *scope = PROP(Z_OBJ_P(ZEND_THIS), 1);
     ZEND_PARSE_PARAMETERS_NONE();
@@ -1019,12 +1019,12 @@ PHP_METHOD(SwooleMongo_BSON_Javascript, getScope)
     }
     RETURN_COPY(scope);
 }
-PHP_METHOD(SwooleMongo_BSON_Javascript, __toString)
+PHP_METHOD(AsyncMongo_BSON_Javascript, __toString)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     RETURN_COPY(PROP(Z_OBJ_P(ZEND_THIS), 0));
 }
-PHP_METHOD(SwooleMongo_BSON_Javascript, jsonSerialize)
+PHP_METHOD(AsyncMongo_BSON_Javascript, jsonSerialize)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     array_init(return_value);
@@ -1363,7 +1363,7 @@ int swm_bson_encode(smart_str *out, zval *doc, swm_error *err)
         return SUCCESS;
     }
     if (Z_TYPE_P(doc) == IS_OBJECT && Z_OBJCE_P(doc) == swm_ce_PackedArray) {
-        swm_error_set(err, SWM_ERR_BSON, 0, "SwooleMongo\\BSON\\PackedArray cannot be serialized as a root element");
+        swm_error_set(err, SWM_ERR_BSON, 0, "AsyncMongo\\BSON\\PackedArray cannot be serialized as a root element");
         return FAILURE;
     }
     norm = normalize_value(doc, &tmp, err);
@@ -1423,7 +1423,7 @@ static int tm_entry_parse(zval *v, swm_tm_entry *e, const char *what, swm_error 
         return FAILURE;
     }
     if (!instanceof_function(ce, swm_ce_Unserializable)) {
-        swm_error_set(err, SWM_ERR_ARG, 0, "Class %s does not implement SwooleMongo\\BSON\\Unserializable", ZSTR_VAL(ce->name));
+        swm_error_set(err, SWM_ERR_ARG, 0, "Class %s does not implement AsyncMongo\\BSON\\Unserializable", ZSTR_VAL(ce->name));
         return FAILURE;
     }
     e->kind = SWM_TM_CLASS;
@@ -1484,6 +1484,7 @@ typedef struct {
     const char *seg[SWM_BSON_MAX_DEPTH + 2];
     size_t seglen[SWM_BSON_MAX_DEPTH + 2];
     int depth;
+    zend_bool keep_docs; /* embedded documents that would re-encode as BSON arrays become stdClass */
 } dctx;
 
 static swm_tm_entry *child_entry(dctx *c, zend_bool is_array)
@@ -1755,6 +1756,9 @@ static int decode_doc(dctx *ctx, const char *data, size_t avail, size_t *used, z
     }
     *used = (size_t) dl;
     if (finalize(out, entry, as_array) == FAILURE) goto fail;
+    if (ctx->keep_docs && ctx->depth > 0 && !as_array && Z_TYPE_P(out) == IS_ARRAY && zend_array_is_list(Z_ARRVAL_P(out))) {
+        convert_to_object(out);
+    }
     return SUCCESS;
 fail:
     zval_ptr_dtor(out);
@@ -1767,6 +1771,17 @@ int swm_bson_decode_one(const char *data, size_t len, size_t *used, zval *out, s
     dctx ctx;
     memset(&ctx, 0, sizeof(ctx));
     return decode_doc(&ctx, data, len, used, out, 0, NULL, err);
+}
+
+/* Decodes to PHP arrays for internal use, keeping embedded documents distinguishable from arrays on re-encoding */
+int swm_bson_decode_keep_docs(const char *data, size_t len, zval *out, swm_error *err)
+{
+    dctx ctx;
+    size_t used;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.keep_docs = 1;
+    if (decode_doc(&ctx, data, len, &used, out, 0, NULL, err) == FAILURE) return FAILURE;
+    return SUCCESS;
 }
 
 int swm_bson_decode(const char *data, size_t len, zval *out, swm_error *err)
@@ -2451,7 +2466,7 @@ static zend_string *json_to_bson(zend_string *json, swm_error *err)
 #define RAW(z) Z_STR_P(PROP(Z_OBJ_P(z), 0))
 #define THROW_ERR(err) do { if (EG(exception)) swm_error_clear(&err); else swm_error_throw(&err); RETURN_THROWS(); } while (0)
 
-PHP_METHOD(SwooleMongo_BSON_Document, fromBSON)
+PHP_METHOD(AsyncMongo_BSON_Document, fromBSON)
 {
     zend_string *data;
     zval tmp;
@@ -2466,7 +2481,7 @@ PHP_METHOD(SwooleMongo_BSON_Document, fromBSON)
     prop_set_str(Z_OBJ_P(return_value), 0, zend_string_copy(data));
 }
 
-PHP_METHOD(SwooleMongo_BSON_Document, fromJSON)
+PHP_METHOD(AsyncMongo_BSON_Document, fromJSON)
 {
     zend_string *json, *bytes;
     swm_error err;
@@ -2479,7 +2494,7 @@ PHP_METHOD(SwooleMongo_BSON_Document, fromJSON)
     prop_set_str(Z_OBJ_P(return_value), 0, bytes);
 }
 
-PHP_METHOD(SwooleMongo_BSON_Document, fromPHP)
+PHP_METHOD(AsyncMongo_BSON_Document, fromPHP)
 {
     zval *doc;
     smart_str s = {0};
@@ -2533,7 +2548,7 @@ static int raw_to_bson_values(zval *self, zend_bool is_array, zval *out, swm_err
     return decode_tm_root(ZSTR_VAL(raw), ZSTR_LEN(raw), &tm, &root, is_array, out, err);
 }
 
-PHP_METHOD(SwooleMongo_BSON_Document, toPHP)
+PHP_METHOD(AsyncMongo_BSON_Document, toPHP)
 {
     zval *tm = NULL;
     ZEND_PARSE_PARAMETERS_START(0, 1)
@@ -2564,7 +2579,7 @@ static void raw_get(zval *self, zval *key, zend_bool is_array, zend_bool throw_m
     zval_ptr_dtor(&all);
 }
 
-PHP_METHOD(SwooleMongo_BSON_Document, get)
+PHP_METHOD(AsyncMongo_BSON_Document, get)
 {
     zval *key;
     ZEND_PARSE_PARAMETERS_START(1, 1)
@@ -2573,7 +2588,7 @@ PHP_METHOD(SwooleMongo_BSON_Document, get)
     raw_get(ZEND_THIS, key, 0, 1, return_value, 0);
 }
 
-PHP_METHOD(SwooleMongo_BSON_Document, has)
+PHP_METHOD(AsyncMongo_BSON_Document, has)
 {
     zval *key;
     ZEND_PARSE_PARAMETERS_START(1, 1)
@@ -2594,7 +2609,7 @@ static void raw_iterator(zval *self, zend_bool is_array, zval *return_value)
     zval_ptr_dtor(&all);
 }
 
-PHP_METHOD(SwooleMongo_BSON_Document, getIterator)
+PHP_METHOD(AsyncMongo_BSON_Document, getIterator)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     raw_iterator(ZEND_THIS, Z_OBJCE_P(ZEND_THIS) == swm_ce_PackedArray, return_value);
@@ -2609,25 +2624,25 @@ static void raw_ejson(zval *self, zend_bool canonical, zval *return_value)
     RETURN_STR(s.s);
 }
 
-PHP_METHOD(SwooleMongo_BSON_Document, toCanonicalExtendedJSON)
+PHP_METHOD(AsyncMongo_BSON_Document, toCanonicalExtendedJSON)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     raw_ejson(ZEND_THIS, 1, return_value);
 }
 
-PHP_METHOD(SwooleMongo_BSON_Document, toRelaxedExtendedJSON)
+PHP_METHOD(AsyncMongo_BSON_Document, toRelaxedExtendedJSON)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     raw_ejson(ZEND_THIS, 0, return_value);
 }
 
-PHP_METHOD(SwooleMongo_BSON_Document, __toString)
+PHP_METHOD(AsyncMongo_BSON_Document, __toString)
 {
     ZEND_PARSE_PARAMETERS_NONE();
     RETURN_STR_COPY(RAW(ZEND_THIS));
 }
 
-PHP_METHOD(SwooleMongo_BSON_Document, offsetExists)
+PHP_METHOD(AsyncMongo_BSON_Document, offsetExists)
 {
     zval *key;
     ZEND_PARSE_PARAMETERS_START(1, 1)
@@ -2636,7 +2651,7 @@ PHP_METHOD(SwooleMongo_BSON_Document, offsetExists)
     raw_get(ZEND_THIS, key, Z_OBJCE_P(ZEND_THIS) == swm_ce_PackedArray, 0, return_value, 1);
 }
 
-PHP_METHOD(SwooleMongo_BSON_Document, offsetGet)
+PHP_METHOD(AsyncMongo_BSON_Document, offsetGet)
 {
     zval *key;
     ZEND_PARSE_PARAMETERS_START(1, 1)
@@ -2645,7 +2660,7 @@ PHP_METHOD(SwooleMongo_BSON_Document, offsetGet)
     raw_get(ZEND_THIS, key, Z_OBJCE_P(ZEND_THIS) == swm_ce_PackedArray, 1, return_value, 0);
 }
 
-PHP_METHOD(SwooleMongo_BSON_Document, offsetSet)
+PHP_METHOD(AsyncMongo_BSON_Document, offsetSet)
 {
     zval *k, *v;
     ZEND_PARSE_PARAMETERS_START(2, 2)
@@ -2655,7 +2670,7 @@ PHP_METHOD(SwooleMongo_BSON_Document, offsetSet)
     swm_throw(swm_ce_LogicException, "Cannot write to %s property", ZSTR_VAL(Z_OBJCE_P(ZEND_THIS)->name));
 }
 
-PHP_METHOD(SwooleMongo_BSON_Document, offsetUnset)
+PHP_METHOD(AsyncMongo_BSON_Document, offsetUnset)
 {
     zval *k;
     ZEND_PARSE_PARAMETERS_START(1, 1)
@@ -2664,7 +2679,7 @@ PHP_METHOD(SwooleMongo_BSON_Document, offsetUnset)
     swm_throw(swm_ce_LogicException, "Cannot unset %s property", ZSTR_VAL(Z_OBJCE_P(ZEND_THIS)->name));
 }
 
-PHP_METHOD(SwooleMongo_BSON_PackedArray, fromPHP)
+PHP_METHOD(AsyncMongo_BSON_PackedArray, fromPHP)
 {
     zval *arr;
     smart_str s = {0};
@@ -2683,7 +2698,7 @@ PHP_METHOD(SwooleMongo_BSON_PackedArray, fromPHP)
     prop_set_str(Z_OBJ_P(return_value), 0, s.s);
 }
 
-PHP_METHOD(SwooleMongo_BSON_PackedArray, toPHP)
+PHP_METHOD(AsyncMongo_BSON_PackedArray, toPHP)
 {
     zval *tm = NULL;
     ZEND_PARSE_PARAMETERS_START(0, 1)
@@ -2693,7 +2708,7 @@ PHP_METHOD(SwooleMongo_BSON_PackedArray, toPHP)
     raw_to_php(ZEND_THIS, tm, 1, return_value);
 }
 
-PHP_METHOD(SwooleMongo_BSON_PackedArray, get)
+PHP_METHOD(AsyncMongo_BSON_PackedArray, get)
 {
     zend_long i;
     zval k;
@@ -2704,7 +2719,7 @@ PHP_METHOD(SwooleMongo_BSON_PackedArray, get)
     raw_get(ZEND_THIS, &k, 1, 1, return_value, 0);
 }
 
-PHP_METHOD(SwooleMongo_BSON_PackedArray, has)
+PHP_METHOD(AsyncMongo_BSON_PackedArray, has)
 {
     zend_long i;
     zval k;
@@ -2742,7 +2757,7 @@ ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_todatetime, 0, 0, DateTime, 0)
 ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_todatetimeimm, 0, 0, DateTimeImmutable, 0)
 ZEND_END_ARG_INFO()
-ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_fromuuid, 0, 0, SwooleMongo\\BSON\\Binary, 0)
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_fromuuid, 0, 0, AsyncMongo\\BSON\\Binary, 0)
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, uuid, IS_STRING, 1, "null")
 ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_MASK_EX(arginfo_bsonserialize, 0, 0, MAY_BE_ARRAY | MAY_BE_OBJECT)
@@ -2750,10 +2765,10 @@ ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_bsonunserialize, 0, 1, IS_VOID, 0)
     ZEND_ARG_TYPE_INFO(0, data, IS_ARRAY, 0)
 ZEND_END_ARG_INFO()
-ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_doc_from, 0, 1, SwooleMongo\\BSON\\Document, 0)
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_doc_from, 0, 1, AsyncMongo\\BSON\\Document, 0)
     ZEND_ARG_INFO(0, value)
 ZEND_END_ARG_INFO()
-ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_arr_from, 0, 1, SwooleMongo\\BSON\\PackedArray, 0)
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_arr_from, 0, 1, AsyncMongo\\BSON\\PackedArray, 0)
     ZEND_ARG_TYPE_INFO(0, value, IS_ARRAY, 0)
 ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_MASK_EX(arginfo_tophp, 0, 0, MAY_BE_ARRAY | MAY_BE_OBJECT)
@@ -2781,7 +2796,7 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_offset_unset, 0, 1, IS_VOID, 0)
     ZEND_ARG_TYPE_INFO(0, offset, IS_MIXED, 0)
 ZEND_END_ARG_INFO()
 
-#define M(cls, name, ai, flags) PHP_ME(SwooleMongo_BSON_##cls, name, ai, flags)
+#define M(cls, name, ai, flags) PHP_ME(AsyncMongo_BSON_##cls, name, ai, flags)
 
 static const zend_function_entry oid_methods[] = {
     M(ObjectId, __construct, arginfo_one_opt, ZEND_ACC_PUBLIC)
@@ -2892,22 +2907,22 @@ static const zend_function_entry packed_methods[] = {
     M(PackedArray, get, arginfo_get, ZEND_ACC_PUBLIC)
     M(PackedArray, has, arginfo_has, ZEND_ACC_PUBLIC)
     M(PackedArray, toPHP, arginfo_tophp, ZEND_ACC_PUBLIC)
-    PHP_MALIAS(SwooleMongo_BSON_Document, getIterator, getIterator, arginfo_getiter, ZEND_ACC_PUBLIC)
-    PHP_MALIAS(SwooleMongo_BSON_Document, toCanonicalExtendedJSON, toCanonicalExtendedJSON, arginfo_ret_string, ZEND_ACC_PUBLIC)
-    PHP_MALIAS(SwooleMongo_BSON_Document, toRelaxedExtendedJSON, toRelaxedExtendedJSON, arginfo_ret_string, ZEND_ACC_PUBLIC)
-    PHP_MALIAS(SwooleMongo_BSON_Document, __toString, __toString, arginfo_tostring, ZEND_ACC_PUBLIC)
-    PHP_MALIAS(SwooleMongo_BSON_Document, offsetExists, offsetExists, arginfo_offset_exists, ZEND_ACC_PUBLIC)
-    PHP_MALIAS(SwooleMongo_BSON_Document, offsetGet, offsetGet, arginfo_offset_get, ZEND_ACC_PUBLIC)
-    PHP_MALIAS(SwooleMongo_BSON_Document, offsetSet, offsetSet, arginfo_offset_set, ZEND_ACC_PUBLIC)
-    PHP_MALIAS(SwooleMongo_BSON_Document, offsetUnset, offsetUnset, arginfo_offset_unset, ZEND_ACC_PUBLIC)
+    PHP_MALIAS(AsyncMongo_BSON_Document, getIterator, getIterator, arginfo_getiter, ZEND_ACC_PUBLIC)
+    PHP_MALIAS(AsyncMongo_BSON_Document, toCanonicalExtendedJSON, toCanonicalExtendedJSON, arginfo_ret_string, ZEND_ACC_PUBLIC)
+    PHP_MALIAS(AsyncMongo_BSON_Document, toRelaxedExtendedJSON, toRelaxedExtendedJSON, arginfo_ret_string, ZEND_ACC_PUBLIC)
+    PHP_MALIAS(AsyncMongo_BSON_Document, __toString, __toString, arginfo_tostring, ZEND_ACC_PUBLIC)
+    PHP_MALIAS(AsyncMongo_BSON_Document, offsetExists, offsetExists, arginfo_offset_exists, ZEND_ACC_PUBLIC)
+    PHP_MALIAS(AsyncMongo_BSON_Document, offsetGet, offsetGet, arginfo_offset_get, ZEND_ACC_PUBLIC)
+    PHP_MALIAS(AsyncMongo_BSON_Document, offsetSet, offsetSet, arginfo_offset_set, ZEND_ACC_PUBLIC)
+    PHP_MALIAS(AsyncMongo_BSON_Document, offsetUnset, offsetUnset, arginfo_offset_unset, ZEND_ACC_PUBLIC)
     PHP_FE_END
 };
 static const zend_function_entry serializable_methods[] = {
-    ZEND_ABSTRACT_ME_WITH_FLAGS(SwooleMongo_BSON_Serializable, bsonSerialize, arginfo_bsonserialize, ZEND_ACC_PUBLIC | ZEND_ACC_ABSTRACT)
+    ZEND_ABSTRACT_ME_WITH_FLAGS(AsyncMongo_BSON_Serializable, bsonSerialize, arginfo_bsonserialize, ZEND_ACC_PUBLIC | ZEND_ACC_ABSTRACT)
     PHP_FE_END
 };
 static const zend_function_entry unserializable_methods[] = {
-    ZEND_ABSTRACT_ME_WITH_FLAGS(SwooleMongo_BSON_Unserializable, bsonUnserialize, arginfo_bsonunserialize, ZEND_ACC_PUBLIC | ZEND_ACC_ABSTRACT)
+    ZEND_ABSTRACT_ME_WITH_FLAGS(AsyncMongo_BSON_Unserializable, bsonUnserialize, arginfo_bsonunserialize, ZEND_ACC_PUBLIC | ZEND_ACC_ABSTRACT)
     PHP_FE_END
 };
 
@@ -2951,33 +2966,53 @@ void swm_bson_minit(void)
 
     swm_typemap_init(&default_tm);
 
-    INIT_CLASS_ENTRY(ce, "SwooleMongo\\BSON\\Type", NULL);
+    INIT_CLASS_ENTRY(ce, "AsyncMongo\\BSON\\Type", NULL);
     swm_ce_Type = zend_register_internal_interface(&ce);
-    INIT_CLASS_ENTRY(ce, "SwooleMongo\\BSON\\Serializable", serializable_methods);
+    INIT_CLASS_ENTRY(ce, "AsyncMongo\\BSON\\Serializable", serializable_methods);
     swm_ce_Serializable = zend_register_internal_interface(&ce);
     zend_class_implements(swm_ce_Serializable, 1, swm_ce_Type);
-    INIT_CLASS_ENTRY(ce, "SwooleMongo\\BSON\\Unserializable", unserializable_methods);
+    INIT_CLASS_ENTRY(ce, "AsyncMongo\\BSON\\Unserializable", unserializable_methods);
     swm_ce_Unserializable = zend_register_internal_interface(&ce);
-    INIT_CLASS_ENTRY(ce, "SwooleMongo\\BSON\\Persistable", NULL);
+    INIT_CLASS_ENTRY(ce, "AsyncMongo\\BSON\\Persistable", NULL);
     swm_ce_Persistable = zend_register_internal_interface(&ce);
     zend_class_implements(swm_ce_Persistable, 2, swm_ce_Serializable, swm_ce_Unserializable);
 
-    swm_ce_ObjectId = reg_type("SwooleMongo\\BSON\\ObjectId", oid_methods, p_oid);
-    swm_ce_UTCDateTime = reg_type("SwooleMongo\\BSON\\UTCDateTime", utc_methods, p_ms);
-    swm_ce_Binary = reg_type("SwooleMongo\\BSON\\Binary", bin_methods, p_bin);
-    swm_ce_Regex = reg_type("SwooleMongo\\BSON\\Regex", regex_methods, p_re);
-    swm_ce_Timestamp = reg_type("SwooleMongo\\BSON\\Timestamp", ts_methods, p_ts);
-    swm_ce_Int64 = reg_type("SwooleMongo\\BSON\\Int64", int64_methods, p_i64);
-    swm_ce_Decimal128 = reg_type("SwooleMongo\\BSON\\Decimal128", dec_methods, p_dec);
-    swm_ce_MinKey = reg_type("SwooleMongo\\BSON\\MinKey", minkey_methods, NULL);
-    swm_ce_MaxKey = reg_type("SwooleMongo\\BSON\\MaxKey", maxkey_methods, NULL);
-    swm_ce_Javascript = reg_type("SwooleMongo\\BSON\\Javascript", js_methods, p_js);
-    swm_ce_Symbol = reg_type("SwooleMongo\\BSON\\Symbol", symbol_methods, p_sym);
-    swm_ce_Undefined = reg_type("SwooleMongo\\BSON\\Undefined", undefined_methods, NULL);
-    swm_ce_DBPointer = reg_type("SwooleMongo\\BSON\\DBPointer", dbpointer_methods, p_dbp);
-    swm_ce_Document = reg_raw("SwooleMongo\\BSON\\Document", document_methods);
-    swm_ce_PackedArray = reg_raw("SwooleMongo\\BSON\\PackedArray", packed_methods);
+    swm_ce_ObjectId = reg_type("AsyncMongo\\BSON\\ObjectId", oid_methods, p_oid);
+    swm_ce_UTCDateTime = reg_type("AsyncMongo\\BSON\\UTCDateTime", utc_methods, p_ms);
+    swm_ce_Binary = reg_type("AsyncMongo\\BSON\\Binary", bin_methods, p_bin);
+    swm_ce_Regex = reg_type("AsyncMongo\\BSON\\Regex", regex_methods, p_re);
+    swm_ce_Timestamp = reg_type("AsyncMongo\\BSON\\Timestamp", ts_methods, p_ts);
+    swm_ce_Int64 = reg_type("AsyncMongo\\BSON\\Int64", int64_methods, p_i64);
+    swm_ce_Decimal128 = reg_type("AsyncMongo\\BSON\\Decimal128", dec_methods, p_dec);
+    swm_ce_MinKey = reg_type("AsyncMongo\\BSON\\MinKey", minkey_methods, NULL);
+    swm_ce_MaxKey = reg_type("AsyncMongo\\BSON\\MaxKey", maxkey_methods, NULL);
+    swm_ce_Javascript = reg_type("AsyncMongo\\BSON\\Javascript", js_methods, p_js);
+    swm_ce_Symbol = reg_type("AsyncMongo\\BSON\\Symbol", symbol_methods, p_sym);
+    swm_ce_Undefined = reg_type("AsyncMongo\\BSON\\Undefined", undefined_methods, NULL);
+    swm_ce_DBPointer = reg_type("AsyncMongo\\BSON\\DBPointer", dbpointer_methods, p_dbp);
+    swm_ce_Document = reg_raw("AsyncMongo\\BSON\\Document", document_methods);
+    swm_ce_PackedArray = reg_raw("AsyncMongo\\BSON\\PackedArray", packed_methods);
 
+    {
+        /* ext-mongodb's per type interfaces (ObjectIdInterface, ...), for instanceof checks and type hints */
+        struct { const char *name; zend_class_entry **impl; } ifs[] = {
+            {"AsyncMongo\\BSON\\ObjectIdInterface", &swm_ce_ObjectId},
+            {"AsyncMongo\\BSON\\UTCDateTimeInterface", &swm_ce_UTCDateTime},
+            {"AsyncMongo\\BSON\\BinaryInterface", &swm_ce_Binary},
+            {"AsyncMongo\\BSON\\RegexInterface", &swm_ce_Regex},
+            {"AsyncMongo\\BSON\\TimestampInterface", &swm_ce_Timestamp},
+            {"AsyncMongo\\BSON\\Decimal128Interface", &swm_ce_Decimal128},
+            {"AsyncMongo\\BSON\\MinKeyInterface", &swm_ce_MinKey},
+            {"AsyncMongo\\BSON\\MaxKeyInterface", &swm_ce_MaxKey},
+            {"AsyncMongo\\BSON\\JavascriptInterface", &swm_ce_Javascript},
+        };
+        for (size_t i = 0; i < sizeof(ifs) / sizeof(ifs[0]); i++) {
+            zend_class_entry ice, *iface;
+            INIT_CLASS_ENTRY_EX(ice, ifs[i].name, strlen(ifs[i].name), NULL);
+            iface = zend_register_internal_interface(&ice);
+            zend_class_implements(*ifs[i].impl, 1, iface);
+        }
+    }
     zend_declare_class_constant_long(swm_ce_Binary, ZEND_STRL("TYPE_GENERIC"), 0);
     zend_declare_class_constant_long(swm_ce_Binary, ZEND_STRL("TYPE_FUNCTION"), 1);
     zend_declare_class_constant_long(swm_ce_Binary, ZEND_STRL("TYPE_OLD_BINARY"), 2);

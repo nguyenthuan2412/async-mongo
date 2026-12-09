@@ -1,11 +1,11 @@
 <?php
 declare(strict_types=1);
 
-namespace SwooleMongo;
+namespace AsyncMongo;
 
-use SwooleMongo\Driver\BulkWriteCommand;
-use SwooleMongo\Driver\Manager;
-use SwooleMongo\Exception\InvalidArgumentException;
+use AsyncMongo\Driver\BulkWriteCommand;
+use AsyncMongo\Driver\Manager;
+use AsyncMongo\Exception\InvalidArgumentException;
 
 /**
  * Builder for the MongoDB 8.0+ client-level bulkWrite command (mirrors MongoDB\ClientBulkWrite).

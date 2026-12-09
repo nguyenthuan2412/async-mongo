@@ -1,23 +1,23 @@
 <?php
 declare(strict_types=1);
 
-namespace SwooleMongo;
+namespace AsyncMongo;
 
-use SwooleMongo\Driver\Manager;
-use SwooleMongo\Driver\Monitoring\Subscriber;
-use SwooleMongo\Driver\ReadConcern;
-use SwooleMongo\Driver\ReadPreference;
-use SwooleMongo\Driver\Session;
-use SwooleMongo\Driver\WriteConcern;
-use SwooleMongo\Exception\InvalidArgumentException;
-use SwooleMongo\Exception\UnsupportedException;
-use SwooleMongo\Model\BSONArray;
-use SwooleMongo\Model\BSONDocument;
-use SwooleMongo\Model\DatabaseInfoIterator;
-use SwooleMongo\Operation\DropDatabase;
-use SwooleMongo\Operation\ListDatabaseNames;
-use SwooleMongo\Operation\ListDatabases;
-use SwooleMongo\Operation\Watch;
+use AsyncMongo\Driver\Manager;
+use AsyncMongo\Driver\Monitoring\Subscriber;
+use AsyncMongo\Driver\ReadConcern;
+use AsyncMongo\Driver\ReadPreference;
+use AsyncMongo\Driver\Session;
+use AsyncMongo\Driver\WriteConcern;
+use AsyncMongo\Exception\InvalidArgumentException;
+use AsyncMongo\Exception\UnsupportedException;
+use AsyncMongo\Model\BSONArray;
+use AsyncMongo\Model\BSONDocument;
+use AsyncMongo\Model\DatabaseInfoIterator;
+use AsyncMongo\Operation\DropDatabase;
+use AsyncMongo\Operation\ListDatabaseNames;
+use AsyncMongo\Operation\ListDatabases;
+use AsyncMongo\Operation\Watch;
 
 /**
  * Mirrors MongoDB\Client.
@@ -83,20 +83,21 @@ class Client
     }
 
     /** MongoDB 8.0+ client-level bulk write across namespaces. */
-    public function bulkWrite(ClientBulkWrite $bulk, array $options = []): \SwooleMongo\Driver\BulkWriteCommandResult
+    public function bulkWrite(\AsyncMongo\Driver\BulkWriteCommand|ClientBulkWrite $bulk, array $options = []): \AsyncMongo\Driver\BulkWriteCommandResult
     {
-        if ($bulk->getManager() !== $this->manager) {
+        if ($bulk instanceof ClientBulkWrite && $bulk->getManager() !== $this->manager) {
             throw new InvalidArgumentException('$bulk was not created with this client\'s manager');
         }
+        $command = $bulk instanceof ClientBulkWrite ? $bulk->bulkWriteCommand : $bulk;
         if (!isset($options['writeConcern']) && !Functions::isInTransaction($options)) $options['writeConcern'] = $this->writeConcern;
         if (isset($options['writeConcern']) && $options['writeConcern']->isDefault()) unset($options['writeConcern']);
         $server = Functions::selectServer($this->manager, $options);
-        return $server->executeBulkWriteCommand($bulk->bulkWriteCommand, array_intersect_key($options, ['session' => 1, 'writeConcern' => 1, 'timeoutMS' => 1]));
+        return $server->executeBulkWriteCommand($command, array_intersect_key($options, ['session' => 1, 'writeConcern' => 1, 'timeoutMS' => 1]));
     }
 
-    public function createClientEncryption(array $options): \SwooleMongo\Driver\ClientEncryption
+    public function createClientEncryption(array $options): \AsyncMongo\Driver\ClientEncryption
     {
-        if (!class_exists(\SwooleMongo\Driver\ClientEncryption::class, false)) {
+        if (!class_exists(\AsyncMongo\Driver\ClientEncryption::class, false)) {
             throw UnsupportedException::clientEncryptionNotSupported();
         }
         if (isset($options['keyVaultClient'])) {

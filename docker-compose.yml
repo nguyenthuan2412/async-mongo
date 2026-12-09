@@ -129,6 +129,7 @@ services:
       args:
         PHP_VERSION: ${PHP_VERSION:-8.3}
         SWOOLE_VERSION: ${SWOOLE_VERSION:-5.1.7}
+        ASYNC_RUNTIME: ${ASYNC_RUNTIME:-swoole}
         SANITIZE: ${SANITIZE:-}
     network_mode: "service:mongocryptd"
     depends_on:

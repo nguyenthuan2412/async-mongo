@@ -1,40 +1,40 @@
 <?php
 declare(strict_types=1);
 
-namespace SwooleMongo\Operation;
+namespace AsyncMongo\Operation;
 
-use SwooleMongo\BSON\Document;
-use SwooleMongo\BSON\PackedArray;
-use SwooleMongo\ChangeStream;
-use SwooleMongo\DeleteResult;
-use SwooleMongo\Driver\BulkWrite as Bulk;
-use SwooleMongo\Driver\Command;
-use SwooleMongo\Driver\CursorInterface;
-use SwooleMongo\Driver\Exception\CommandException;
-use SwooleMongo\Driver\Manager;
-use SwooleMongo\Driver\Query;
-use SwooleMongo\Driver\ReadConcern;
-use SwooleMongo\Driver\ReadPreference;
-use SwooleMongo\Driver\Server;
-use SwooleMongo\Driver\Session;
-use SwooleMongo\Driver\WriteConcern;
-use SwooleMongo\Exception\InvalidArgumentException;
-use SwooleMongo\Exception\UnexpectedValueException;
-use SwooleMongo\Exception\UnsupportedException;
-use SwooleMongo\Functions;
-use SwooleMongo\InsertManyResult;
-use SwooleMongo\InsertOneResult;
-use SwooleMongo\BulkWriteResult;
-use SwooleMongo\Model\CachingIterator;
-use SwooleMongo\Model\CallbackIterator;
-use SwooleMongo\Model\CollectionInfoCommandIterator;
-use SwooleMongo\Model\CollectionInfoIterator;
-use SwooleMongo\Model\DatabaseInfoIterator;
-use SwooleMongo\Model\DatabaseInfoLegacyIterator;
-use SwooleMongo\Model\IndexInfoIterator;
-use SwooleMongo\Model\IndexInfoIteratorIterator;
-use SwooleMongo\Model\IndexInput;
-use SwooleMongo\UpdateResult;
+use AsyncMongo\BSON\Document;
+use AsyncMongo\BSON\PackedArray;
+use AsyncMongo\ChangeStream;
+use AsyncMongo\DeleteResult;
+use AsyncMongo\Driver\BulkWrite as Bulk;
+use AsyncMongo\Driver\Command;
+use AsyncMongo\Driver\CursorInterface;
+use AsyncMongo\Driver\Exception\CommandException;
+use AsyncMongo\Driver\Manager;
+use AsyncMongo\Driver\Query;
+use AsyncMongo\Driver\ReadConcern;
+use AsyncMongo\Driver\ReadPreference;
+use AsyncMongo\Driver\Server;
+use AsyncMongo\Driver\Session;
+use AsyncMongo\Driver\WriteConcern;
+use AsyncMongo\Exception\InvalidArgumentException;
+use AsyncMongo\Exception\UnexpectedValueException;
+use AsyncMongo\Exception\UnsupportedException;
+use AsyncMongo\Functions;
+use AsyncMongo\InsertManyResult;
+use AsyncMongo\InsertOneResult;
+use AsyncMongo\BulkWriteResult;
+use AsyncMongo\Model\CachingIterator;
+use AsyncMongo\Model\CallbackIterator;
+use AsyncMongo\Model\CollectionInfoCommandIterator;
+use AsyncMongo\Model\CollectionInfoIterator;
+use AsyncMongo\Model\DatabaseInfoIterator;
+use AsyncMongo\Model\DatabaseInfoLegacyIterator;
+use AsyncMongo\Model\IndexInfoIterator;
+use AsyncMongo\Model\IndexInfoIteratorIterator;
+use AsyncMongo\Model\IndexInput;
+use AsyncMongo\UpdateResult;
 
 interface Executable
 {
@@ -482,6 +482,8 @@ final class Aggregate extends AbstractOperation implements Executable, Explainab
         self::checkType($options, 'hint', ['string', 'document']);
         self::checkType($options, 'maxAwaitTimeMS', 'int');
         $this->isWrite = Functions::isLastPipelineOperatorWrite($pipeline) && empty($options['explain']);
+        /* no documents come back from $out / $merge, and batchSize 0 could keep the pipeline from running */
+        if ($this->isWrite) unset($options['batchSize']);
         if (!$this->isWrite) unset($options['writeConcern']);
         $this->options = self::normalizeConcerns($options);
     }
@@ -492,7 +494,14 @@ final class Aggregate extends AbstractOperation implements Executable, Explainab
         if (isset($this->options['maxAwaitTimeMS'])) $cmdOptions['maxAwaitTimeMS'] = $this->options['maxAwaitTimeMS'];
         $command = new Command($this->createCommandDocument(), $cmdOptions);
         if ($this->isWrite) {
-            $cursor = $server->executeReadWriteCommand($this->databaseName, $command, $this->executeOptions(['readConcern', 'writeConcern', 'session']));
+            /* executeReadWriteCommand ignores the read preference: use the generic path when it must be forwarded
+             * ($out / $merge on a secondary, MongoDB 5.0+) */
+            $rp = $this->options['readPreference'] ?? null;
+            if ($server->isSecondary() || ($rp instanceof ReadPreference && $rp->getModeString() !== ReadPreference::PRIMARY)) {
+                $cursor = $server->executeCommand($this->databaseName, $command, $this->executeOptions(['readConcern', 'readPreference', 'writeConcern', 'session']));
+            } else {
+                $cursor = $server->executeReadWriteCommand($this->databaseName, $command, $this->executeOptions(['readConcern', 'writeConcern', 'session']));
+            }
         } else {
             $cursor = $server->executeReadCommand($this->databaseName, $command, $this->executeOptions(['readConcern', 'readPreference', 'session']));
         }
@@ -624,7 +633,7 @@ final class Distinct extends AbstractOperation implements Executable, Explainabl
     {
         $cmd = ['distinct' => $this->collectionName, 'key' => $this->fieldName];
         $filter = Functions::documentToArray($this->filter);
-        if ($filter !== []) $cmd['query'] = (object) $filter;
+        $cmd['query'] = (object) $filter;
         self::copy($this->options, $cmd, ['collation', 'comment', 'hint', 'maxTimeMS']);
         return $cmd;
     }
@@ -657,6 +666,9 @@ final class FindAndModify extends AbstractOperation implements Executable, Expla
     public function execute(Server $server): array|object|null
     {
         $cursor = $server->executeWriteCommand($this->databaseName, new Command($this->getCommandDocument()), $this->executeOptions(['session', 'writeConcern']));
+        if (isset($this->options['writeConcern']) && !$this->options['writeConcern']->isAcknowledged()) {
+            return null; /* unacknowledged: there is no result to report */
+        }
         $tm = $this->options['typeMap'] ?? null;
         if ($tm !== null) {
             $cursor->setTypeMap(Functions::createFieldPathTypeMap($tm, 'value') + ['root' => 'array']);

@@ -1,4 +1,4 @@
-| Workload | swoole-mongo ops/s | Node.js ops/s | Java ops/s | swoole-mongo p50 / p99 ms | Node.js p50 / p99 ms | Java p50 / p99 ms |
+| Workload | async-mongo ops/s | Node.js ops/s | Java ops/s | async-mongo p50 / p99 ms | Node.js p50 / p99 ms | Java p50 / p99 ms |
 |---|---:|---:|---:|---:|---:|---:|
 | insertOne (sequential) | **710** | 680 | 586 | 1.104 / 5.464 | 1.169 / 5.832 | 1.158 / 8.005 |
 | findOne by field (sequential) | **954** | 762 | 776 | 0.841 / 4.188 | 1.190 / 3.954 | 1.130 / 4.637 |
