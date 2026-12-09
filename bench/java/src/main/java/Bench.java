@@ -90,13 +90,29 @@ public class Bench {
             bench("aggregate $group", 200, lat -> { for (int k = 0; k < 200; k++) timed(lat, () -> col.aggregate(pipeline).into(new ArrayList<>())); });
 
             int CN = N * 4;
-            try (ExecutorService vt = Executors.newVirtualThreadPerTaskExecutor()) {
-                concurrent("findOne concurrent x" + CONC, CN, CONC, vt, i -> col.find(Filters.eq("i", i % N)).first());
-                concurrent("insertOne concurrent x" + CONC, CN, CONC, vt, i -> col.insertOne(doc(200000 + i)));
-            }
-            try (ExecutorService pt = Executors.newFixedThreadPool(CONC)) {
-                concurrent("findOne concurrent x" + CONC + " (platform threads)", CN, CONC, pt, i -> col.find(Filters.eq("i", i % N)).first());
-                concurrent("insertOne concurrent x" + CONC + " (platform threads)", CN, CONC, pt, i -> col.insertOne(doc(400000 + i)));
+            try (ExecutorService vt = Executors.newVirtualThreadPerTaskExecutor();
+                 ExecutorService pt = Executors.newFixedThreadPool(CONC)) {
+                // warm both executors the same way first (unmeasured, into the warm-up collection), so neither
+                // mode runs on code the JIT compiled while the other one was measured
+                MongoCollection<Document> w2 = client.getDatabase("bench").getCollection("warmup2_java");
+                // two full passes each, alternating: the JIT keeps optimizing the driver's concurrent paths well past
+                // a single pass (a single shorter pass left whichever mode ran second ~10-20% faster)
+                for (int pass = 0; pass < 2; pass++) {
+                    for (ExecutorService ex : List.of(vt, pt)) {
+                        concurrent("warm", CN, CONC, ex, i -> col.find(Filters.eq("i", i % N)).first());
+                        concurrent("warm", CN, CONC, ex, i -> w2.insertOne(doc(i)));
+                    }
+                }
+                results.removeIf(r -> "warm".equals(r.get("name")));
+                w2.drop();
+                // BENCH_JAVA_ORDER=pt runs the platform threads first (run.sh alternates it every round)
+                boolean ptFirst = "pt".equals(System.getenv("BENCH_JAVA_ORDER"));
+                for (ExecutorService ex : ptFirst ? List.of(pt, vt) : List.of(vt, pt)) {
+                    String sfx = ex == pt ? " (platform threads)" : "";
+                    int base = ex == pt ? 400000 : 200000;
+                    concurrent("findOne concurrent x" + CONC + sfx, CN, CONC, ex, i -> col.find(Filters.eq("i", i % N)).first());
+                    concurrent("insertOne concurrent x" + CONC + sfx, CN, CONC, ex, i -> col.insertOne(doc(base + i)));
+                }
             }
         }
         StringBuilder sb = new StringBuilder("[");

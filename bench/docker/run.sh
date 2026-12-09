@@ -1,17 +1,21 @@
 #!/bin/sh
 # Benchmarks async-mongo under every PHP runtime (Swoole, OpenSwoole, Swow, AMPHP, ReactPHP, blocking) plus the
 # official Node.js and Java drivers, all in Linux containers on one Docker network against one MongoDB container.
-#   ROUNDS=3 bench/docker/run.sh            -> bench/docker/results/<driver>.json + table on stdout
-# Every container gets a memory limit, so the benchmark cannot starve other containers on the machine.
+#   ROUNDS=5 bench/docker/run.sh            -> bench/docker/results/<driver>.json + tables on stdout
+# Every container gets a memory limit and fixed CPUs: MongoDB on MONGO_CPUS, every client on the same CLIENT_CPUS, so
+# no driver gets more cores than another and the clients never compete with the server for a core.
+# After each run the document count is checked, so a driver that skipped work cannot produce a number.
 set -e
 cd "$(dirname "$0")"
-ROUNDS=${ROUNDS:-3}
+ROUNDS=${ROUNDS:-5}
+MONGO_CPUS=${MONGO_CPUS:-0-3}
+CLIENT_CPUS=${CLIENT_CPUS:-4-5}
 OUT=${OUT:-results}
 NET=amb-net
 MONGO=amb-mongo
 DRIVERS=${DRIVERS:-"swoole openswoole swow amp react blocking node java"}
 URI="mongodb://$MONGO:27017/?replicaSet=rb"
-ENVS="-e BENCH_URI=$URI -e BENCH_N=${BENCH_N:-5000} -e BENCH_CONC=${BENCH_CONC:-100} -e BENCH_WARMUP=${BENCH_WARMUP:-2000}"
+ENVS="-e BENCH_URI=$URI -e BENCH_N=${BENCH_N:-5000} -e BENCH_CONC=${BENCH_CONC:-100} -e BENCH_WARMUP=${BENCH_WARMUP:-10000}"
 mkdir -p "$OUT"
 
 docker build -q -t amb-php -f php.Dockerfile ../.. > /dev/null
@@ -20,12 +24,13 @@ docker build -q -t amb-java -f java.Dockerfile ../java > /dev/null
 
 docker network inspect $NET > /dev/null 2>&1 || docker network create $NET > /dev/null
 if ! docker inspect $MONGO > /dev/null 2>&1; then
-  docker run -d --name $MONGO --network $NET --memory 1g ${MONGO_IMAGE:-mongo:7} \
+  docker run -d --name $MONGO --network $NET --memory 1g --cpuset-cpus $MONGO_CPUS ${MONGO_IMAGE:-mongo:7} \
     mongod --replSet rb --bind_ip_all --wiredTigerCacheSizeGB 0.25 > /dev/null
   until docker exec $MONGO mongosh --quiet --eval "try { quit(rs.status().myState === 1 ? 0 : 1) } catch (e) { rs.initiate({_id:'rb',members:[{_id:0,host:'$MONGO:27017'}]}); quit(1) }" > /dev/null 2>&1; do sleep 1; done
 fi
 
-PHP_RUN="docker run --rm --network $NET --memory 768m $ENVS"
+CLIENT="docker run --rm --network $NET --cpuset-cpus $CLIENT_CPUS $ENVS"
+PHP_RUN="$CLIENT --memory 768m"
 JIT="-d opcache.enable_cli=1 -d opcache.jit=tracing -d opcache.jit_buffer_size=128M"
 run_one() {
   # flush the previous driver's writes and let the server go idle
@@ -37,10 +42,20 @@ run_one() {
     amp)        $PHP_RUN -e BENCH_RUNTIME=amp -e BENCH_VENDOR=/opt/fiber/vendor/autoload.php amb-php php $JIT -d async_mongo.runtime=revolt bench.php ;;
     react)      $PHP_RUN -e BENCH_RUNTIME=react -e BENCH_VENDOR=/opt/fiber/vendor/autoload.php amb-php php $JIT -d async_mongo.runtime=react bench.php ;;
     blocking)   $PHP_RUN -e BENCH_RUNTIME=blocking amb-php php $JIT -d async_mongo.runtime=blocking bench.php ;;
-    node)       docker run --rm --network $NET --memory 768m $ENVS amb-node ;;
-    java)       docker run --rm --network $NET --memory 1200m $ENVS amb-java \
+    node)       $CLIENT --memory 768m amb-node ;;
+    java)       $CLIENT --memory 1200m -e BENCH_JAVA_ORDER=$([ $(( $2 % 2 )) = 0 ] && echo pt || echo vt) amb-java -XX:UseSVE=0 \
                   -Xms768m -Xmx768m -XX:+UseParallelGC -XX:+AlwaysPreTouch -cp "bench-java-1.jar:lib/*" Bench ;;
   esac > "$OUT/$1.$2.json"
+  verify "$1"
+}
+# every run must leave exactly the documents its workload writes (sequential 5000 + insertMany 20 x 1000 + concurrent 4 x N;
+# Java runs the concurrent insert twice: virtual and platform threads)
+verify() {
+  n=${BENCH_N:-5000}
+  case $1 in node) c=node ;; java) c=java ;; *) c=php ;; esac
+  want=$(( n + 20000 + 4 * n )); [ "$1" = java ] && want=$(( want + 4 * n ))
+  got=$(docker exec $MONGO mongosh --quiet --eval "db.getSiblingDB('bench').$c.countDocuments()")
+  [ "$got" = "$want" ] || { echo "$1: $got documents in bench.$c, expected $want" >&2; exit 1; }
 }
 
 for r in $(seq 1 "$ROUNDS"); do
@@ -53,5 +68,6 @@ done
 for d in $DRIVERS; do
   php ../median.php "$OUT/$d.json" "$OUT"/$d.[0-9]*.json
 done
+php report.php "$OUT" $DRIVERS
 php ../compare.php "Swoole=$OUT/swoole.json" "OpenSwoole=$OUT/openswoole.json" "Swow=$OUT/swow.json" "AMPHP=$OUT/amp.json" \
   "ReactPHP=$OUT/react.json" "blocking=$OUT/blocking.json" "Node.js=$OUT/node.json" "Java=$OUT/java.json"
