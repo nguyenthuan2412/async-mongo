@@ -26,11 +26,18 @@ echo json_encode(['you' => run($uri, $opts), 'pid' => getmypid()]);
 PHP);
 
 $port = 20000 + getmypid() % 20000;
-$ini = php_ini_loaded_file();
 $cmd = [PHP_BINARY];
 foreach (explode(' ', getenv('SWM_PHP_ARGS') ?: '') as $a) if ($a !== '') $cmd[] = $a;
-// the same extension as this process: pass on -d extension=... when it was not loaded from php.ini
-if (!$ini || !str_contains((string) file_get_contents($ini), 'async_mongo')) {
+// the same extension as this process: add -d extension=... only when a plain child would not load it already
+// (loading it twice aborts under ASan, and warns otherwise)
+// (no shell in between: under ASan the preloaded runtime makes /bin/sh crash)
+$probe = $cmd;
+array_push($probe, '-r', 'echo extension_loaded("async_mongo") ? 1 : 0;');
+$pp = proc_open($probe, [1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'w']], $ppipes);
+$loaded = trim((string) stream_get_contents($ppipes[1])) === '1';
+fclose($ppipes[1]);
+proc_close($pp);
+if (!$loaded) {
     foreach (glob(dirname(__DIR__) . '/modules/async_mongo.so') ?: [] as $so) { $cmd[] = '-d'; $cmd[] = "extension=$so"; }
 }
 array_push($cmd, '-S', "127.0.0.1:$port", '-t', $dir);
@@ -126,7 +133,8 @@ check('Swoole: a client used before Coroutine\run() runs concurrently inside it'
 proc_terminate($proc);
 proc_close($proc);
 $log = (string) @file_get_contents("$dir/server.log");
-if (preg_match('/(Fatal|Warning|Segmentation)[^\n]*/', $log, $m)) { $fail++; echo "  ✗ server log: {$m[0]}\n"; }
+if (preg_match('/(Fatal|Warning|Segmentation|Sanitizer)[^\n]*/', $log, $m)) { $fail++; echo "  ✗ server log: {$m[0]}\n"; }
+if ($fail) echo "--- php -S log ---\n", substr($log, -6000), "\n";
 array_map('unlink', glob("$dir/*"));
 @rmdir($dir);
 echo "\n$pass passed, $fail failed\n";
