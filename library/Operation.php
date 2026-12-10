@@ -905,7 +905,8 @@ final class ListSearchIndexes extends AbstractOperation implements Executable
 
     public function execute(Server $server): \Iterator
     {
-        return $this->aggregate->execute($server);
+        // as mongo-php-library: a CachingIterator, which can be iterated more than once and counted
+        return new CachingIterator($this->aggregate->execute($server));
     }
 }
 

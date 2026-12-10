@@ -135,7 +135,9 @@ total time spent retrying is still what you want.
   - the `tlsOptions` of `autoEncryption` and `ClientEncryption` (and each provider's entry) may be objects;
   - the library passes command documents (filters, updates, sorts, projections, ...) to the driver as they are, so
     `Int64` values in them keep their type. They were converted to arrays first, which turned a 32-bit-sized `Int64`
-    into an `int` and broke Queryable Encryption range queries on `long` fields.
+    into an `int` and broke Queryable Encryption range queries on `long` fields;
+  - `Collection::listSearchIndexes()` returns a `CachingIterator` (countable, can be iterated more than once), as in
+    mongo-php-library.
 - End of a request (PHP-FPM, Apache, `php -S`): cursors still open are killed and transactions in progress are
   aborted before the connections are kept for the next request, also after a fatal error, `exit()` or an uncaught
   exception. They used to stay open on the server: cursors until the server's 10 minute timeout, and transactions,
@@ -308,7 +310,7 @@ total time spent retrying is still what you want.
   failures of fail point tests in CI.
 - The test containers whose image runs an init step (`mongo-auth`, `krb-mongo`) restart when that step fails to stop
   its temporary `mongod`, a sporadic failure of the official image that aborted whole CI jobs.
-- The unified spec tests also run against MongoDB 4.4, 5.0, 6.0 and 7.0 (a replica set, under Swoole). The test
+- The unified spec tests also run against MongoDB 4.4, 5.0, 6.0, 7.0 and 9.0 (a replica set, under Swoole). The test
   servers' health checks work with the legacy `mongo` shell of the 4.4 image.
 - CI also runs on Linux arm64 (Swoole and Swow), Swow on PHP 8.1, 8.3, 8.4 and 8.5, and OpenSwoole on PHP 8.2, 8.3 and 8.4
   (OpenSwoole 22.1 on PHP 8.2, the current release needs PHP 8.3). A weekly workflow soaks every runtime for an hour.
@@ -325,6 +327,9 @@ total time spent retrying is still what you want.
   that checks the SigV4 signature (URI, environment, ECS, EC2 IMDSv2 and web identity credentials, and their cache),
   and MONGODB-OIDC with a mock identity provider (callback, token cache, reauthentication, `ENVIRONMENT` test, k8s,
   azure, gcp), in blocking mode and inside Swoole (`docker/eauth`, a CI job).
+- `testsuite/search.php`: Atlas Search and Vector Search against `mongodb/mongodb-atlas-local` (search index
+  management, `$search`, `$searchMeta`, `$vectorSearch`, from Swoole coroutines too), with mongo-php-library's search
+  index prose tests, in CI.
 - Not run: `rediscover-quickly-after-step-down` expects the streaming server monitoring protocol, which this driver does
   not implement (see Limitations in the README).
 

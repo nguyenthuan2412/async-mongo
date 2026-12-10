@@ -167,6 +167,7 @@ services:
         SWOOLE_VERSION: ${SWOOLE_VERSION:-5.1.7}
         ASYNC_RUNTIME: ${ASYNC_RUNTIME:-swoole}
         SANITIZE: ${SANITIZE:-}
+        CRYPT_SHARED_VERSION: ${CRYPT_SHARED_VERSION:-8.2.2}
     network_mode: "service:mongocryptd"
     depends_on:
       mongo-rs: { condition: service_healthy }
@@ -290,6 +291,28 @@ services:
     environment:
       SWM_EAUTH_HOST: eauth-mongod:27017
     command: ["php", "-d", "openssl.cafile=/eauth-certs/ca.pem", "testsuite/enterprise_auth.php"]
+
+  # Atlas Search and Vector Search: mongodb-atlas-local runs mongod with mongot (no Atlas account needed), a one-node
+  # replica set whose member is atlas:27017. docker compose --profile atlas run --rm atlas-tests
+  atlas:
+    image: ${ATLAS_IMAGE:-mongodb/mongodb-atlas-local:latest}
+    hostname: atlas
+    profiles: [atlas]
+  atlas-tests:
+    build:
+      context: .
+      args:
+        PHP_VERSION: ${PHP_VERSION:-8.3}
+        SWOOLE_VERSION: ${SWOOLE_VERSION:-5.1.7}
+        ASYNC_RUNTIME: ${ASYNC_RUNTIME:-swoole}
+    profiles: [atlas]
+    depends_on:
+      atlas: { condition: service_healthy }
+    environment:
+      SWM_ATLAS_URI: mongodb://atlas:27017/?directConnection=true
+      MONGODB_URI: mongodb://atlas:27017/?directConnection=true
+      SWM_UNIFIED_TEST: tests/SpecTests/SearchIndexSpecTest.php
+    command: ["sh", "-c", "php testsuite/search.php && sh tools/run-unified.sh"]
 
 volumes:
   eauth-certs:

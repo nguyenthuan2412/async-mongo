@@ -100,7 +100,7 @@ jobs:
         run: docker compose down -v
 
   unified-versions:
-    # the same unified tests against the older servers still supported (the tests' runOnRequirements pick what each
+    # the same unified tests against the older servers still supported, and the newest (9.0) (the tests' runOnRequirements pick what each
     # version can run), on the three-node replica set under Swoole. mongos 4.4 has no load balancer port, so the
     # sharded and load-balanced topologies run on MongoDB 8 only (above)
     name: Official unified spec tests · MongoDB ${{ matrix.mongo }} · replicaset · swoole
@@ -109,12 +109,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mongo: ['4.4', '5.0', '6.0', '7.0']
+        mongo: ['4.4', '5.0', '6.0', '7.0', '9.0']
+        include:
+          # the Queryable Encryption text search tests need the crypt_shared of the server's version
+          - { mongo: '9.0', crypt_shared: '9.0.9' }
     env:
       PHP_VERSION: '8.3'
       SWOOLE_VERSION: '6.2.7'
       ASYNC_RUNTIME: swoole
       MONGO_IMAGE: mongo:${{ matrix.mongo }}
+      CRYPT_SHARED_VERSION: ${{ matrix.crypt_shared || '8.2.2' }}
     steps:
       - uses: actions/checkout@v4
       - name: Start MongoDB ${{ matrix.mongo }} (replicaset)
@@ -198,6 +202,27 @@ jobs:
       - name: Tear down
         if: always()
         run: docker compose --profile eauth down -v
+
+  atlas-search:
+    # mongodb-atlas-local (mongod and mongot, no Atlas account): search index management, $search, $searchMeta and
+    # $vectorSearch (testsuite/search.php) and mongo-php-library's search index prose tests
+    name: Atlas Search and Vector Search · mongodb-atlas-local
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PHP_VERSION: '8.3'
+      SWOOLE_VERSION: '6.2.7'
+      ASYNC_RUNTIME: swoole
+    steps:
+      - uses: actions/checkout@v4
+      - name: testsuite/search.php and SearchIndexSpecTest
+        run: docker compose --profile atlas run --rm atlas-tests
+      - name: Logs on failure
+        if: failure()
+        run: docker compose --profile atlas logs --tail=200 atlas
+      - name: Tear down
+        if: always()
+        run: docker compose --profile atlas down -v
 
   srv:
     # mongodb+srv (testsuite/srv.php): the seedlist discovery spec tests against the public records under
