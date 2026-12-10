@@ -176,10 +176,16 @@ $rt->main(function () use ($rt, $uri, $seconds, $tasks, $maxPool, $name) {
         printf("  memory trend over the run: %+.1f KB\n", $trend / 1024);
         if ($trend > 1048576) $fail[] = sprintf('memory keeps growing: %+.1f MB between the start and the end of the run', $trend / 1048576);
     }
-    // the pool may still grow after the warm-up (up to maxPoolSize): its new connections are not a leak
-    $poolGrowth = max(0, $poolEnd - $first[3]);
-    if (getenv("SWM_SOAK_DEBUG")) printf("  pool at warm-up %d, at the end %d, fds at warm-up %d, at the end %d\n", $first[3], $poolEnd, $first[2], $fdEnd);
-    if ($fdGrowth - $poolGrowth > 2) $fail[] = "$fdGrowth more open descriptors than after the warm-up (the pool grew by $poolGrowth)";
+    // descriptors other than the pool's connections (monitors, the runtime's own): at the end, with nothing in flight,
+    // against the warm-up level. A single sample can catch a connection the pool still counts while its socket is
+    // being closed (an operation over its timeoutMS) or opened, so the warm-up level is the highest of three samples.
+    // The pool itself may grow after the warm-up (up to maxPoolSize): its new connections are not a leak.
+    $other = fn (array $smp) => $smp[2] - $smp[3];
+    $base = $warmSamples ? max(array_map($other, array_slice($warmSamples, 0, 3))) : $other($first);
+    $leaked = ($fdEnd - $poolEnd) - $base;
+    if (getenv('SWM_SOAK_DEBUG')) printf("  pool at warm-up %d, at the end %d, fds at warm-up %d, at the end %d, other descriptors %d -> %d\n",
+        $first[3], $poolEnd, $first[2], $fdEnd, $base, $fdEnd - $poolEnd);
+    if ($leaked > 2) $fail[] = "$leaked more open descriptors (besides the pool's connections) than after the warm-up";
     if ($cursorsAfter > $cursorsBefore) $fail[] = ($cursorsAfter - $cursorsBefore) . ' cursors left open on the server';
     $coll->drop();
     $client->getManager()->close();

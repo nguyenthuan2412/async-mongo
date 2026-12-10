@@ -342,6 +342,11 @@ run(function () use ($RS, $AUTH) {
     });
     check('non-blocking: 20 x 200ms server sleeps run in parallel', function () use ($db) {
         $c = $db->selectCollection('conc');
+        // one query alone first: what the server takes for it (MongoDB 9.0 starts its JavaScript engine more slowly,
+        // a 200 ms sleep takes about 600 ms there)
+        $t = microtime(true);
+        $c->findOne(['$where' => 'sleep(200) || true']);
+        $serial = 20 * (microtime(true) - $t);
         $t = microtime(true);
         $wg = new Swoole\Coroutine\WaitGroup();
         for ($i = 0; $i < 20; $i++) {
@@ -350,8 +355,9 @@ run(function () use ($RS, $AUTH) {
         }
         $wg->wait();
         $elapsed = microtime(true) - $t;
-        if ($elapsed > 1.5) throw new \RuntimeException("took {$elapsed}s");
-        printf("    (%.2fs for 4s of serial work)\n", $elapsed);
+        // the server runs a few JavaScript queries at a time (about one per core): far below the serial time, not 1/20
+        if ($elapsed > 0.4 * $serial) throw new \RuntimeException(sprintf('took %.2fs, %.2fs serially', $elapsed, $serial));
+        printf("    (%.2fs for %.1fs of serial work)\n", $elapsed, $serial);
     });
     check('fresh client hit by 50 coroutines at once', function () use ($RS) {
         $coll = (new Client($RS))->selectCollection('swm_test', 'conc');
