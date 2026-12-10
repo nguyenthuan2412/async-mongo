@@ -126,6 +126,14 @@ total time spent retrying is still what you want.
 
 ### Fixed
 
+- End of a request (PHP-FPM, Apache, `php -S`): cursors still open are killed and transactions in progress are
+  aborted before the connections are kept for the next request, also after a fatal error, `exit()` or an uncaught
+  exception. They used to stay open on the server: cursors until the server's 10 minute timeout, and transactions,
+  with the locks they hold, until `transactionLifetimeLimitSeconds`. Each of these commands waits at most 2 s.
+- A session freed with a transaction in progress aborts it, as `endSession()` does (sessions spec). It used to go back
+  to the pool with the transaction still open on the server.
+- A client freed with cursor kills still queued (cursors freed while no command could be sent) sends them first.
+
 - `timeoutMS` short-circuit (the remaining time below the server's minimum round trip time): a server's RTT samples
   are the round trip of the `hello` alone. A check that had to open a new monitoring connection counted the connect
   time too, and a snapshot of the topology kept across requests added an earlier client's RTT, either of which could
@@ -296,6 +304,9 @@ total time spent retrying is still what you want.
   (OpenSwoole 22.1 on PHP 8.2, the current release needs PHP 8.3). A weekly workflow soaks every runtime for an hour.
 - `testsuite/soak.php`: 32 tasks run a mix of operations under one runtime for a while, and memory, open sockets and
   server cursors must not grow. CI runs it for 15 s under every runtime.
+- `testsuite/fpm.php`: php-fpm workers behind a FastCGI client, with and without opcache and the tracing JIT, on PHP
+  8.1, 8.3 and 8.5 in CI. `testsuite/srv.php`: the mongodb+srv spec tests against a replica set, a sharded cluster and
+  a load balancer.
 - Not run: `rediscover-quickly-after-step-down` expects the streaming server monitoring protocol, which this driver does
   not implement (see Limitations in the README).
 

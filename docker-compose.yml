@@ -148,6 +148,17 @@ services:
     # mongocryptd only listens on localhost: the tests container shares its network namespace
     entrypoint: ["mongocryptd", "--port", "27020", "--idleShutdownTimeoutSecs", "0", "--pidfilepath", "/tmp/mongocryptd.pid"]
 
+  # mock KMS servers (KMIP, TLS error cases, fail points, fake Azure IMDS) on the tests' localhost
+  kms:
+    build: { context: ./docker/kms }
+    network_mode: "service:mongocryptd"
+    depends_on: [mongocryptd]
+    volumes: ["kms-certs:/certs"]
+    healthcheck:
+      test: ["CMD", "test", "-f", "/certs/ready"]
+      interval: 2s
+      retries: 150
+
   tests:
     build:
       context: .
@@ -170,6 +181,7 @@ services:
     volumes:
       - ./docker/krb5.conf:/etc/krb5.conf:ro
       - tls-certs:/certs:ro
+      - kms-certs:/kms-certs:ro
     environment:
       SWM_GSSAPI_URI: mongodb://swmuser%40EXAMPLE.COM:swmpass@krb-mongo:27017/?authMechanism=GSSAPI
       SWM_GSSAPI_KINIT: swmuser@EXAMPLE.COM:swmpass
@@ -222,7 +234,24 @@ services:
       SWM_SRV_CA: /srv-certs/ca.pem
     command: ["php", "testsuite/srv.php", "-v"]
 
+  # php-fpm (testsuite/fpm.php): the same build on the php:*-fpm image. docker compose --profile fpm run --rm fpm-tests
+  fpm-tests:
+    build:
+      context: .
+      args:
+        PHP_VERSION: ${PHP_VERSION:-8.3}
+        SWOOLE_VERSION: ${SWOOLE_VERSION:-5.1.7}
+        ASYNC_RUNTIME: ${ASYNC_RUNTIME:-swoole}
+        PHP_VARIANT: fpm
+    profiles: [fpm]
+    depends_on:
+      mongo-rs: { condition: service_healthy }
+    environment:
+      SWM_RS_URI: mongodb://mongo-rs:27017/?replicaSet=rs0
+    command: ["php", "testsuite/fpm.php"]
+
 volumes:
+  kms-certs:
   krb-keytab:
   srv-certs:
   tls-certs:

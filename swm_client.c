@@ -5766,6 +5766,15 @@ void swm_client_gc(swm_client *c, zend_get_gc_buffer *buf)
 void swm_client_release(swm_client *c)
 {
     if (--c->refcount > 0) return;
+    /* the kills of cursors freed while no command could be sent (exit(), an exception propagating) go out before the
+     * client goes; in shutdown only in blocking mode, where no event loop is needed */
+    if (!c->closed && !g_shutting_down && zend_hash_num_elements(Z_ARRVAL(c->kill_queue)) > 0
+        && (!(EG(flags) & EG_FLAGS_IN_SHUTDOWN) || swm_rt_current() == SWM_RT_BLOCKING)) {
+        c->refcount = 1;
+        swm_client_bound_io(c);
+        flush_kill_queue(c);
+        if (--c->refcount > 0) return; /* still held by what the flush started */
+    }
     /* the last Manager using it is gone: keep its idle connections for the next client with the same settings
      * (this request or a later one), unless it was closed explicitly */
     persist_park(c);
@@ -5828,8 +5837,24 @@ void swm_client_rinit(void)
     ZVAL_UNDEF(&g_global_subs);
 }
 
+/* request shutdown: at most 2 s for each command still sent (a server that is gone must not hold the worker) */
+void swm_client_bound_io(swm_client *c)
+{
+    if (c->timeout == 0 || c->timeout > 2000000) c->timeout = 2000000;
+    if (c->sst > 2000000) c->sst = 2000000;
+}
+
 void swm_client_close_all(void)
 {
+    /* the kills of cursors freed while no command could be sent go out before the connections are parked */
+    zend_try {
+        for (int i = 0; i < g_nclients; i++) {
+            swm_client *c = g_clients[i];
+            if (c->closed || zend_hash_num_elements(Z_ARRVAL(c->kill_queue)) == 0) continue;
+            swm_client_bound_io(c);
+            flush_kill_queue(c);
+        }
+    } zend_end_try();
     g_shutting_down = 1;
     swm_dns_stub(NULL, 0);
     for (int i = 0; i < g_nclients; i++) persist_park(g_clients[i]);

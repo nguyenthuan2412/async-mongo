@@ -1,7 +1,9 @@
 # Linux build of async-mongo with one coroutine runtime (Swoole, OpenSwoole or Swow), AMPHP v3 and ReactPHP for the
 # fiber runtimes, optional zstd/intl extensions, Kerberos (GSSAPI) and libmongocrypt (CSFLE / Queryable Encryption).
 ARG PHP_VERSION=8.3
-FROM php:${PHP_VERSION}-cli
+# cli | fpm (the fpm image has the CLI as well: testsuite/fpm.php runs php-fpm)
+ARG PHP_VARIANT=cli
+FROM php:${PHP_VERSION}-${PHP_VARIANT}
 
 # swoole | openswoole | swow | none (the extensions conflict with each other: one per image)
 ARG ASYNC_RUNTIME=swoole

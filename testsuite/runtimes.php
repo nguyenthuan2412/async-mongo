@@ -206,6 +206,28 @@ $rt->main(function () use ($rt, $uri, $sep, $concurrent, $background) {
         ok($open <= 0, "$open cursors left open on the server");
     });
 
+    t('a session freed in a transaction aborts it', function () use ($rt, $uri) {
+        // sessions spec: ending a session (here: freeing it) aborts its transaction in progress, so the documents it
+        // wrote are not locked until transactionLifetimeLimitSeconds
+        $c = (new Client($uri))->selectCollection('swm_rt', 'txn_free');
+        $m = $c->getManager();
+        $c->drop();
+        $c->insertMany([['_id' => 1, 'n' => 0], ['_id' => 2, 'n' => 0], ['_id' => 3, 'n' => 0]]);
+        $r = $rt->parallel(array_map(fn ($w) => function () use ($m, $c, $w) {
+            $s = $m->startSession();
+            $s->startTransaction();
+            $c->updateOne(['_id' => $w], ['$inc' => ['n' => 1]], ['session' => $s]);
+            unset($s);
+            // a write to the same document right away: a write conflict if the transaction were still open
+            $c->updateOne(['_id' => $w], ['$set' => ['w' => true]], ['maxTimeMS' => 2000]);
+            return true;
+        }, range(1, 3)));
+        ok($r === array_fill(0, 3, true), json_encode($r));
+        ok($c->countDocuments(['n' => 0, 'w' => true]) === 3, 'an uncommitted increment is visible');
+        $open = (int) $m->executeCommand('admin', new AsyncMongo\Driver\Command(['serverStatus' => 1]))->toArray()[0]->transactions->currentOpen;
+        ok($open === 0, "$open transactions still open on the server");
+    });
+
     $tls = getenv('SWM_TLS_HOST');
     if ($tls) {
         $certs = getenv('SWM_TLS_CERTS') ?: '/certs';

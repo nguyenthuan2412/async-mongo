@@ -190,6 +190,7 @@ PHP_RINIT_FUNCTION(async_mongo)
 
 PHP_RSHUTDOWN_FUNCTION(async_mongo)
 {
+    swm_driver_request_end();
     swm_client_close_all();
     return SUCCESS;
 }

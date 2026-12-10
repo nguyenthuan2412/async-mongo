@@ -3473,10 +3473,10 @@ PHP_METHOD(AsyncMongo_Driver_Session, withTransaction)
     }
 }
 
-PHP_METHOD(AsyncMongo_Driver_Session, endSession)
+/* endSession(): a transaction in progress is aborted (errors ignored, an exception that is propagating is kept), the
+ * server session goes back to the pool */
+static void session_end_now(swm_session_obj *s)
 {
-    swm_session_obj *s = THIS_SESSION();
-    ZEND_PARSE_PARAMETERS_NONE();
     if (s->ended || !s->client) return;
     if (s->state == SWM_TXN_STARTING || s->state == SWM_TXN_IN_PROGRESS) {
         swm_error err;
@@ -3490,6 +3490,56 @@ PHP_METHOD(AsyncMongo_Driver_Session, endSession)
     if (s->pinned_conn) { swm_conn_unpin(s->client, s->pinned_conn, 0); s->pinned_conn = NULL; }
     swm_session_pool_release(s->client, &s->ss);
     s->ended = 1;
+}
+
+PHP_METHOD(AsyncMongo_Driver_Session, endSession)
+{
+    swm_session_obj *s = THIS_SESSION();
+    ZEND_PARSE_PARAMETERS_NONE();
+    session_end_now(s);
+}
+
+/* a session freed with a transaction in progress aborts it, like endSession() (sessions spec) */
+static void session_dtor(zend_object *o)
+{
+    swm_session_obj *s = swm_session_from(o);
+    zend_objects_destroy_object(o);
+    if (s->client && !s->ended && (s->state == SWM_TXN_STARTING || s->state == SWM_TXN_IN_PROGRESS)
+        && !(EG(flags) & EG_FLAGS_IN_SHUTDOWN) && swm_client_can_io(s->client)) {
+        session_end_now(s);
+    }
+}
+
+/* Request shutdown, before the clients park their connections (RSHUTDOWN runs before PHP frees the objects still
+ * alive, and a fatal error skips destructors): the open cursors are killed and the transactions in progress
+ * aborted, each with a bounded wait, so neither stays open on the server after the request. */
+void swm_driver_request_end(void)
+{
+    zend_objects_store *st = &EG(objects_store);
+    if (!st->object_buckets) return;
+    zend_try {
+        for (uint32_t i = 1; i < st->top; i++) {
+            zend_object *o = st->object_buckets[i];
+            swm_cursor_obj *c;
+            if (!IS_OBJ_VALID(o) || o->handlers != &cursor_handlers) continue;
+            c = swm_cursor_from(o);
+            if (!c->client || c->id == 0 || !c->server || !swm_client_can_io(c->client)) continue;
+            swm_client_bound_io(c->client);
+            cursor_kill_now(c);
+            cursor_release_implicit(c);
+            if (c->pinned_conn) { swm_conn_unpin(c->client, c->pinned_conn, 0); c->pinned_conn = NULL; }
+        }
+        for (uint32_t i = 1; i < st->top; i++) {
+            zend_object *o = st->object_buckets[i];
+            swm_session_obj *s;
+            if (!IS_OBJ_VALID(o) || o->handlers != &session_handlers) continue;
+            s = swm_session_from(o);
+            if (!s->client || s->ended || (s->state != SWM_TXN_STARTING && s->state != SWM_TXN_IN_PROGRESS)
+                || !swm_client_can_io(s->client)) continue;
+            swm_client_bound_io(s->client);
+            session_end_now(s);
+        }
+    } zend_end_try();
 }
 
 PHP_METHOD(AsyncMongo_Driver_Session, getLogicalSessionId)
@@ -4186,6 +4236,7 @@ void swm_driver_minit(void)
     swm_ce_Cursor = reg_custom("AsyncMongo\\Driver\\Cursor", cursor_methods, cursor_create, &cursor_handlers,
                                XtOffsetOf(swm_cursor_obj, std), cursor_free);
     cursor_handlers.dtor_obj = cursor_dtor;
+    session_handlers.dtor_obj = session_dtor;
     INIT_CLASS_ENTRY(ce, "AsyncMongo\\Driver\\CursorInterface", cursor_iface_methods);
     swm_ce_CursorInterface = zend_register_internal_interface(&ce);
     zend_class_implements(swm_ce_CursorInterface, 1, zend_ce_traversable);
