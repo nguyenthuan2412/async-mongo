@@ -72,7 +72,7 @@ jobs:
       - name: mongo-php-library unified tests (every MongoDB\X class resolves to AsyncMongo\X)
         run: >
           docker compose run --rm --no-deps
-          -e MONGODB_URI='mongodb://rs3a:27017,rs3b:27017,rs3c:27017/?replicaSet=rs3'
+          -e MONGODB_URI='mongodb://rs3a:27017/?replicaSet=rs3'
           -e SWM_UNIFIED_RUNTIME=${{ matrix.runtime }}
           -e SWM_VENDOR=${{ matrix.vendor }}
           -e PHP_ARGS='-d async_mongo.runtime=auto'

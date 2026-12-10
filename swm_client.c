@@ -247,7 +247,9 @@ struct _swm_client {
     zend_string *api_version;
     int api_strict;         /* -1 unset, 0 false, 1 true */
     int api_deprecation;
-    zval topology_id;       /* ObjectId used by SDAM events */
+    zval topology_id;
+    zval topo_published;          /* SDAM: last published topology description (IS_UNDEF: none yet) */
+    zend_string *topo_published_sig;       /* ObjectId used by SDAM events */
     zend_bool topology_opened;
     zend_long id;           /* registry id used by background coroutines */
     int pending_checks;     /* parallel heartbeat checks in flight */
@@ -2945,18 +2947,45 @@ static void server_set_unknown(swm_client *c, swm_server *s, const char *msg, in
 
 static void update_topology_type(swm_client *c);
 
+/* SDAM monitoring: publishes a TopologyDescriptionChanged when the topology description differs from the last one
+ * published. Called after every server description update, so each one gets its own event. */
+static void topology_publish(swm_client *c)
+{
+    zend_string *sig;
+    if (!has_sdam(c) || c->closed) return;
+    update_topology_type(c);
+    sig = topology_signature(c);
+    if (c->topo_published_sig && zend_string_equals(sig, c->topo_published_sig)) { zend_string_release(sig); return; }
+    {
+        zval ev, now, empty, none;
+        topology_desc(c, &now);
+        if (Z_TYPE(c->topo_published) == IS_UNDEF) {
+            array_init(&none);
+            swm_new_topology_description(&empty, "Unknown", &none);
+            zval_ptr_dtor(&none);
+            ZVAL_COPY_VALUE(&c->topo_published, &empty);
+        }
+        swm_new_sdam_event(&ev, 6, NULL, 0, &c->topology_id, &now, &c->topo_published, 0, NULL, NULL);
+        zval_ptr_dtor(&c->topo_published);
+        ZVAL_COPY_VALUE(&c->topo_published, &now);
+        if (c->topo_published_sig) zend_string_release(c->topo_published_sig);
+        c->topo_published_sig = sig;
+        notify_sdam(c, "topologychanged", &ev);
+        zval_ptr_dtor(&ev);
+    }
+}
+
 /* server_set_unknown() for errors seen outside a server check (application errors, a stale primary): the server
  * description changes here, not in server_check(), so emit ServerDescriptionChanged (and TopologyDescriptionChanged
  * unless a scan is running, which reports the topology change itself) before clearing the pool. */
 static void server_mark_unknown(swm_client *c, swm_server *s, const char *msg, int clear_pool)
 {
     zend_bool sdam = has_sdam(c);
-    zval prev, prev_td;
-    zend_string *prev_sig = NULL, *prev_ssig = NULL;
+    zval prev;
+    zend_string *prev_ssig = NULL;
     if (sdam) {
         prev_ssig = server_signature_str(s);
         server_desc(s, &prev);
-        if (!c->scanning) { topology_desc(c, &prev_td); prev_sig = topology_signature(c); }
     }
     server_set_unknown(c, s, msg, 0);
     if (!c->scanning) update_topology_type(c);
@@ -2973,19 +3002,7 @@ static void server_mark_unknown(swm_client *c, swm_server *s, const char *msg, i
         zend_string_release(ssig);
         zend_string_release(prev_ssig);
         zval_ptr_dtor(&prev);
-        if (prev_sig) {
-            zend_string *sig = topology_signature(c);
-            if (!zend_string_equals(sig, prev_sig)) {
-                topology_desc(c, &now);
-                swm_new_sdam_event(&ev, 6, NULL, 0, &c->topology_id, &now, &prev_td, 0, NULL, NULL);
-                notify_sdam(c, "topologychanged", &ev);
-                zval_ptr_dtor(&ev);
-                zval_ptr_dtor(&now);
-            }
-            zend_string_release(sig);
-            zend_string_release(prev_sig);
-            zval_ptr_dtor(&prev_td);
-        }
+        topology_publish(c);
     }
     if (clear_pool) pool_clear(c, s, clear_pool == 2);
 }
@@ -3233,6 +3250,14 @@ static int spawn_task(swm_client *c, zend_string *address)
     return spawn_task_kind(c, address, 0);
 }
 
+/* one server check, then what it taught about the deployment (new hosts, removed ones), then its topology event */
+static void server_check_discover(swm_client *c, swm_server *s)
+{
+    server_check(c, s);
+    if (!s->removed && !c->closed) discover(c, s);
+    topology_publish(c);
+}
+
 static void topology_scan(swm_client *c)
 {
     int round;
@@ -3241,33 +3266,20 @@ static void topology_scan(swm_client *c)
         while (c->scanning && swm_now_us() < deadline) swm_sleep_us(2000);
         return;
     }
-    zend_bool sdam;
-    zval prev_td;
-    zend_string *prev_sig = NULL;
     if (!c->topology_opened && has_sdam(c)) {
         /* SDAM monitoring: TopologyOpening first, ServerOpening for the seeds, then the first
          * TopologyDescriptionChanged, from an "unknown" description with no servers to the initial one */
-        zval ev, none, empty, now;
+        zval ev;
         swm_new_sdam_event(&ev, 7, NULL, 0, &c->topology_id, NULL, NULL, 0, NULL, NULL);
         notify_sdam(c, "topologyopening", &ev);
         zval_ptr_dtor(&ev);
         for (int i = 0; i < c->nservers; i++) emit_server_event(c, 1, "serveropening", c->servers[i]);
-        array_init(&none);
-        swm_new_topology_description(&empty, "Unknown", &none);
-        zval_ptr_dtor(&none);
-        topology_desc(c, &now);
-        swm_new_sdam_event(&ev, 6, NULL, 0, &c->topology_id, &now, &empty, 0, NULL, NULL);
-        notify_sdam(c, "topologychanged", &ev);
-        zval_ptr_dtor(&ev);
-        zval_ptr_dtor(&now);
-        zval_ptr_dtor(&empty);
+        c->topology_opened = 1;
+        topology_publish(c);   /* from an empty "Unknown" description to the initial one */
     }
     c->topology_opened = 1;
     if (c->load_balanced) {
         /* load balanced mode: no monitoring, the single seed is the load balancer */
-        zval lb_prev;
-        sdam = has_sdam(c) && c->topo != TOPO_LOAD_BALANCED;
-        if (sdam) topology_desc(c, &lb_prev);
         for (int i = 0; i < c->nservers; i++) {
             if (c->servers[i]->type != SRV_LOAD_BALANCER) {
                 c->servers[i]->type = SRV_LOAD_BALANCER;
@@ -3278,22 +3290,11 @@ static void topology_scan(swm_client *c)
         }
         c->topo = TOPO_LOAD_BALANCED;
         c->last_scan = swm_now_us();
-        if (sdam) {
-            zval ev, now;
-            topology_desc(c, &now);
-            swm_new_sdam_event(&ev, 6, NULL, 0, &c->topology_id, &now, &lb_prev, 0, NULL, NULL);
-            notify_sdam(c, "topologychanged", &ev);
-            zval_ptr_dtor(&ev);
-            zval_ptr_dtor(&now);
-            zval_ptr_dtor(&lb_prev);
-        }
+        topology_publish(c);
         return;
     }
     c->scanning = 1;
     swm_client_addref(c);
-    sdam = has_sdam(c);
-    ZVAL_UNDEF(&prev_td);
-    if (sdam) { topology_desc(c, &prev_td); prev_sig = topology_signature(c); }
     for (round = 0; round < 3 && !c->closed; round++) {
         int n = c->nservers, k = 0;
         swm_server **snap = emalloc(sizeof(swm_server *) * (n + 1));
@@ -3312,56 +3313,21 @@ static void topology_scan(swm_client *c)
                 c->pending_checks++;
                 if (spawn_task(c, snap[i]->address) == FAILURE) {
                     c->pending_checks--;
-                    server_check(c, snap[i]);
+                    server_check_discover(c, snap[i]);
                 }
             }
             deadline = swm_now_us() + c->connect_timeout * 2 + 1000000;
             while (c->pending_checks > 0 && swm_now_us() < deadline) swm_sleep_us(1000);
         } else {
-            for (int i = 0; i < k; i++) server_check(c, snap[i]);
+            for (int i = 0; i < k; i++) server_check_discover(c, snap[i]);
         }
-        for (int i = 0; i < k; i++) {
-            if (!snap[i]->removed && !c->closed) discover(c, snap[i]);
-            server_release(snap[i]);
-            /* SDAM monitoring: a TopologyDescriptionChanged for every server description that changes it */
-            if (prev_sig && !c->closed) {
-                zend_string *sig;
-                update_topology_type(c);
-                sig = topology_signature(c);
-                if (!zend_string_equals(sig, prev_sig)) {
-                    zval ev, now;
-                    topology_desc(c, &now);
-                    swm_new_sdam_event(&ev, 6, NULL, 0, &c->topology_id, &now, &prev_td, 0, NULL, NULL);
-                    notify_sdam(c, "topologychanged", &ev);
-                    zval_ptr_dtor(&ev);
-                    zval_ptr_dtor(&prev_td);
-                    ZVAL_COPY_VALUE(&prev_td, &now);
-                    zend_string_release(prev_sig);
-                    prev_sig = sig;
-                } else {
-                    zend_string_release(sig);
-                }
-            }
-        }
+        for (int i = 0; i < k; i++) server_release(snap[i]);
         efree(snap);
     }
     update_topology_type(c);
     c->last_scan = swm_now_us();
     c->scanning = 0;
-    if (prev_sig) {
-        zend_string *sig = topology_signature(c);
-        if (!zend_string_equals(sig, prev_sig)) {
-            zval ev, now;
-            topology_desc(c, &now);
-            swm_new_sdam_event(&ev, 6, NULL, 0, &c->topology_id, &now, &prev_td, 0, NULL, NULL);
-            notify_sdam(c, "topologychanged", &ev);
-            zval_ptr_dtor(&ev);
-            zval_ptr_dtor(&now);
-        }
-        zend_string_release(sig);
-        zend_string_release(prev_sig);
-    }
-    zval_ptr_dtor(&prev_td);
+    topology_publish(c);
     swm_client_release(c);
 }
 
@@ -3386,7 +3352,7 @@ void swm_client_task(zend_long id, zend_string *address, zend_long kind)
         swm_server *s = find_server(c, address);
         if (s && !c->closed) {
             server_addref(s);
-            server_check(c, s);
+            server_check_discover(c, s);
             server_release(s);
         }
         if (c->pending_checks > 0) c->pending_checks--;
@@ -4797,6 +4763,8 @@ void swm_client_release(swm_client *c)
     zval_ptr_dtor(&c->subscribers);
     zval_ptr_dtor(&c->kill_queue);
     zval_ptr_dtor(&c->topology_id);
+    zval_ptr_dtor(&c->topo_published);
+    if (c->topo_published_sig) zend_string_release(c->topo_published_sig);
     zval_ptr_dtor(&c->ctx_zv);
 #ifdef SWM_HAVE_MONGOCRYPT
     if (c->crypt) swm_crypt_free(c->crypt);

@@ -170,7 +170,7 @@ index aa057fb..1404263 100644
          }
  
 diff --git a/tests/UnifiedSpecTests/Operation.php b/tests/UnifiedSpecTests/Operation.php
-index 8f9c645..ac9bdae 100644
+index 8f9c645..45a2a81 100644
 --- a/tests/UnifiedSpecTests/Operation.php
 +++ b/tests/UnifiedSpecTests/Operation.php
 @@ -87,7 +87,6 @@ final class Operation
@@ -203,7 +203,19 @@ index 8f9c645..ac9bdae 100644
          }
  
          return $result;
-@@ -873,10 +872,75 @@ final class Operation
+@@ -236,6 +235,11 @@ final class Operation
+         Util::assertArgumentsBySchema(Client::class, $this->name, $args);
+ 
+         switch ($this->name) {
++            case 'close': // async-mongo: Manager::close() publishes the closing SDAM events
++                $client->getManager()->close();
++
++                return null;
++
+             case 'clientBulkWrite':
+                 assertArrayHasKey('models', $args);
+                 assertIsArray($args['models']);
+@@ -873,10 +877,75 @@ final class Operation
              case 'assertNumberConnectionsCheckedOut':
                  assertArrayHasKey('connections', $args);
                  assertIsInt($args['connections']);
@@ -403,7 +415,7 @@ index d3dccd3..94b7206 100644
              /* As is done in PHPUnit\Framework\TestCase::runBare(), exceptions
               * other than a select few will indicate a test failure. We cannot
 diff --git a/tests/UnifiedSpecTests/Util.php b/tests/UnifiedSpecTests/Util.php
-index c81ab5d..a4e6ace 100644
+index c81ab5d..7446f7d 100644
 --- a/tests/UnifiedSpecTests/Util.php
 +++ b/tests/UnifiedSpecTests/Util.php
 @@ -48,7 +48,15 @@ final class Util
@@ -423,6 +435,14 @@ index c81ab5d..a4e6ace 100644
              'assertSessionDirty' => ['session'],
              'assertSessionNotDirty' => ['session'],
              'assertSessionPinned' => ['session'],
+@@ -60,6 +68,7 @@ final class Util
+             'loop' => ['operations', 'storeErrorsAsEntity', 'storeFailuresAsEntity', 'storeSuccessesAsEntity', 'storeIterationsAsEntity'],
+         ],
+         Client::class => [
++            'close' => [],
+             'clientBulkWrite' => ['models', 'bypassDocumentValidation', 'comment', 'let', 'ordered', 'session', 'verboseResults', 'writeConcern'],
+             'createChangeStream' => ['pipeline', 'session', 'fullDocument', 'resumeAfter', 'startAfter', 'startAtOperationTime', 'batchSize', 'collation', 'maxAwaitTimeMS', 'showExpandedEvents'],
+             'dropDatabase' => ['comment', 'database', 'session', 'writeConcern'],
 diff --git a/tests/bootstrap.php b/tests/bootstrap.php
 index 93032dc..1bef3ef 100644
 --- a/tests/bootstrap.php
