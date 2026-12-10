@@ -39,13 +39,15 @@ function ok_timing(bool $c, string $m): void { if (!$c) throw new TimingFailure(
 
 $uri = getenv('SWM_RS_URI') ?: 'mongodb://127.0.0.1:27119/?replicaSet=rs0';
 $sep = str_contains($uri, '?') ? '&' : '?';
-// plain code under Swow runs in Swow's main coroutine: the driver uses Swow there unless an event loop library is
-// loaded (then it is that loop's code), so "blocking" is only blocking without Swow
-$concurrent = $name !== 'blocking'
+// the tasks of $rt->parallel() overlap (the blocking runtime runs them one after the other)
+$concurrent = $name !== 'blocking';
+// the driver's own background tasks run (minPoolSize is filled). Plain code under Swow runs in Swow's main
+// coroutine: the driver uses Swow there unless an event loop library is loaded (then it is that loop's code)
+$background = $concurrent
     || (extension_loaded('swow') && !class_exists('Revolt\\EventLoop', false) && !class_exists('React\\EventLoop\\Loop', false));
 
 echo "runtime: $name\n";
-$rt->main(function () use ($rt, $uri, $sep, $concurrent) {
+$rt->main(function () use ($rt, $uri, $sep, $concurrent, $background) {
     $client = new Client($uri);
     $coll = $client->selectCollection('swm_rt', 'c');
 
@@ -65,14 +67,14 @@ $rt->main(function () use ($rt, $uri, $sep, $concurrent) {
         ok((bool) array_filter($platforms, fn ($p) => str_contains($p, $want)), 'platform ' . json_encode($platforms) . " lacks $want");
     });
 
-    t('background tasks run: minPoolSize is filled' . ($concurrent ? '' : ' (not in blocking mode)'), function () use ($rt, $uri, $sep, $concurrent) {
+    t('background tasks run: minPoolSize is filled' . ($background ? '' : ' (not in blocking mode)'), function () use ($rt, $uri, $sep, $background) {
         $c = new Client($uri . $sep . 'minPoolSize=2');
         $m = $c->getManager();
         $m->selectServer(new AsyncMongo\Driver\ReadPreference('primary'));
         $server = $m->selectServer(new AsyncMongo\Driver\ReadPreference('primary'));
         for ($i = 0; $i < 100 && $server->getPoolStats()['total'] < 2; $i++) $rt->sleep(0.02);
         $total = $server->getPoolStats()['total'];
-        ok($concurrent ? $total >= 2 : $total === 0, "pool total $total");
+        ok($background ? $total >= 2 : $total === 0, "pool total $total");
         $m->close();
     });
 
