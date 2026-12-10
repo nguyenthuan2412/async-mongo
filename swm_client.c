@@ -1,3 +1,6 @@
+#define SWM_PIN_CURSOR 1
+#define SWM_PIN_TXN 2
+
 /*
  * Connection string parsing, topology discovery, server selection,
  * connection pooling, wire protocol (OP_MSG / OP_COMPRESSED),
@@ -92,7 +95,7 @@ typedef struct _swm_conn {
     int compressor;
     zend_bool broken;
     zend_bool legacy_hello;
-    zend_bool pinned;
+    int pinned;                  /* load balanced: SWM_PIN_CURSOR / SWM_PIN_TXN, 0 when not pinned */
     zend_bool more_to_come_next; /* next message is an unacknowledged write */
     int64_t deadline;            /* CSOT deadline for the next round trip (0 = none) */
     int64_t io_timeout;          /* per read / write timeout in us (0 = none), for the fiber runtimes */
@@ -100,6 +103,8 @@ typedef struct _swm_conn {
     zend_bool timed_out;         /* the last failed read / write timed out */
     zend_long server_conn_id;    /* hello "connectionId" (0 = unknown) */
     zval service_id;             /* hello "serviceId" (load balanced), UNDEF otherwise */
+    zend_string *svc_key;        /* load balanced: serviceId as a string, the key of its pool generation */
+    uint64_t svc_generation;     /* load balanced: the serviceId's pool generation when the connection was made */
     /* connection pool (CMAP) */
     zend_long id;                /* pool connection id, from 1 per pool; 0 for monitoring connections */
     struct _swm_conn *lnext, *lprev; /* the server's list of established pool connections */
@@ -158,7 +163,10 @@ struct _swm_server {
     int idle_count;
     int idle_cap;
     int total;            /* pending + available + in use */
+    int pinned_cursors;   /* load balanced: in use connections pinned to a cursor */
+    int pinned_txns;      /* load balanced: in use connections pinned to a transaction */
     uint64_t generation;
+    HashTable *svc_gens;  /* load balanced: pool generation per serviceId (key: serviceId string, value: count) */
     swm_conn *monitor;
     /* connection pool (CMAP) */
     int pool_state;       /* POOL_PAUSED until the first successful check */
@@ -559,7 +567,22 @@ static void server_release(swm_server *s)
     zval_ptr_dtor(&s->tags);
     zval_ptr_dtor(&s->hosts);
     zval_ptr_dtor(&s->hello);
+    if (s->svc_gens) { zend_hash_destroy(s->svc_gens); FREE_HASHTABLE(s->svc_gens); }
     efree(s);
+}
+
+/* load balanced: the current pool generation of a serviceId (CMAP: one generation per serviceId) */
+static uint64_t svc_generation(swm_server *s, zend_string *key)
+{
+    zval *g;
+    if (!key || !s->svc_gens || !(g = zend_hash_find(s->svc_gens, key))) return 0;
+    return (uint64_t) Z_LVAL_P(g);
+}
+
+/* the connection belongs to an older generation of the pool, or of its serviceId's part of it */
+static zend_bool conn_stale(swm_server *s, swm_conn *conn)
+{
+    return conn->generation != s->generation || conn->svc_generation != svc_generation(s, conn->svc_key);
 }
 
 static swm_server *find_server(swm_client *c, zend_string *address)
@@ -1170,6 +1193,7 @@ static void conn_close(swm_conn *conn)
     if (conn->persist_id) zend_string_release(conn->persist_id);
     if (conn->server) server_release(conn->server);
     zval_ptr_dtor(&conn->service_id);
+    if (conn->svc_key) zend_string_release(conn->svc_key);
     efree(conn);
 }
 
@@ -2744,12 +2768,19 @@ static swm_conn *conn_open(swm_client *c, swm_server *s, zend_bool do_auth, zval
         return NULL;
     }
     conn->server_conn_id = zv_long(hfind(&reply, "connectionId"), 0);
-    if (hfind(&reply, "serviceId")) ZVAL_COPY(&conn->service_id, hfind(&reply, "serviceId"));
+    if (hfind(&reply, "serviceId")) {
+        ZVAL_COPY(&conn->service_id, hfind(&reply, "serviceId"));
+        if (c->load_balanced) {
+            conn->svc_key = zval_try_get_string(&conn->service_id);
+            if (!conn->svc_key) zend_clear_exception();
+            conn->svc_generation = svc_generation(s, conn->svc_key);
+        }
+    }
     if (c->load_balanced) {
         if (!hfind(&reply, "serviceId")) {
             zval_ptr_dtor(&reply);
             CONN_FAIL();
-            swm_error_set(err, SWM_ERR_NETWORK, 0, "Driver attempted to initialize in load balancing mode, but the server does not support this mode");
+            swm_error_set(err, SWM_ERR_NETWORK, 0, "driver attempted to initialize in load balancing mode, but the server does not support this mode");
             return NULL;
         }
         s->max_wire = zv_long(hfind(&reply, "maxWireVersion"), s->max_wire);
@@ -3212,6 +3243,7 @@ static void update_topology_type(swm_client *c)
         c->servers[j++] = c->servers[i];
     }
     c->nservers = j;
+    if (c->load_balanced) { c->topo = TOPO_LOAD_BALANCED; return; } /* the type never changes in load balanced mode */
     for (int i = 0; i < c->nservers; i++) {
         swm_server *s = c->servers[i];
         if (s->type == SRV_UNKNOWN) continue;
@@ -3287,6 +3319,10 @@ static void topology_scan(swm_client *c)
     if (c->load_balanced) {
         /* load balanced mode: no monitoring, the single seed is the load balancer */
         for (int i = 0; i < c->nservers; i++) {
+            /* no monitoring, so nothing is known before the first handshake: load balanced mode needs MongoDB 5.0+
+             * and supports sessions (load balancer specification); the handshake replaces these values */
+            if (c->servers[i]->session_timeout < 0) c->servers[i]->session_timeout = 30;
+            if (c->servers[i]->max_wire < 13) c->servers[i]->max_wire = 13;
             if (c->servers[i]->type != SRV_LOAD_BALANCER) {
                 c->servers[i]->type = SRV_LOAD_BALANCER;
                 c->servers[i]->last_update = swm_now_us();
@@ -3751,7 +3787,7 @@ static zend_bool conn_alive(swm_conn *conn)
 static const char *conn_perished(swm_client *c, swm_server *s, swm_conn *conn)
 {
     int64_t idle = swm_now_us() - conn->last_used;
-    if (conn->generation != s->generation) return "stale";
+    if (conn_stale(s, conn)) return "stale";
     if (conn->broken || conn->interrupted) return "error";
     if (!conn_fits_runtime(conn)) return "stale"; /* opened before / outside the Swoole coroutines */
     if (c->max_idle > 0 && idle > c->max_idle) return "idle";
@@ -3842,7 +3878,7 @@ static swm_conn *pool_establish(swm_client *c, swm_server *s, zend_bool populate
     cmap_emit(c, s, CMAP_CONN_READY, p.id, swm_now_us() - p.created, NULL);
     if (populate) {
         if (s->pool_state == POOL_CLOSED || c->closed || s->removed) { pool_close_conn(c, s, conn, "poolClosed"); return NULL; }
-        if (conn->generation != s->generation) { pool_close_conn(c, s, conn, "stale"); return NULL; }
+        if (conn_stale(s, conn)) { pool_close_conn(c, s, conn, "stale"); return NULL; }
         avail_push(s, conn);
     }
     wq_wake_head(s);
@@ -3916,6 +3952,29 @@ static void pool_clear(swm_client *c, swm_server *s, zend_bool interrupt)
         x->available = 0;
         pool_close_conn(c, s, x, "stale");
     }
+}
+
+/* load balanced: clear the part of the pool that belongs to one serviceId (a network or state change error on one
+ * of its connections). The pool itself is never paused; connections in use are closed when they come back. */
+static void pool_clear_service(swm_client *c, swm_server *s, swm_conn *conn)
+{
+    zval g;
+    int kept = 0;
+    if (!conn->svc_key) return;
+    if (!s->svc_gens) { ALLOC_HASHTABLE(s->svc_gens); zend_hash_init(s->svc_gens, 4, NULL, NULL, 0); }
+    ZVAL_LONG(&g, (zend_long) (svc_generation(s, conn->svc_key) + 1));
+    zend_hash_update(s->svc_gens, conn->svc_key, &g);
+    if (s->pool_announced) cmap_emit_full(c, s, CMAP_POOL_CLEARED, 0, 0, NULL, &conn->service_id, 0);
+    for (int i = 0; i < s->idle_count; i++) {
+        swm_conn *x = s->idle[i];
+        if (conn_stale(s, x)) {
+            x->available = 0;
+            pool_close_conn(c, s, x, "stale");
+        } else {
+            s->idle[kept++] = x;
+        }
+    }
+    s->idle_count = kept;
 }
 
 static void pool_close(swm_client *c, swm_server *s)
@@ -3995,7 +4054,15 @@ static swm_conn *pool_checkout(swm_client *c, swm_server *s, int64_t op_deadline
     }
     if (fail) {
         cmap_emit(c, s, CMAP_CHECKOUT_FAILED, 0, swm_now_us() - t0, fail);
-        if (!strcmp(fail, "timeout")) {
+        if (!strcmp(fail, "timeout") && c->load_balanced) {
+            /* load balancer spec: say what holds the connections */
+            int in_use = s->total - s->idle_count - s->pending;
+            swm_error_set(err, SWM_ERR_TIMEOUT, 0, "Timed out while checking out a connection from connection pool: "
+                          "maxPoolSize: %d, connections in use by cursors: %d, connections in use by transactions: %d, "
+                          "connections in use by other operations: %d", (int) c->max_pool, s->pinned_cursors, s->pinned_txns,
+                          in_use - s->pinned_cursors - s->pinned_txns);
+            err->flags |= SWM_ERRF_POOL;
+        } else if (!strcmp(fail, "timeout")) {
             swm_error_set(err, SWM_ERR_TIMEOUT, 0, "Timed out while checking out a connection from connection pool");
             err->flags |= SWM_ERRF_POOL;
         } else if (!strcmp(fail, "poolClosed")) {
@@ -4017,7 +4084,7 @@ static void pool_checkin(swm_client *c, swm_server *s, swm_conn *conn)
 {
     cmap_emit(c, s, CMAP_CHECKED_IN, conn->id, 0, NULL);
     if (conn->broken || conn->interrupted) pool_close_conn(c, s, conn, "error");
-    else if (conn->generation != s->generation) pool_close_conn(c, s, conn, "stale");
+    else if (conn_stale(s, conn)) pool_close_conn(c, s, conn, "stale");
     else if (s->pool_state == POOL_CLOSED || s->removed || c->closed) pool_close_conn(c, s, conn, "poolClosed");
     else {
         conn->last_used = swm_now_us();
@@ -4390,7 +4457,7 @@ static void persist_park(swm_client *c)
         while (s->idle_count > 0) {
             swm_conn *x = s->idle[--s->idle_count];
             x->available = 0;
-            if (!x->persist_id || x->broken || x->generation != s->generation || (c->max_pool > 0 && l->n >= c->max_pool)) {
+            if (!x->persist_id || x->broken || conn_stale(s, x) || (c->max_pool > 0 && l->n >= c->max_pool)) {
                 pool_close_conn(c, s, x, "poolClosed");
                 continue;
             }
@@ -4468,6 +4535,8 @@ void swm_conn_unpin(swm_client *c, void *p, zend_bool close)
     swm_server *s;
     if (!conn) return;
     s = conn->server;
+    if (conn->pinned == SWM_PIN_CURSOR) s->pinned_cursors--;
+    else if (conn->pinned == SWM_PIN_TXN) s->pinned_txns--;
     conn->pinned = 0;
     if (close) conn->broken = 1;
     server_addref(s);
@@ -5006,6 +5075,33 @@ static void gossip_cluster_time(swm_client *c, swm_session_obj *sess, zval *repl
     }
 }
 
+/* whether the outcome of a command carries an error label: in err when it failed, in the reply when the server
+ * answered ok: 0 (that reply becomes the error later) */
+static zend_bool outcome_has_label(int rc, zval *reply, swm_error *err, const char *label)
+{
+    zval *labels, *l;
+    if (rc == FAILURE) return swm_error_has_label(err, label);
+    if (!reply || Z_TYPE_P(reply) != IS_ARRAY || reply_ok(reply)) return 0;
+    labels = hfind(reply, "errorLabels");
+    if (!labels || Z_TYPE_P(labels) != IS_ARRAY) return 0;
+    ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(labels), l) {
+        if (Z_TYPE_P(l) == IS_STRING && !strcmp(Z_STRVAL_P(l), label)) return 1;
+    } ZEND_HASH_FOREACH_END();
+    return 0;
+}
+
+/* sharded transactions: a mongos returns a recoveryToken; commitTransaction / abortTransaction send it back so that
+ * another mongos can find the transaction (transactions specification) */
+static void keep_recovery_token(swm_session_obj *sess, zval *reply)
+{
+    zval *t = reply && Z_TYPE_P(reply) == IS_ARRAY ? hfind(reply, "recoveryToken") : NULL;
+    if (!t || (Z_TYPE_P(t) != IS_ARRAY && Z_TYPE_P(t) != IS_OBJECT)) return;
+    zval_ptr_dtor(&sess->recovery_token);
+    /* replies are decoded to arrays: send the token back as a document even when it is empty */
+    if (Z_TYPE_P(t) == IS_ARRAY) swm_array_to_object_doc(t, &sess->recovery_token);
+    else ZVAL_COPY(&sess->recovery_token, t);
+}
+
 static int copy_command(zval *cmd, zval *out, swm_error *err)
 {
     if (Z_TYPE_P(cmd) == IS_ARRAY) {
@@ -5149,6 +5245,8 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
     if (sess && !o->txn_control && (sess->state == SWM_TXN_COMMITTED || sess->state == SWM_TXN_ABORTED)) {
         sess->state = SWM_TXN_NONE;
         if (sess->pinned) { zend_string_release(sess->pinned); sess->pinned = NULL; }
+        /* a non-transaction operation on the session releases the connection the transaction kept */
+        if (sess->pinned_conn) { swm_conn_unpin(c, (swm_conn *) sess->pinned_conn, 0); sess->pinned_conn = NULL; }
     }
     in_txn = sess && (sess->state == SWM_TXN_STARTING || sess->state == SWM_TXN_IN_PROGRESS);
     if (in_txn || o->txn_control) {
@@ -5265,6 +5363,10 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
                 zend_hash_str_del(Z_ARRVAL(final), ZEND_STRL("readConcern"));
             }
             if (!o->txn_control) zend_hash_str_del(Z_ARRVAL(final), ZEND_STRL("writeConcern"));
+            if (o->txn_control && Z_TYPE(sess->recovery_token) != IS_UNDEF) {
+                Z_TRY_ADDREF(sess->recovery_token);
+                zend_hash_str_update(Z_ARRVAL(final), ZEND_STRL("recoveryToken"), &sess->recovery_token);
+            }
             if (o->txn_control && attempts > 0 && non_overload_failed && zend_string_equals_literal(cmd_name, "commitTransaction")) {
                 zval wc, *old = hfind(&final, "writeConcern");
                 if (old && Z_TYPE_P(old) == IS_ARRAY) ZVAL_ARR(&wc, zend_array_dup(Z_ARRVAL_P(old))); else array_init(&wc);
@@ -5390,23 +5492,40 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
                 /* SDAM: errors from connections of an older generation are stale; an interrupted connection's error
                  * comes from a clear that already happened */
                 if (conn->generation != s->generation || (err->flags & SWM_ERRF_POOL_CLEARED)) sdam_skip = 1;
+                /* load balancer spec: a network error (not a timeout) or a state change error clears the pool of the
+                 * connection's serviceId, unless the connection is from an older generation (a stale error) */
+                if (c->load_balanced && !conn_stale(s, conn) && !(err->kind == SWM_ERR_TIMEOUT)
+                    && (network || (err->kind == SWM_ERR_SERVER && code_in(err->code, state_change_codes)))) {
+                    pool_clear_service(c, s, conn);
+                }
             }
             if (pinned_use) {
-                if (conn->broken) {
-                    /* the pinned connection is gone: release it, the owner must not use it again */
-                    if (sess && sess->pinned_conn == conn) sess->pinned_conn = NULL;
+                if (conn->broken && sess && sess->pinned_conn == conn) {
+                    /* the transaction's pinned connection is gone: release it, the session must not use it again.
+                     * A cursor keeps its broken connection checked out until it is closed (load balancer spec). */
+                    sess->pinned_conn = NULL;
                     swm_conn_unpin(c, conn, 1);
                     o->pinned_dead = 1;
-                } else if (o->txn_control && sess && sess->pinned_conn == conn) {
+                } else if (conn->broken) {
+                } else if (sess && sess->pinned_conn == conn
+                           && (zend_string_equals_literal(cmd_name, "abortTransaction")
+                               || outcome_has_label(rc, reply, err, "TransientTransactionError"))) {
+                    /* load balancer spec: an abort (whatever its outcome) or a transient transaction error releases
+                     * the connection; a commit keeps it, so that it can be committed again */
                     sess->pinned_conn = NULL;
                     swm_conn_unpin(c, conn, 0);
                 }
-            } else if (c->load_balanced && rc == SUCCESS && reply_ok(reply) && sess && in_txn && !o->txn_control && !sess->pinned_conn) {
-                conn->pinned = 1;
+            } else if (c->load_balanced && sess && in_txn && !o->txn_control && !sess->pinned_conn && !conn->broken
+                       && !outcome_has_label(rc, reply, err, "TransientTransactionError")) {
+                /* the transaction's first command pins the connection, even when it fails with a non-transient error
+                 * (load balancer spec) */
+                conn->pinned = SWM_PIN_TXN;
+                s->pinned_txns++;
                 sess->pinned_conn = conn;
             } else if (c->load_balanced && rc == SUCCESS && o->pin_out && reply_ok(reply)
                        && hfind(hfind(reply, "cursor"), "id") && zv_long(hfind(hfind(reply, "cursor"), "id"), 0) != 0) {
-                conn->pinned = 1;
+                conn->pinned = SWM_PIN_CURSOR;
+                s->pinned_cursors++;
                 *o->pin_out = conn;
             } else if (rc == SUCCESS && reply_ok(reply)) {
                 pool_checkin(c, s, conn);
@@ -5418,6 +5537,7 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
 
         if (rc == SUCCESS) {
             gossip_cluster_time(c, sess, reply);
+            if (sess && (in_txn || o->txn_control)) keep_recovery_token(sess, reply);
             if (sess && sess->snapshot && Z_TYPE(sess->snapshot_time) == IS_UNDEF) {
                 zval *at = hfind(hfind(reply, "cursor"), "atClusterTime");
                 if (!at) at = hfind(reply, "atClusterTime");
@@ -5504,6 +5624,10 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
             if (retryable && write) swm_error_add_label(err, "RetryableWriteError");
         } else if (!c->load_balanced && !sdam_skip && err->kind == SWM_ERR_SERVER && code_in(err->code, state_change_codes)) {
             server_mark_unknown(c, s, err->msg ? ZSTR_VAL(err->msg) : "state change", err->code == 91 || err->code == 11600);
+        } else if (c->load_balanced && checkin_later && !conn_stale(s, checkin_later) && err->kind == SWM_ERR_SERVER
+                   && code_in(err->code, state_change_codes)) {
+            /* load balancer spec: a state change error (ok: 0 reply) clears its serviceId's pool, before the check in */
+            pool_clear_service(c, s, checkin_later);
         }
         if (o->txn_control && zend_string_equals_literal(cmd_name, "commitTransaction")
             && (network || err->kind == SWM_ERR_SELECTION || (err->kind == SWM_ERR_SERVER
@@ -5527,7 +5651,9 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
                 /* a retryable write against a server that adds labels itself must carry the label */
                 else if (write && !code_in(err->code, retryable_codes) && !lbl_retry) normal = 0;
             }
-            overload_retry = overload && swm_error_has_label(err, "RetryableError") && !unack && !pinned_use
+            overload_retry = overload && swm_error_has_label(err, "RetryableError") && !unack
+                /* a pinned connection (load balanced cursor or transaction) is retried on, unless it is gone */
+                && !(pinned_use && (o->pinned_dead || network))
                 && (write ? c->retry_writes : c->retry_reads)
                 && (o->retryable || o->txn_control || (c->retry_reads && c->retry_writes));
             if (overload) overload_seen = 1; else non_overload_failed = 1;
@@ -5569,6 +5695,16 @@ fail:
     if (first_err.kind != SWM_ERR_NONE) {
         if (err->kind == SWM_ERR_SELECTION) { swm_error_clear(err); *err = first_err; }
         else swm_error_clear(&first_err);
+    }
+    if (sess && (in_txn || o->txn_control)) {
+        if (Z_TYPE(err->reply) == IS_ARRAY) keep_recovery_token(sess, &err->reply);
+        /* unpin the mongos so the next attempt (a retried transaction, or a retried commit with the recoveryToken)
+         * may run on another one (transactions specification) */
+        if (sess->pinned && (swm_error_has_label(err, "TransientTransactionError")
+                             || (o->txn_control && swm_error_has_label(err, "UnknownTransactionCommitResult")))) {
+            zend_string_release(sess->pinned);
+            sess->pinned = NULL;
+        }
     }
     if (have_implicit) swm_session_pool_release(c, &implicit);
     if (cmd_name) zend_string_release(cmd_name);

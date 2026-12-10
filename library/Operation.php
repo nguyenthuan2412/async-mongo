@@ -825,6 +825,7 @@ final class ListIndexes extends AbstractOperation implements Executable
     {
         $cmd = ['listIndexes' => $this->collectionName];
         self::copy($this->options, $cmd, ['comment', 'maxTimeMS']);
+        if (isset($this->options['batchSize'])) $cmd['cursor'] = ['batchSize' => $this->options['batchSize']];
         try {
             $cursor = $server->executeReadCommand($this->databaseName, new Command($cmd), $this->executeOptions(['session']));
         } catch (CommandException $e) {
@@ -1043,6 +1044,7 @@ final class ListCollections extends AbstractOperation implements Executable
         self::checkType($options, 'filter', 'document');
         self::checkType($options, 'authorizedCollections', 'bool');
         self::checkType($options, 'nameOnly', 'bool');
+        self::checkType($options, 'batchSize', 'int');
         $this->options = $options;
     }
 
@@ -1057,6 +1059,7 @@ final class ListCollections extends AbstractOperation implements Executable
         $cmd = ['listCollections' => 1];
         if (isset($this->options['filter'])) $cmd['filter'] = (object) Functions::documentToArray($this->options['filter']);
         self::copy($this->options, $cmd, ['authorizedCollections', 'comment', 'maxTimeMS', 'nameOnly']);
+        if (isset($this->options['batchSize'])) $cmd['cursor'] = ['batchSize' => $this->options['batchSize']];
         $cursor = $server->executeReadCommand($this->databaseName, new Command($cmd), $this->executeOptions(['session']));
         $cursor->setTypeMap(['root' => 'array', 'document' => 'array']);
         return new CachingIterator($cursor);

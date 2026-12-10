@@ -45,14 +45,17 @@ jobs:
 
   unified:
     # the official unified spec tests (mongo-php-library's runner, extended by testsuite/unified/harness.patch with
-    # CMAP / SDAM events, threads and the SDAM and client-backpressure directories) against a three-node replica
-    # set, every test run inside one async runtime
-    name: Official unified spec tests · MongoDB 8 · ${{ matrix.runtime }}
+    # CMAP / SDAM events, threads and the SDAM and client-backpressure directories), every test run inside one async
+    # runtime, against each topology: a three-node replica set, a sharded cluster with two mongos, and the same
+    # cluster behind a load balancer
+    name: Official unified spec tests · MongoDB 8 · ${{ matrix.topology }} · ${{ matrix.runtime }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
+        topology: [replicaset, sharded, load-balanced]
+        runtime: [blocking, swoole, openswoole, swow, amp, react]
         include:
           - { runtime: blocking, image: swoole, php: '8.3' }
           - { runtime: swoole, image: swoole, php: '8.3' }
@@ -60,6 +63,10 @@ jobs:
           - { runtime: swow, image: swow, php: '8.4' }
           - { runtime: amp, image: swoole, php: '8.3', vendor: /opt/amp/vendor/autoload.php }
           - { runtime: react, image: swoole, php: '8.3', vendor: /opt/react/vendor/autoload.php }
+          - { topology: replicaset, services: rs3a rs3b rs3c, uri: 'mongodb://rs3a:27017/?replicaSet=rs3' }
+          - { topology: sharded, services: mongos mongos2, uri: 'mongodb://mongos:27017,mongos2:27017/' }
+          - { topology: load-balanced, services: lb, uri: 'mongodb://lb:27200/?loadBalanced=true',
+              lb_single: 'mongodb://lb:27200/?loadBalanced=true', lb_multi: 'mongodb://lb:27201/?loadBalanced=true' }
     env:
       PHP_VERSION: ${{ matrix.php }}
       SWOOLE_VERSION: '6.2.7'
@@ -67,12 +74,14 @@ jobs:
       MONGO_IMAGE: mongo:8
     steps:
       - uses: actions/checkout@v4
-      - name: Start a three-node MongoDB 8 replica set
-        run: docker compose up -d --wait rs3a rs3b rs3c mongocryptd
+      - name: Start MongoDB 8 (${{ matrix.topology }})
+        run: docker compose up -d --wait ${{ matrix.services }} mongocryptd
       - name: mongo-php-library unified tests (every MongoDB\X class resolves to AsyncMongo\X)
         run: >
           docker compose run --rm --no-deps
-          -e MONGODB_URI='mongodb://rs3a:27017/?replicaSet=rs3'
+          -e MONGODB_URI='${{ matrix.uri }}'
+          -e MONGODB_SINGLE_MONGOS_LB_URI='${{ matrix.lb_single }}'
+          -e MONGODB_MULTI_MONGOS_LB_URI='${{ matrix.lb_multi }}'
           -e SWM_UNIFIED_RUNTIME=${{ matrix.runtime }}
           -e SWM_VENDOR=${{ matrix.vendor }}
           -e PHP_ARGS='-d async_mongo.runtime=auto'

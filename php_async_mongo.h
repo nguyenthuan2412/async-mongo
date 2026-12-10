@@ -231,6 +231,7 @@ typedef struct {
     zval operation_time;   /* Timestamp or UNDEF */
     zval cluster_time;     /* array or UNDEF */
     zend_string *pinned;   /* pinned mongos address */
+    zval recovery_token;   /* sharded transaction: the last recoveryToken a mongos returned */
     zend_bool snapshot;
     zval snapshot_time;    /* atClusterTime of the first snapshot read */
     void *pinned_conn;     /* load balanced mode: connection pinned to the transaction */

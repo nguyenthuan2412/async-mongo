@@ -269,8 +269,9 @@ final class Functions
         }
         try {
             $server = self::selectServer($manager, $options);
-            /* $out / $merge on secondaries requires MongoDB 5.0 (wire version 13) */
-            if (($server->getInfo()['maxWireVersion'] ?? 0) < 13) {
+            /* $out / $merge on secondaries requires MongoDB 5.0 (wire version 13); load-balanced mode requires 5.0
+             * as well, and its server has no hello response before its first connection */
+            if ($server->getType() !== Server::TYPE_LOAD_BALANCER && ($server->getInfo()['maxWireVersion'] ?? 0) < 13) {
                 unset($options['readPreference']);
                 return self::selectServer($manager, $options);
             }

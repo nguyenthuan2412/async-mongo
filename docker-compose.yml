@@ -33,33 +33,43 @@ services:
       <<: *primary
       test: ["CMD", "mongosh", "-u", "root", "-p", "secret", "--quiet", "--eval", "quit(db.adminCommand({ping: 1}).ok ? 0 : 1)"]
 
-  # sharded cluster behind HAProxy (PROXY protocol) for loadBalanced=true
+  # sharded cluster: two mongos (unified tests with useMultipleMongoses), and HAProxy (PROXY protocol) in front of them
+  # for loadBalanced=true: port 27200 reaches the first mongos only, 27201 both
   cfg:
-    image: mongo:7
-    command: mongod --configsvr --replSet cfg --port 27019 --bind_ip_all
+    image: ${MONGO_IMAGE:-mongo:7}
+    command: mongod --configsvr --replSet cfg --port 27019 --bind_ip_all --wiredTigerCacheSizeGB 0.25 --setParameter enableTestCommands=1
     healthcheck:
       <<: *primary
       test: ["CMD", "mongosh", "--port", "27019", "--quiet", "--eval", "try { quit(rs.status().myState === 1 ? 0 : 1) } catch (e) { rs.initiate({_id: 'cfg', configsvr: true, members: [{_id: 0, host: 'cfg:27019'}]}); quit(1) }"]
   shard:
-    image: mongo:7
-    command: mongod --shardsvr --replSet sh --port 27018 --bind_ip_all
+    image: ${MONGO_IMAGE:-mongo:7}
+    command: mongod --shardsvr --replSet sh --port 27018 --bind_ip_all --wiredTigerCacheSizeGB 0.25 --setParameter enableTestCommands=1
     healthcheck:
       <<: *primary
       test: ["CMD", "mongosh", "--port", "27018", "--quiet", "--eval", "try { quit(rs.status().myState === 1 ? 0 : 1) } catch (e) { rs.initiate({_id: 'sh', members: [{_id: 0, host: 'shard:27018'}]}); quit(1) }"]
   mongos:
-    image: mongo:7
-    command: mongos --configdb cfg/cfg:27019 --bind_ip_all --port 27017 --setParameter loadBalancerPort=27016
+    image: ${MONGO_IMAGE:-mongo:7}
+    command: mongos --configdb cfg/cfg:27019 --bind_ip_all --port 27017 --setParameter loadBalancerPort=27016 --setParameter enableTestCommands=1
     depends_on:
       cfg: { condition: service_healthy }
       shard: { condition: service_healthy }
     healthcheck:
       <<: *primary
       test: ["CMD", "mongosh", "--quiet", "--eval", "const s = db.adminCommand({listShards: 1}).shards || []; if (s.length) quit(0); sh.addShard('sh/shard:27018'); quit(1)"]
+  mongos2:
+    image: ${MONGO_IMAGE:-mongo:7}
+    command: mongos --configdb cfg/cfg:27019 --bind_ip_all --port 27017 --setParameter loadBalancerPort=27016 --setParameter enableTestCommands=1
+    depends_on:
+      mongos: { condition: service_healthy }
+    healthcheck:
+      <<: *primary
+      test: ["CMD", "mongosh", "--quiet", "--eval", "quit((db.adminCommand({listShards: 1}).shards || []).length ? 0 : 1)"]
   lb:
     image: haproxy:2.9-alpine
     volumes: ["./docker/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro"]
     depends_on:
       mongos: { condition: service_healthy }
+      mongos2: { condition: service_healthy }
 
   socks:
     image: serjs/go-socks5-proxy

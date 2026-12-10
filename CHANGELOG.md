@@ -95,6 +95,37 @@ total time spent retrying is still what you want.
 - After an operation error, the pool is cleared before the failed connection is checked back in.
 - A `getMore` that fails with a server error now kills the server cursor right away. Before, the kill waited for the
   client's next command.
+- **Sharded transactions:**
+  - the `recoveryToken` a mongos returns is now sent with `commitTransaction` and `abortTransaction`. Without it, a
+    commit retried on another mongos (after a network error, for example) could not find the transaction and failed,
+    although the transaction might have committed;
+  - an error labelled `TransientTransactionError`, or a commit error labelled `UnknownTransactionCommitResult`, now
+    unpins the session from its mongos, so the retried transaction or commit can run on another mongos. Before, it
+    stayed pinned to a mongos that might be down.
+- Load-balanced mode: a connection error (for example `loadBalanced=true` against a server that is not behind a load
+  balancer) is reported as is, instead of turning the topology to "Unknown" and failing with "No suitable server
+  found". The message is the specification's: *driver attempted to initialize in load balancing mode, but the server
+  does not support this mode*.
+- **Load-balanced mode** now passes the whole load balancer specification test suite:
+  - sessions are used from the first command (a load balancer is assumed to support them; MongoDB 5.0+);
+  - a transaction is pinned to its connection by its first command, even when that command fails with a
+    non-transient error. An abort, or a `TransientTransactionError`, releases the connection; a commit keeps it, so
+    that it can be retried;
+  - a cursor keeps its pinned connection after a `getMore` error until it is closed, and `killCursors` runs on that
+    connection;
+  - a network error or a state change error (for example `ShutdownInProgress`) clears only the connections of the
+    failing service (`serviceId`). `ConnectionPoolClearedEvent` carries the `serviceId`, and errors from connections
+    made before that clear are ignored;
+  - an overload error (client backpressure) on a pinned cursor or transaction is retried on its connection;
+  - `aggregate()` with `$out` / `$merge` keeps a secondary read preference before the first connection is made;
+  - the wait queue timeout message gives the number of connections in use by cursors, by transactions and by other
+    operations.
+- `listCollections()` and `listIndexes()` send their `batchSize` option to the server (it was ignored).
+- A `BulkWriteException` caused by a network error has the `ConnectionException` as its previous exception, like
+  ext-mongodb.
+- The exception of a `CommandFailedEvent` no longer keeps the arguments of the functions on its stack trace. A
+  subscriber that stored failed events kept the objects passed to them alive, a cursor for example, which then held
+  its connection.
 - Retrying on a sharded cluster prefers another mongos than the one that failed (server selection
   "deprioritized servers").
 - A retried `commitTransaction` keeps its write concern after an overload error and switches to `w: "majority"` only

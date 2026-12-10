@@ -15,7 +15,7 @@ index fad0cc9..db6c43b 100644
          }
  
 diff --git a/tests/UnifiedSpecTests/Context.php b/tests/UnifiedSpecTests/Context.php
-index cf9bda3..47275a7 100644
+index cf9bda3..f7a4768 100644
 --- a/tests/UnifiedSpecTests/Context.php
 +++ b/tests/UnifiedSpecTests/Context.php
 @@ -12,6 +12,7 @@ use MongoDB\Tests\SpecTests\ClientSideEncryptionSpecTest;
@@ -66,7 +66,18 @@ index cf9bda3..47275a7 100644
              $this->eventObserversByClient[$client]->assert($expectedEvents, $ignoreExtraEvents);
          }
      }
-@@ -186,6 +198,21 @@ final class Context
+@@ -179,6 +191,10 @@ final class Context
+         foreach ($this->eventObserversByClient as $eventObserver) {
+             $eventObserver->start();
+         }
++
++        foreach ($this->swmObserversByClient as $observer) {
++            $observer->start();
++        }
+     }
+ 
+     public function stopEventObservers(): void
+@@ -186,6 +202,21 @@ final class Context
          foreach ($this->eventObserversByClient as $eventObserver) {
              $eventObserver->stop();
          }
@@ -88,7 +99,7 @@ index cf9bda3..47275a7 100644
      }
  
      public function getEventObserverForClient(string $id): EventObserver
-@@ -280,6 +307,7 @@ final class Context
+@@ -280,6 +311,7 @@ final class Context
              assertIsBool($observeSensitiveCommands);
  
              $this->eventObserversByClient[$id] = new EventObserver($observeEvents, $ignoreCommandMonitoringEvents, $observeSensitiveCommands, $id, $this);
@@ -96,7 +107,7 @@ index cf9bda3..47275a7 100644
          }
  
          if (isset($storeEventsAsEntities)) {
-@@ -303,6 +331,9 @@ final class Context
+@@ -303,6 +335,9 @@ final class Context
          }
  
          $client = FunctionalTestCase::createTestClient($uri, $uriOptions, $driverOptions);
@@ -106,6 +117,35 @@ index cf9bda3..47275a7 100644
          $this->entityMap->set($id, $client);
  
          /* Advance the client's cluster time so that operations using an
+@@ -311,7 +346,9 @@ final class Context
+          * time to test entities, so a snapshot read may otherwise be served by
+          * a mongos that has not yet seen the initialData (DRIVERS-2816). This
+          * runs before event observers are started, so it is not observed. */
+-        if ($this->advanceClusterTime !== null) {
++        /* async-mongo: not for clients observing CMAP events, the ping would open their first connection before the
++         * test starts (ext-mongodb has no CMAP events, so upstream does not see it); those tests read no snapshot */
++        if ($this->advanceClusterTime !== null && ! SwmEventObserver::observesCmap($observeEvents ?? [])) {
+             $session = $client->startSession();
+             $session->advanceClusterTime($this->advanceClusterTime);
+             $client->getDatabase('admin')->command(['ping' => 1], ['session' => $session]);
+diff --git a/tests/UnifiedSpecTests/EntityMap.php b/tests/UnifiedSpecTests/EntityMap.php
+index 32b99ff..e99abe7 100644
+--- a/tests/UnifiedSpecTests/EntityMap.php
++++ b/tests/UnifiedSpecTests/EntityMap.php
+@@ -128,6 +128,13 @@ class EntityMap implements ArrayAccess
+         unset($this->map[$cursorId]);
+     }
+ 
++    /* async-mongo: the "close" operation on a change stream entity */
++    public function closeChangeStream(string $id): void
++    {
++        assertInstanceOf(ChangeStream::class, $this[$id]);
++        unset($this->map[$id]);
++    }
++
+     public function getClient(string $clientId): Client
+     {
+         return $this[$clientId];
 diff --git a/tests/UnifiedSpecTests/EventCollector.php b/tests/UnifiedSpecTests/EventCollector.php
 index ca5cf6e..b767feb 100644
 --- a/tests/UnifiedSpecTests/EventCollector.php
@@ -195,7 +235,7 @@ index 2680e89..7c95615 100644
          if ($failPoint->mode !== 'off') {
              $this->failPointsAndServers[] = [$failPoint->configureFailPoint, $server];
 diff --git a/tests/UnifiedSpecTests/Operation.php b/tests/UnifiedSpecTests/Operation.php
-index 8f9c645..45a2a81 100644
+index 8f9c645..ccf7744 100644
 --- a/tests/UnifiedSpecTests/Operation.php
 +++ b/tests/UnifiedSpecTests/Operation.php
 @@ -87,7 +87,6 @@ final class Operation
@@ -228,7 +268,17 @@ index 8f9c645..45a2a81 100644
          }
  
          return $result;
-@@ -236,6 +235,11 @@ final class Operation
+@@ -222,6 +221,9 @@ final class Operation
+         Util::assertArgumentsBySchema(ChangeStream::class, $this->name, $args);
+ 
+         switch ($this->name) {
++            case 'close': // async-mongo: like a cursor, destroying the change stream closes it
++                $this->entityMap->closeChangeStream($this->object);
++                break;
+             case 'iterateUntilDocumentOrError':
+                 return $this->iterateUntilDocumentOrError($changeStream);
+ 
+@@ -236,6 +238,11 @@ final class Operation
          Util::assertArgumentsBySchema(Client::class, $this->name, $args);
  
          switch ($this->name) {
@@ -240,7 +290,7 @@ index 8f9c645..45a2a81 100644
              case 'clientBulkWrite':
                  assertArrayHasKey('models', $args);
                  assertIsArray($args['models']);
-@@ -873,10 +877,75 @@ final class Operation
+@@ -873,10 +880,75 @@ final class Operation
              case 'assertNumberConnectionsCheckedOut':
                  assertArrayHasKey('connections', $args);
                  assertIsInt($args['connections']);
@@ -321,10 +371,10 @@ index 8f9c645..45a2a81 100644
              case 'assertSessionDirty':
                  assertArrayHasKey('session', $args);
 diff --git a/tests/UnifiedSpecTests/UnifiedSpecTest.php b/tests/UnifiedSpecTests/UnifiedSpecTest.php
-index a56a862..f7c4325 100644
+index a56a862..5f40586 100644
 --- a/tests/UnifiedSpecTests/UnifiedSpecTest.php
 +++ b/tests/UnifiedSpecTests/UnifiedSpecTest.php
-@@ -30,19 +30,19 @@ class UnifiedSpecTest extends FunctionalTestCase
+@@ -30,19 +30,22 @@ class UnifiedSpecTest extends FunctionalTestCase
       * @var array<string, string>
       */
      private static array $incompleteTestGroups = [
@@ -334,6 +384,9 @@ index a56a862..f7c4325 100644
 +        'server-discovery-and-monitoring/standalone-logging' => 'async-mongo: log messages are not implemented',
 +        'server-discovery-and-monitoring/sharded-logging' => 'async-mongo: log messages are not implemented',
 +        'server-discovery-and-monitoring/loadbalanced-logging' => 'async-mongo: log messages are not implemented',
++        // streaming (awaited) heartbeats: single-threaded drivers MUST poll (server monitoring specification)
++        'server-discovery-and-monitoring/serverMonitoringMode: connect with serverMonitoringMode=auto >=4.4' => 'async-mongo: single-threaded SDAM polls, it never uses the streaming protocol',
++        'server-discovery-and-monitoring/serverMonitoringMode: connect with serverMonitoringMode=stream >=4.4' => 'async-mongo: single-threaded SDAM polls, it never uses the streaming protocol',
 +        'server-discovery-and-monitoring/interruptInUse' => 'async-mongo: servers are monitored on demand (single-threaded SDAM), there is no background monitor to interrupt connections',
          // Requires afterClusterTime on writes, pending libmongoc support (DRIVERS-3274)
          'causal-consistency/causal consistency write commands include afterClusterTime' => 'afterClusterTime is not sent on writes pending libmongoc support (PHPLIB-1834, DRIVERS-3274)',
@@ -352,7 +405,7 @@ index a56a862..f7c4325 100644
          'crud/bypassDocumentValidation' => 'bypassDocumentValidation is handled by libmongoc (PHPLIB-1576)',
          // GridFS download now wraps file IDs in $eq; the upstream specifications do not expect this yet
          'retryable-reads/gridfs-download:' => 'Upstream specifications not yet updated for $eq-wrapped file IDs (PHPLIB-1929)',
-@@ -82,16 +82,14 @@ class UnifiedSpecTest extends FunctionalTestCase
+@@ -82,16 +85,14 @@ class UnifiedSpecTest extends FunctionalTestCase
          'sessions/snapshot-sessions: Mixed operation with snapshot and snapshotTime' => 'getSnapshotTime not implemented yet (PHPLIB-1725, PHPC-2658)',
          'sessions/snapshot-sessions: Aggregate operation with snapshot' => 'Cluster time is not sent in first command sent out on single-threaded connections (PHPLIB-1725, PHPC-2658)',
          'sessions/snapshot-sessions: Mixed operation with snapshot' => 'Cluster time is not sent in first command sent out on single-threaded connections (PHPLIB-1725, PHPC-2658)',
@@ -371,7 +424,7 @@ index a56a862..f7c4325 100644
          // Requires afterClusterTime on writes in transactions, pending libmongoc support (DRIVERS-3274)
          'transactions/commit: reset session state commit' => 'afterClusterTime is not sent on writes pending libmongoc support (PHPLIB-1834, DRIVERS-3274)',
          'transactions/commit: reset session state abort' => 'afterClusterTime is not sent on writes pending libmongoc support (PHPLIB-1834, DRIVERS-3274)',
-@@ -103,11 +101,7 @@ class UnifiedSpecTest extends FunctionalTestCase
+@@ -103,11 +104,7 @@ class UnifiedSpecTest extends FunctionalTestCase
          'transactions/pin-mongos: remain pinned after non-transient error on commit' => 'Blocked on DRIVERS-2104',
          'transactions/pin-mongos: unpin after transient error within a transaction and commit' => 'isMaster failpoints cannot be disabled',
          // PHPC does not implement CMAP
@@ -384,7 +437,7 @@ index a56a862..f7c4325 100644
          // libmongoc always adds readConcern to aggregate command
          'index-management/search index operations ignore read and write concern: listSearchIndexes ignores read and write concern' => 'libmongoc appends readConcern to aggregate command',
          // Uses an invalid object name
-@@ -156,6 +150,11 @@ class UnifiedSpecTest extends FunctionalTestCase
+@@ -156,6 +153,11 @@ class UnifiedSpecTest extends FunctionalTestCase
              $this->markTestIncomplete(self::$incompleteLoadBalancerTests[$this->dataDescription()]);
          }
  
@@ -396,7 +449,7 @@ index a56a862..f7c4325 100644
          foreach (self::$incompleteTestGroups as $testGroup => $reason) {
              if (str_starts_with(strtolower($this->dataDescription()), strtolower($testGroup))) {
                  $this->markTestIncomplete($reason);
-@@ -163,6 +162,29 @@ class UnifiedSpecTest extends FunctionalTestCase
+@@ -163,6 +165,29 @@ class UnifiedSpecTest extends FunctionalTestCase
          }
      }
  
@@ -440,7 +493,7 @@ index d3dccd3..94b7206 100644
              /* As is done in PHPUnit\Framework\TestCase::runBare(), exceptions
               * other than a select few will indicate a test failure. We cannot
 diff --git a/tests/UnifiedSpecTests/Util.php b/tests/UnifiedSpecTests/Util.php
-index c81ab5d..7446f7d 100644
+index c81ab5d..a3505a5 100644
 --- a/tests/UnifiedSpecTests/Util.php
 +++ b/tests/UnifiedSpecTests/Util.php
 @@ -48,7 +48,15 @@ final class Util
@@ -468,6 +521,29 @@ index c81ab5d..7446f7d 100644
              'clientBulkWrite' => ['models', 'bypassDocumentValidation', 'comment', 'let', 'ordered', 'session', 'verboseResults', 'writeConcern'],
              'createChangeStream' => ['pipeline', 'session', 'fullDocument', 'resumeAfter', 'startAfter', 'startAtOperationTime', 'batchSize', 'collation', 'maxAwaitTimeMS', 'showExpandedEvents'],
              'dropDatabase' => ['comment', 'database', 'session', 'writeConcern'],
+@@ -82,7 +91,7 @@ final class Util
+             'createCollection' => ['collection', 'session', 'capped', 'changeStreamPreAndPostImages', 'clusteredIndex', 'collation', 'expireAfterSeconds', 'indexOptionDefaults', 'max', 'maxTimeMS', 'pipeline', 'size', 'storageEngine', 'timeseries', 'validationAction', 'validationLevel', 'validator', 'viewOn'],
+             'dropCollection' => ['collection', 'session'],
+             'listCollectionNames' => ['authorizedCollections', 'filter', 'maxTimeMS', 'session'],
+-            'listCollections' => ['authorizedCollections', 'filter', 'maxTimeMS', 'session'],
++            'listCollections' => ['authorizedCollections', 'batchSize', 'filter', 'maxTimeMS', 'session'],
+             'modifyCollection' => ['collection', 'changeStreamPreAndPostImages', 'index', 'validator'],
+             // Note: commandName is not used by PHP
+             'runCommand' => ['command', 'commandName', 'readPreference', 'session'],
+@@ -117,11 +126,12 @@ final class Util
+             'updateSearchIndex' => ['name', 'definition'],
+             'insertMany' => ['documents', 'session', 'ordered', 'bypassDocumentValidation', 'comment'],
+             'insertOne' => ['document', 'session', 'bypassDocumentValidation', 'comment'],
+-            'listIndexes' => ['session', 'maxTimeMS', 'comment'],
++            'listIndexes' => ['batchSize', 'session', 'maxTimeMS', 'comment'],
+             'listSearchIndexes' => ['name', 'aggregationOptions'],
+             'mapReduce' => ['map', 'reduce', 'out', 'session', 'bypassDocumentValidation', 'collation', 'finalize', 'jsMode', 'limit', 'maxTimeMS', 'query', 'scope', 'sort', 'verbose', 'comment'],
+         ],
+         ChangeStream::class => [
++            'close' => [],
+             'iterateUntilDocumentOrError' => [],
+         ],
+         Cursor::class => [
 diff --git a/tests/bootstrap.php b/tests/bootstrap.php
 index 93032dc..1bef3ef 100644
 --- a/tests/bootstrap.php

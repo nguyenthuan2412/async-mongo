@@ -531,8 +531,13 @@ void swm_new_command_event(zval *out, int kind, zend_string *name, zend_string *
         zval_ptr_dtor(&d);
     }
     if (kind == 2 && err) {
+        /* no arguments in the trace: a subscriber keeping the event would otherwise keep the caller's arguments
+         * alive (a cursor, with its pinned connection, would only be killed when the event goes away) */
         zval ex;
+        zend_bool ignore_args = EG(exception_ignore_args);
+        EG(exception_ignore_args) = 1;
         swm_error_to_exception(err, &ex);
+        EG(exception_ignore_args) = ignore_args;
         prop_set(o, 8, &ex);
         zval_ptr_dtor(&ex);
     }
@@ -841,10 +846,14 @@ static void cursor_dtor(zend_object *o)
 {
     swm_cursor_obj *c = swm_cursor_from(o);
     zend_objects_destroy_object(o);
-    if (c->client && c->id != 0 && c->server && !c->pinned_conn && !EG(exception)
+    if (c->client && c->id != 0 && c->server && !EG(exception)
         && !(EG(flags) & EG_FLAGS_IN_SHUTDOWN) && swm_client_can_io(c->client)) {
-        cursor_kill_now(c);
+        cursor_kill_now(c); /* load balanced: on the pinned connection, which then goes back to the pool */
         cursor_release_implicit(c);
+        if (c->pinned_conn) {
+            swm_conn_unpin(c->client, c->pinned_conn, 0);
+            c->pinned_conn = NULL;
+        }
     }
 }
 
@@ -981,9 +990,10 @@ static int cursor_getmore(swm_cursor_obj *c, swm_error *err)
         if (err->kind != SWM_ERR_SERVER || err->code == 43 || err->code == 175 || err->code == 237) {
             c->id = 0;
             cursor_release_implicit(c);
-        } else if (c->server && swm_client_can_io(c->client)) {
+        } else if (c->server && !c->pinned_conn && swm_client_can_io(c->client)) {
             /* the server still has the cursor: kill it now rather than when the cursor object goes away (the
-             * exception about to be thrown would defer that to the client's next command) */
+             * exception about to be thrown would defer that to the client's next command). A cursor pinned to a
+             * connection (load balanced) keeps it until it is closed, and is killed then (load balancer spec). */
             cursor_kill_now(c);
             cursor_release_implicit(c);
         }
@@ -1844,6 +1854,7 @@ write_result:
         zval ex, *first = zend_hash_index_find(Z_ARRVAL(st.write_errors), 0);
         zend_string *msg;
         zend_long code;
+        zend_object *prev = NULL;
         if (bulk_fatal) {
             zval *l;
             if (Z_TYPE(err.reply) == IS_ARRAY) {
@@ -1859,7 +1870,19 @@ write_result:
             if (Z_TYPE(err.labels) == IS_ARRAY) {
                 ZEND_HASH_FOREACH_VAL(Z_ARRVAL(err.labels), l) { Z_TRY_ADDREF_P(l); add_next_index_zval(&st.labels, l); } ZEND_HASH_FOREACH_END();
             }
-            swm_error_clear(&err);
+            if (err.kind != SWM_ERR_SERVER) {
+                /* as ext-mongodb: a network error is the previous exception of the BulkWriteException */
+                zend_string *m;
+                swm_error_throw(&err);
+                prev = EG(exception);
+                GC_ADDREF(prev);
+                zend_clear_exception();
+                m = strpprintf(0, "Bulk write failed due to previous %s: %s", ZSTR_VAL(prev->ce->name), ZSTR_VAL(msg));
+                zend_string_release(msg);
+                msg = m;
+            } else {
+                swm_error_clear(&err);
+            }
         } else if (first) {
             msg = zend_string_copy(Z_STR_P(PROP(Z_OBJ_P(first), 2)));
             code = Z_LVAL_P(PROP(Z_OBJ_P(first), 0));
@@ -1878,6 +1901,7 @@ write_result:
         zval_ptr_dtor(return_value);
         ZVAL_UNDEF(return_value);
         zend_throw_exception_object(&ex);
+        if (prev) zend_exception_set_previous(EG(exception), prev);
     }
     goto cleanup;
 fail:
@@ -2824,6 +2848,7 @@ static zend_object *session_create(zend_class_entry *ce)
     ZVAL_UNDEF(&s->operation_time);
     ZVAL_UNDEF(&s->cluster_time);
     ZVAL_UNDEF(&s->snapshot_time);
+    ZVAL_UNDEF(&s->recovery_token);
     s->ended = 1;
     return &s->std;
 }
@@ -2842,6 +2867,7 @@ static void session_free(zend_object *o)
     zval_ptr_dtor(&s->operation_time);
     zval_ptr_dtor(&s->cluster_time);
     zval_ptr_dtor(&s->snapshot_time);
+    zval_ptr_dtor(&s->recovery_token);
     if (s->pinned) zend_string_release(s->pinned);
     zend_object_std_dtor(o);
 }
@@ -2964,6 +2990,8 @@ static int session_start_txn(swm_session_obj *s, zval *options, swm_error *err)
     s->state = SWM_TXN_STARTING;
     s->committed_empty = 0;
     if (s->pinned) { zend_string_release(s->pinned); s->pinned = NULL; }
+    zval_ptr_dtor(&s->recovery_token);
+    ZVAL_UNDEF(&s->recovery_token);
     return SUCCESS;
 }
 
@@ -3016,6 +3044,10 @@ static int session_finish(swm_session_obj *s, const char *cmd_name, zend_bool re
                 }
             }
             if (code != 79 && code != 100) swm_error_add_label(err, "UnknownTransactionCommitResult");
+            if (s->pinned && swm_error_has_label(err, "UnknownTransactionCommitResult")) {
+                zend_string_release(s->pinned);
+                s->pinned = NULL;
+            }
             rc = FAILURE;
         }
         zval_ptr_dtor(&reply);

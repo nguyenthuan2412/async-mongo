@@ -63,6 +63,13 @@ final class SwmEventObserver implements CommandSubscriber, ConnectionPoolSubscri
     private array $observe = [];
     /** @var array<string, string> class short name => spec name */
     private static array $byClass = [];
+    /** like the stock EventObserver: only events of the test's operations, not those of setting up the entities */
+    private bool $started = false;
+
+    public function start(): void
+    {
+        $this->started = true;
+    }
 
     public function __construct(array $observeEvents, private array $ignoreCommands, private Context $context)
     {
@@ -81,8 +88,17 @@ final class SwmEventObserver implements CommandSubscriber, ConnectionPoolSubscri
         return false;
     }
 
+    public static function observesCmap(array $observeEvents): bool
+    {
+        foreach ($observeEvents as $e) {
+            if (isset(self::CMAP[$e])) return true;
+        }
+        return false;
+    }
+
     private function record(object $event): void
     {
+        if (!$this->started) return;
         $short = substr(strrchr(swm_class($event), '\\'), 1);
         $name = self::$byClass[$short] ?? null;
         if ($name === null) return;
