@@ -43,6 +43,9 @@ $rt->main(function () use ($rt, $uri, $seconds, $tasks, $maxPool, $name) {
     $coll = $client->selectCollection('swm_soak', 'items');
     $coll->drop();
     $coll->createIndex(['k' => 1], ['unique' => true, 'sparse' => true]);
+    // the queries select by task: the collection stays small and fast, so a long run measures the driver, not the
+    // server scanning an ever larger collection
+    $coll->createIndex(['w' => 1, 'n' => 1]);
     $server = $client->getManager()->selectServer(new ReadPreference('primary'));
     $openCursors = function () use ($admin): int {
         $s = $admin->selectDatabase('admin')->command(['serverStatus' => 1])->toArray()[0];
@@ -53,21 +56,28 @@ $rt->main(function () use ($rt, $uri, $seconds, $tasks, $maxPool, $name) {
     $ops = $errors = 0;
     $unexpected = [];
     $timeouts = 0;
-    $samples = [];
+    // the samples live in arrays allocated up front: a growing PHP array would itself show as memory growth
+    $cap = (int) ($seconds / 0.5) + 64;
+    $sT = new SplFixedArray($cap); $sMem = new SplFixedArray($cap); $sFds = new SplFixedArray($cap); $sPool = new SplFixedArray($cap);
+    for ($i = 0; $i < $cap; $i++) { $sT[$i] = 0.0; $sMem[$i] = 0; $sFds[$i] = 0; $sPool[$i] = 0; }
+    $ns = 0;
     $start = microtime(true);
     $end = $start + $seconds;
     $warm = $start + min(5.0, $seconds / 3);
 
     // every half second, whichever task gets there (the blocking runtime has only one)
     $lastSample = 0.0;
-    $sample = function () use ($server, $maxPool, &$samples, &$unexpected, &$lastSample) {
+    $sample = function () use ($server, $maxPool, $sT, $sMem, $sFds, $sPool, $cap, &$ns, &$unexpected, &$lastSample) {
         $now = microtime(true);
         if ($now - $lastSample < 0.5) return;
         $lastSample = $now;
         gc_collect_cycles();
         $pool = $server->getPoolStats();
         if ($pool['total'] > $maxPool) $unexpected[] = "pool total {$pool['total']} > maxPoolSize $maxPool";
-        $samples[] = [$now, memory_get_usage(), fds(), $pool['total']];
+        if ($ns < $cap) {
+            $sT[$ns] = $now; $sMem[$ns] = memory_get_usage(); $sFds[$ns] = fds(); $sPool[$ns] = $pool['total'];
+            $ns++;
+        }
     };
 
     $worker = function (int $id) use ($coll, $client, $end, $sample, &$ops, &$errors, &$unexpected, &$timeouts) {
@@ -99,8 +109,8 @@ $rt->main(function () use ($rt, $uri, $seconds, $tasks, $maxPool, $name) {
                         $s = $client->startSession();
                         try {
                             $s->withTransaction(function ($s) use ($coll, $id, $n) {
-                                $coll->insertOne(['w' => $id, 'tx' => $n], ['session' => $s]);
-                                $coll->updateOne(['w' => $id, 'tx' => $n], ['$set' => ['done' => true]], ['session' => $s]);
+                                $coll->insertOne(['w' => $id, 'n' => $n, 'tx' => true], ['session' => $s]);
+                                $coll->updateOne(['w' => $id, 'n' => $n, 'tx' => true], ['$set' => ['done' => true]], ['session' => $s]);
                             });
                         } finally { $s->endSession(); }
                         break;
@@ -138,10 +148,14 @@ $rt->main(function () use ($rt, $uri, $seconds, $tasks, $maxPool, $name) {
     $client->selectDatabase('admin')->command(['ping' => 1]);
     $rt->sleep(0.2);
     $cursorsAfter = $openCursors();
+    $memEnd = memory_get_usage();
+    $fdEnd = fds();
+    $samples = [];
+    for ($i = 0; $i < $ns; $i++) $samples[] = [$sT[$i], $sMem[$i], $sFds[$i], $sPool[$i]];
     $warmSamples = array_values(array_filter($samples, fn ($s) => $s[0] >= $warm));
     $first = $warmSamples[0] ?? $samples[0] ?? [0, memory_get_usage(), fds(), 0];
-    $memGrowth = memory_get_usage() - $first[1];
-    $fdGrowth = fds() - $first[2];
+    $memGrowth = $memEnd - $first[1];
+    $fdGrowth = $fdEnd - $first[2];
     $elapsed = microtime(true) - $start;
     printf("%s: %d tasks, %.0f s, %d operations (%.0f/s), %d expected errors, %d timeouts, memory %+.1f KB after warm-up (peak %.1f MB), fds %+d, pool max %d, server cursors %+d\n",
         $name, count($fns), $elapsed, $ops, $ops / $elapsed, $errors, $timeouts, $memGrowth / 1024,

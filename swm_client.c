@@ -102,6 +102,7 @@ typedef struct _swm_conn {
     zend_bool nonblock;          /* stream is in non blocking mode (revolt / react) */
     zend_bool timed_out;         /* the last failed read / write timed out */
     zend_long server_conn_id;    /* hello "connectionId" (0 = unknown) */
+    int64_t hello_rtt;           /* duration of the handshake's hello in us: the RTT sample of a new monitoring connection */
     zval service_id;             /* hello "serviceId" (load balanced), UNDEF otherwise */
     zend_string *svc_key;        /* load balanced: serviceId as a string, the key of its pool generation */
     uint64_t svc_generation;     /* load balanced: the serviceId's pool generation when the connection was made */
@@ -2761,6 +2762,8 @@ static swm_conn *conn_open(swm_client *c, swm_server *s, zend_bool do_auth, zval
     }
 
     build_hello(c, &cmd, 0, 1, do_auth);
+    /* the round trip of the hello alone: the connect (and TLS) time is not part of the server's RTT */
+    conn->hello_rtt = swm_now_us();
     if (conn_command(c, conn, "admin", &cmd, NULL, &reply, NULL, 0, err) == FAILURE) goto fail_hello;
     if (!c->api_version && !reply_ok(&reply) && zv_long(hfind(&reply, "code"), 0) == 59) {
         /* pre 4.4.2 server: no "hello" command */
@@ -2768,8 +2771,10 @@ static swm_conn *conn_open(swm_client *c, swm_server *s, zend_bool do_auth, zval
         zval_ptr_dtor(&reply);
         conn->legacy_hello = 1;
         build_hello(c, &cmd, 1, 1, do_auth);
+        conn->hello_rtt = swm_now_us();
         if (conn_command(c, conn, "admin", &cmd, NULL, &reply, NULL, 0, err) == FAILURE) goto fail_hello;
     }
+    conn->hello_rtt = swm_now_us() - conn->hello_rtt;
     zval_ptr_dtor(&cmd);
     if (!reply_ok(&reply)) {
         error_from_reply(err, &reply);
@@ -3079,7 +3084,7 @@ static int64_t server_min_rtt(swm_server *s)
 static int tv_compare(zval *a, zval *b);
 
 /* applies a hello reply to the server's description; 0: ignored, an older topologyVersion than the one known */
-static int server_update(swm_client *c, swm_server *s, zval *reply, int64_t rtt)
+static int server_update(swm_client *c, swm_server *s, zval *reply, int64_t rtt, zend_bool sample)
 {
     zval *v;
     if ((v = hfind(reply, "topologyVersion")) && tv_compare(v, &s->tv) == -1) return 0;
@@ -3108,7 +3113,7 @@ static int server_update(swm_client *c, swm_server *s, zval *reply, int64_t rtt)
     if (s->set_name) { zend_string_release(s->set_name); s->set_name = NULL; }
     if ((v = hfind(reply, "setName")) && Z_TYPE_P(v) == IS_STRING) s->set_name = zend_string_copy(Z_STR_P(v));
     s->rtt = s->rtt == 0 ? rtt : (rtt + 4 * s->rtt) / 5;
-    s->rtt_samples[s->rtt_n++ % 10] = rtt;
+    if (sample) s->rtt_samples[s->rtt_n++ % 10] = rtt; /* CSOT minimum RTT: this client's own measurements only */
     s->max_wire = zv_long(hfind(reply, "maxWireVersion"), 0);
     s->max_bson = zv_long(hfind(reply, "maxBsonObjectSize"), 16 * 1024 * 1024);
     s->max_msg = zv_long(hfind(reply, "maxMessageSizeBytes"), SWM_MAX_MESSAGE);
@@ -3147,6 +3152,7 @@ static void server_check(swm_client *c, swm_server *s)
     swm_error err;
     zval reply, prev;
     int64_t t0 = swm_now_us();
+    int64_t hello_rtt = -1; /* the RTT sample: the hello's round trip alone */
     int ok = FAILURE;
     zend_bool sdam = has_sdam(c);
     zend_string *prev_sig = sdam ? server_signature_str(s) : NULL;
@@ -3166,14 +3172,18 @@ static void server_check(swm_client *c, swm_server *s)
     if (s->monitor) {
         zval cmd;
         swm_conn *m = s->monitor;
+        int64_t h0;
         build_hello(c, &cmd, m->legacy_hello, 0, 0);
+        h0 = swm_now_us();
         ok = conn_command(c, m, "admin", &cmd, NULL, &reply, NULL, 0, &err);
+        hello_rtt = swm_now_us() - h0;
         zval_ptr_dtor(&cmd);
         if (ok == FAILURE || m->broken) {
             if (s->monitor == m) s->monitor = NULL;
             conn_close(m);
             if (Z_TYPE(reply) != IS_UNDEF) { zval_ptr_dtor(&reply); ZVAL_UNDEF(&reply); }
             ok = FAILURE;
+            hello_rtt = -1;
             swm_error_clear(&err);
             t0 = swm_now_us();
         }
@@ -3184,6 +3194,7 @@ static void server_check(swm_client *c, swm_server *s)
             if (s->monitor) conn_close(s->monitor);
             s->monitor = m;
             ok = SUCCESS;
+            hello_rtt = m->hello_rtt; /* not the connect time */
         }
     }
     if (sdam) {
@@ -3194,7 +3205,7 @@ static void server_check(swm_client *c, swm_server *s)
         zval_ptr_dtor(&ev);
     }
     if (ok == SUCCESS) {
-        server_update(c, s, &reply, swm_now_us() - t0);
+        server_update(c, s, &reply, hello_rtt >= 0 ? hello_rtt : swm_now_us() - t0, 1);
     } else {
         /* Server Monitoring spec: a check that timed out also interrupts the connections in use */
         server_set_unknown(c, s, err.msg ? ZSTR_VAL(err.msg) : "unknown error", err.kind == SWM_ERR_TIMEOUT ? 2 : 1);
@@ -4542,7 +4553,7 @@ void swm_client_sdam_test(swm_client *c, zend_string *op, zval *arg, zval *ret, 
             zval prev;
             if (sdam) server_desc(s, &prev);
             if (zend_hash_num_elements(Z_ARRVAL_P(h)) == 0) server_set_unknown(c, s, "network error", 1);
-            else applied = server_update(c, s, h, 1000);
+            else applied = server_update(c, s, h, 1000, 1);
             if (sdam) {
                 zend_string *sig = server_signature_str(s);
                 if (!zend_string_equals(sig, prev_sig)) {
@@ -4985,7 +4996,7 @@ static void persist_restore(swm_client *c)
         s = find_server(c, addr);
         zend_string_release(addr);
         if (s && swm_bson_decode(sn->v[i].hello, sn->v[i].hello_len, &hello, &e) == SUCCESS) {
-            server_update(c, s, &hello, sn->v[i].rtt);
+            server_update(c, s, &hello, sn->v[i].rtt, 0); /* a snapshot of an earlier client: no RTT sample */
             s->last_update = sn->at;
             zval_ptr_dtor(&hello);
         }

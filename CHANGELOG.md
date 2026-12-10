@@ -106,6 +106,11 @@ total time spent retrying is still what you want.
 
 ### Fixed
 
+- `timeoutMS` short-circuit (the remaining time below the server's minimum round trip time): a server's RTT samples
+  are the round trip of the `hello` alone. A check that had to open a new monitoring connection counted the connect
+  time too, and a snapshot of the topology kept across requests added an earlier client's RTT, either of which could
+  make an operation fail at once with plenty of time left.
+
 - AMPHP and ReactPHP before PHP 8.4: a cursor left open and freed by the cycle collector (`gc_collect_cycles()`, or the
   automatic collection) sent its `killCursors` from the destructor, where PHP does not allow a Fiber switch. The wait
   for a pooled connection then held the whole event loop, and with every connection in use the other tasks timed out
