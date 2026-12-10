@@ -150,6 +150,7 @@ $rt->main(function () use ($rt, $uri, $seconds, $tasks, $maxPool, $name) {
     $cursorsAfter = $openCursors();
     $memEnd = memory_get_usage();
     $fdEnd = fds();
+    $poolEnd = $server->getPoolStats()['total'];
     $samples = [];
     for ($i = 0; $i < $ns; $i++) $samples[] = [$sT[$i], $sMem[$i], $sFds[$i], $sPool[$i]];
     $warmSamples = array_values(array_filter($samples, fn ($s) => $s[0] >= $warm));
@@ -175,7 +176,10 @@ $rt->main(function () use ($rt, $uri, $seconds, $tasks, $maxPool, $name) {
         printf("  memory trend over the run: %+.1f KB\n", $trend / 1024);
         if ($trend > 1048576) $fail[] = sprintf('memory keeps growing: %+.1f MB between the start and the end of the run', $trend / 1048576);
     }
-    if ($fdGrowth > 2) $fail[] = "$fdGrowth more open descriptors than after the warm-up";
+    // the pool may still grow after the warm-up (up to maxPoolSize): its new connections are not a leak
+    $poolGrowth = max(0, $poolEnd - $first[3]);
+    if (getenv("SWM_SOAK_DEBUG")) printf("  pool at warm-up %d, at the end %d, fds at warm-up %d, at the end %d\n", $first[3], $poolEnd, $first[2], $fdEnd);
+    if ($fdGrowth - $poolGrowth > 2) $fail[] = "$fdGrowth more open descriptors than after the warm-up (the pool grew by $poolGrowth)";
     if ($cursorsAfter > $cursorsBefore) $fail[] = ($cursorsAfter - $cursorsBefore) . ' cursors left open on the server';
     $coll->drop();
     $client->getManager()->close();
