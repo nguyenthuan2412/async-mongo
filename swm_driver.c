@@ -850,12 +850,15 @@ static void cursor_adopt_implicit(zval *cursor, swm_exec_opts *o)
     if (c->id == 0) cursor_release_implicit(c);
 }
 
-/* killCursors on the cursor's server (and session), errors are ignored */
+/* killCursors on the cursor's server (and session), errors are ignored. When the task cannot wait for a pooled
+ * connection here (a destructor run by the cycle collector, before PHP 8.4, under an event loop on Fibers), the kill
+ * goes with the client's next command. */
 static void cursor_kill_now(swm_cursor_obj *c)
 {
     zval cmd, ids, idz, reply;
     swm_exec_opts o;
     swm_error err;
+    int64_t id = c->id;
     memset(&o, 0, sizeof(o));
     swm_error_init(&err);
     array_init(&cmd);
@@ -871,6 +874,7 @@ static void cursor_kill_now(swm_cursor_obj *c)
     else if (c->has_implicit) o.implicit_in = &c->implicit;
     c->id = 0;
     if (swm_execute(c->client, c->db, &cmd, &o, &reply, NULL, NULL, &err) == SUCCESS) zval_ptr_dtor(&reply);
+    else if ((err.flags & SWM_ERRF_NO_WAIT) && c->server) swm_client_queue_kill(c->client, c->server, c->db, c->coll, id);
     if (o.pinned_dead) c->pinned_conn = NULL;
     swm_error_clear(&err);
     zval_ptr_dtor(&cmd);
@@ -2872,7 +2876,10 @@ PHP_METHOD(AsyncMongo_Driver_Manager, close)
 {
     swm_manager_obj *m = THIS_MANAGER();
     ZEND_PARSE_PARAMETERS_NONE();
-    if (m->client) swm_client_close(m->client);
+    if (m->client) {
+        swm_client_flush_kills(m->client);
+        swm_client_close(m->client);
+    }
 }
 
 /* ======================================================== Server methods */

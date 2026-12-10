@@ -133,6 +133,7 @@ typedef struct {
                                   * but must not change the server description (CMAP PoolClearedError) */
 #define SWM_ERRF_POOL         2 /* the pool itself failed the check out (wait queue timeout, closed): no SDAM update */
 #define SWM_ERRF_HANDSHAKE    4 /* failed while establishing a new connection (connect, TLS, hello, auth) */
+#define SWM_ERRF_NO_WAIT      8 /* the check out had to wait where the task cannot (swm_rt_can_suspend() is false) */
 
 void swm_error_init(swm_error *e);
 void swm_error_clear(swm_error *e);
@@ -351,6 +352,7 @@ void swm_conn_unpin(swm_client *c, void *conn, zend_bool close);
 zend_bool swm_client_load_balanced(swm_client *c);
 int64_t swm_client_timeout_us(swm_client *c); /* client timeoutMS in us, 0 = none */
 zend_bool swm_client_can_io(swm_client *c);
+void swm_client_flush_kills(swm_client *c);
 void swm_client_queue_kill(swm_client *c, zend_string *server, zend_string *db, zend_string *coll, int64_t id);
 zend_long swm_client_max_batch(swm_client *c);
 zend_long swm_client_max_bson(swm_client *c);

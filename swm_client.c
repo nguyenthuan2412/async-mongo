@@ -4368,6 +4368,10 @@ static swm_conn *pool_checkout(swm_client *c, swm_server *s, int64_t op_deadline
             int r;
             if (now >= deadline) { fail = "timeout"; break; }
             if (w.permit) { w.permit = 0; continue; }
+            /* the task cannot be suspended here (a destructor run by the cycle collector before PHP 8.4, under an
+             * event loop on Fibers): polling would hold the whole loop, and the connections other tasks hold would
+             * never come back. Fail at once. */
+            if (!swm_rt_can_suspend()) { fail = "noWait"; break; }
             if (Z_TYPE(w.parker) == IS_UNDEF && swm_rt_parker_new(&w.parker) == FAILURE) ZVAL_UNDEF(&w.parker);
             r = Z_TYPE(w.parker) != IS_UNDEF ? swm_rt_park(&w.parker, deadline - now) : -2;
             if (r == -2) swm_sleep_us(MIN(1000, deadline - now)); /* no way to suspend: poll (blocking runtime) */
@@ -4381,7 +4385,7 @@ static swm_conn *pool_checkout(swm_client *c, swm_server *s, int64_t op_deadline
         if (wake) wq_wake_head(s); /* the new head, or the next waiter to fail after a clear */
     }
     if (fail) {
-        cmap_emit(c, s, CMAP_CHECKOUT_FAILED, 0, swm_now_us() - t0, fail);
+        cmap_emit(c, s, CMAP_CHECKOUT_FAILED, 0, swm_now_us() - t0, strcmp(fail, "noWait") ? fail : "timeout");
         if (!strcmp(fail, "timeout") && c->load_balanced) {
             /* load balancer spec: say what holds the connections */
             int in_use = s->total - s->idle_count - s->pending;
@@ -4393,6 +4397,10 @@ static swm_conn *pool_checkout(swm_client *c, swm_server *s, int64_t op_deadline
         } else if (!strcmp(fail, "timeout")) {
             swm_error_set(err, SWM_ERR_TIMEOUT, 0, "Timed out while checking out a connection from connection pool");
             err->flags |= SWM_ERRF_POOL;
+        } else if (!strcmp(fail, "noWait")) {
+            swm_error_set(err, SWM_ERR_TIMEOUT, 0, "Cannot wait for a connection to %s here: no Fiber switch is "
+                          "allowed (a destructor called by the cycle collector?)", ZSTR_VAL(s->address));
+            err->flags |= SWM_ERRF_POOL | SWM_ERRF_NO_WAIT;
         } else if (!strcmp(fail, "poolClosed")) {
             swm_error_set(err, SWM_ERR_NETWORK, 0, "Attempted to check out a connection from closed connection pool");
             err->flags |= SWM_ERRF_POOL;
@@ -5163,12 +5171,20 @@ swm_client *swm_client_create(zend_string *uri, zval *uri_options, zval *driver_
 void swm_client_addref(swm_client *c) { c->refcount++; }
 
 
-/* Commands may be sent now (not closed, not in module shutdown, the task may wait for the reply) */
+/* Commands may be sent now (not closed, not in module shutdown) */
 zend_bool swm_client_can_io(swm_client *c)
 {
-    return !c->closed && !g_shutting_down && swm_rt_can_suspend();
+    return !c->closed && !g_shutting_down;
 }
 
+
+static void flush_kill_queue(swm_client *c);
+
+/* Manager::close(): the cursors whose kill was put off are killed before the connections go */
+void swm_client_flush_kills(swm_client *c)
+{
+    if (!c->closed && !g_shutting_down && !(EG(flags) & EG_FLAGS_IN_SHUTDOWN)) flush_kill_queue(c);
+}
 
 void swm_client_close(swm_client *c)
 {
@@ -5489,6 +5505,9 @@ static void flush_kill_queue(swm_client *c)
         o.no_flush = 1;
         if (swm_execute(c, Z_STR_P(zend_hash_index_find(Z_ARRVAL_P(e), 1)), &cmd, &o, &reply, NULL, NULL, &err) == SUCCESS) {
             zval_ptr_dtor(&reply);
+        } else if (err.flags & SWM_ERRF_NO_WAIT) {
+            Z_ADDREF_P(e); /* no connection could be waited for here: with a later command */
+            add_next_index_zval(&c->kill_queue, e);
         }
         swm_error_clear(&err);
         zval_ptr_dtor(&cmd);

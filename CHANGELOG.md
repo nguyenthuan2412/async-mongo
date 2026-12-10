@@ -109,7 +109,9 @@ total time spent retrying is still what you want.
 - AMPHP and ReactPHP before PHP 8.4: a cursor left open and freed by the cycle collector (`gc_collect_cycles()`, or the
   automatic collection) sent its `killCursors` from the destructor, where PHP does not allow a Fiber switch. The wait
   for a pooled connection then held the whole event loop, and with every connection in use the other tasks timed out
-  waiting for the pool. Such a cursor is now killed with the client's next command.
+  waiting for the pool. A check out that would have to wait where no Fiber switch is allowed now fails at once; such a
+  cursor's `killCursors` goes with the client's next command (or `Manager::close()`). A kill that needs no waiting
+  (a free connection, a load balanced cursor's pinned connection) is still sent right away.
 
 - With `timeoutMS`, an operation whose deadline expired while waiting for the reply is no longer retried. The
   coroutine runtimes' timers can fire a little before the deadline, and a retryable read was then sent again.

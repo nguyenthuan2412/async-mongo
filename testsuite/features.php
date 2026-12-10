@@ -83,8 +83,9 @@ Swoole\Coroutine\run(function () {
         $m->executeCommand('admin', new Command(['ping' => 1]));
         $m->close();
         // SDAM monitoring spec: the first topology change starts from an empty "Unknown" description (to the initial
-        // ReplicaSetNoPrimary, replicaSet is set); closing reports every server closed and the topology "Unknown"
-        ok($sub->e === ['topologyOpening', 'serverOpening', 'topologyChanged:ReplicaSetNoPrimary', 'hbStarted', 'hbSucceeded',
+        // ReplicaSetNoPrimary, replicaSet is set) and comes before the servers' opening events; closing reports every
+        // server closed and the topology "Unknown"
+        ok($sub->e === ['topologyOpening', 'topologyChanged:ReplicaSetNoPrimary', 'serverOpening', 'hbStarted', 'hbSucceeded',
             'serverChanged', 'topologyChanged:ReplicaSetWithPrimary', 'serverClosed', 'topologyChanged:Unknown', 'topologyClosed'], json_encode($sub->e));
     });
     t('maxStalenessSeconds', null, function () use ($RS) {

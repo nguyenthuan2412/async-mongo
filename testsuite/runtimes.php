@@ -178,6 +178,8 @@ $rt->main(function () use ($rt, $uri, $sep, $concurrent) {
         $c = (new Client($uri . $sep . 'maxPoolSize=2&waitQueueTimeoutMS=5000'))->selectCollection('swm_rt', 'gc');
         $c->drop();
         $c->insertMany(array_map(fn ($i) => ['i' => $i], range(1, 50)));
+        $openCursors = fn () => (int) $c->getManager()->executeCommand('admin', new AsyncMongo\Driver\Command(['serverStatus' => 1]))->toArray()[0]->metrics->cursor->open->total;
+        $before = $openCursors();
         $t = microtime(true);
         $r = $rt->parallel(array_map(fn ($w) => function () use ($c) {
             for ($n = 0; $n < 5; $n++) {
@@ -194,6 +196,10 @@ $rt->main(function () use ($rt, $uri, $sep, $concurrent) {
         $el = microtime(true) - $t;
         ok($r === array_fill(0, 4, true), json_encode($r));
         ok($el < 4.0, sprintf('took %.2fs: tasks waited for the pool', $el));
+        // every cursor was killed, at once or with a later command
+        $c->countDocuments([]);
+        $open = $openCursors() - $before;
+        ok($open <= 0, "$open cursors left open on the server");
     });
 
     $tls = getenv('SWM_TLS_HOST');
