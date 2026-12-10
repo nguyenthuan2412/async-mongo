@@ -167,10 +167,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        php: ['8.1', '8.3', '8.5']
+        include:
+          - { php: '8.1', swoole: '5.1.7' }   # Swoole 6 needs PHP 8.2
+          - { php: '8.3', swoole: '6.2.7' }
+          - { php: '8.5', swoole: '6.2.7' }
     env:
       PHP_VERSION: ${{ matrix.php }}
-      SWOOLE_VERSION: '6.2.7'
+      SWOOLE_VERSION: ${{ matrix.swoole }}
       ASYNC_RUNTIME: swoole
     steps:
       - uses: actions/checkout@v4

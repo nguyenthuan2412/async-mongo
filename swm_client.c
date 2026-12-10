@@ -901,7 +901,7 @@ static zend_string *srv_allowed_suffix(zend_string *v, swm_error *err)
     }
     if (!memchr(ZSTR_VAL(n), '.', ZSTR_LEN(n))) {
         zend_bool ok = 0;
-        for (int i = 0; single[i]; i++) if (zend_string_equals_cstr(n, single[i], strlen(single[i]))) ok = 1;
+        for (int i = 0; single[i]; i++) if (ZSTR_LEN(n) == strlen(single[i]) && !memcmp(ZSTR_VAL(n), single[i], ZSTR_LEN(n))) ok = 1;
         if (!ok) {
             swm_error_set(err, SWM_ERR_ARG, 0, "srvAllowedHostsSuffix \"%s\" must have at least two labels", ZSTR_VAL(n));
             zend_string_release(n);
@@ -4334,8 +4334,16 @@ static swm_server *select_server(swm_client *c, readpref *rp, zend_bool write, z
                 if (!c->scanning && !c->bg_scan) {
                     c->bg_scan = 1;
                     if (spawn_task(c, NULL) == FAILURE) {
+                        /* the scan runs here: it may remove the server just picked (SDAM, SRV polling) */
+                        swm_server *keep = s;
                         c->bg_scan = 0;
+                        server_addref(keep);
                         topology_scan(c);
+                        if (keep->removed) {
+                            s = pinned ? find_server(c, pinned) : pick(c, rp, write);
+                            if (pinned && s && s->type == SRV_UNKNOWN) s = NULL;
+                        }
+                        server_release(keep);
                     }
                 }
             } else if (!(s && c->scanning)) {
