@@ -76,7 +76,7 @@ connection handling and cursors. Sockets are PHP streams: coroutine runtimes hoo
 | OS | Linux, macOS (x86_64 and arm64) |
 | Async runtime (optional) | Swoole 5.1 / 6.x, OpenSwoole 22+, Swow 1.x / 2.x, AMPHP v3 (`amphp/amp`) or ReactPHP (`react/async` 4). For TLS under Swoole / OpenSwoole the extension must be built with OpenSSL: `pecl install -D 'enable-openssl="yes"' swoole` |
 | zlib | required |
-| Optional | `ext-intl` (SASLprep for non-ASCII passwords), `ext-zstd` (zstd compression), MIT Kerberos (GSSAPI), libmongocrypt ≥ 1.8 (CSFLE / Queryable Encryption) |
+| Optional | `ext-intl` (SASLprep for non-ASCII passwords), `ext-zstd` (zstd compression), MIT Kerberos (GSSAPI), libmongocrypt ≥ 1.8 (CSFLE / Queryable Encryption; 1.13+ for KMS retries, `keyExpirationMS`, `$lookup` and encrypted client `bulkWrite`) |
 
 ## Installation
 
@@ -134,7 +134,7 @@ Build options (all optional; `auto` enables a feature when its library is found)
 | Option | Needs | Enables |
 |---|---|---|
 | `--with-async-mongo-gssapi[=DIR]` | MIT Kerberos (`libkrb5-dev`, `brew install krb5`) | `authMechanism=GSSAPI` |
-| `--with-async-mongo-mongocrypt[=DIR]` | libmongocrypt ≥ 1.8 (pkg-config or prefix) | `ClientEncryption`, `autoEncryption` |
+| `--with-async-mongo-mongocrypt[=DIR]` | libmongocrypt ≥ 1.8, 1.13+ recommended (pkg-config or prefix) | `ClientEncryption`, `autoEncryption` |
 
 ```sh
 ./build.sh --with-async-mongo-gssapi --with-async-mongo-mongocrypt=/opt/libmongocrypt
@@ -396,6 +396,20 @@ Set them in the connection string (`?maxPoolSize=50`) or in the `$uriOptions` ar
 
 `timeoutMS`, if you use it, limits the whole operation, including the time spent waiting for a connection. When it is
 set, it takes the place of `waitQueueTimeoutMS`.
+
+`timeoutMS` (client-side operations timeout) can be set in the URI, as a `Database`, `Collection` or `GridFS\Bucket`
+option, as a session's `defaultTimeoutMS` and on each operation; the closest one applies, and `0` means no limit.
+Retryable reads and writes are retried until it expires, and the deprecated `maxTimeMS`, `wTimeoutMS` and
+`socketTimeoutMS` are ignored while it is set. For cursors, `timeoutMode` picks what it covers: `cursorLifetime` (the
+default: the cursor and all of its `getMore`s) or `iteration` (each batch, the default of tailable cursors and change
+streams). `withTransaction()` runs within one `timeoutMS`. GridFS operations take no per-call `timeoutMS`: each of their
+commands gets the bucket's.
+
+```php
+$users = $client->selectCollection('app', 'users', ['timeoutMS' => 2000]);
+$users->findOne(['_id' => $id]);                                  // within 2 s, retries included
+$cursor = $users->find([], ['timeoutMS' => 500, 'timeoutMode' => 'iteration']);   // 500 ms per batch
+```
 
 ```php
 $client = new AsyncMongo\Client(

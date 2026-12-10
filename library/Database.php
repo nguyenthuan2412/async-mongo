@@ -34,6 +34,9 @@ class Database
     private array $typeMap;
     private WriteConcern $writeConcern;
 
+    /** CSOT: timeoutMS of this database, inherited by its operations (null: the client's) */
+    private ?int $timeoutMS = null;
+
     public function __construct(private Manager $manager, private string $databaseName, array $options = [])
     {
         if ($databaseName === '') throw new InvalidArgumentException('$databaseName is invalid: ' . $databaseName);
@@ -45,6 +48,15 @@ class Database
         $this->readPreference = $options['readPreference'] ?? $manager->getReadPreference();
         $this->typeMap = $options['typeMap'] ?? self::$defaultTypeMap;
         $this->writeConcern = $options['writeConcern'] ?? $manager->getWriteConcern();
+        if (isset($options['timeoutMS']) && (!is_int($options['timeoutMS']) || $options['timeoutMS'] < 0)) throw InvalidArgumentException::invalidType('"timeoutMS" option', $options['timeoutMS'], 'non-negative integer');
+        $this->timeoutMS = $options['timeoutMS'] ?? null;
+    }
+
+    /** CSOT: an operation without its own timeoutMS uses this one's */
+    private function withTimeout(array $options): array
+    {
+        if ($this->timeoutMS !== null && !array_key_exists('timeoutMS', $options)) $options['timeoutMS'] = $this->timeoutMS;
+        return $options;
     }
 
     public function __debugInfo(): array
@@ -66,7 +78,7 @@ class Database
     private function inherit(array $options): array
     {
         return $options + ['readConcern' => $this->readConcern, 'readPreference' => $this->readPreference, 'typeMap' => $this->typeMap,
-            'writeConcern' => $this->writeConcern];
+            'writeConcern' => $this->writeConcern] + ($this->timeoutMS !== null ? ['timeoutMS' => $this->timeoutMS] : []);
     }
 
     private function writeOptions(array $options): array
@@ -79,6 +91,7 @@ class Database
     /** Runs an aggregation framework pipeline on the database for stages that do not require an underlying collection. */
     public function aggregate(array $pipeline, array $options = []): CursorInterface
     {
+        $options = $this->withTimeout($options);
         $hasWrite = Functions::isLastPipelineOperatorWrite($pipeline);
         $inTx = Functions::isInTransaction($options);
         if (!isset($options['readPreference']) && !$inTx) $options['readPreference'] = $this->readPreference;
@@ -92,6 +105,7 @@ class Database
     /** Executes a command on this database (always on the primary unless a readPreference is given). */
     public function command(array|object $command, array $options = []): CursorInterface
     {
+        $options = $this->withTimeout($options);
         if (!isset($options['typeMap'])) $options['typeMap'] = $this->typeMap;
         $server = Functions::selectServer($this->manager, $options);
         return (new DatabaseCommand($this->databaseName, $command, $options))->execute($server);
@@ -99,6 +113,7 @@ class Database
 
     public function createCollection(string $collectionName, array $options = []): array|object
     {
+        $options = $this->withTimeout($options);
         $options = $this->writeOptions($options);
         if (!isset($options['encryptedFields'])) {
             $ef = Functions::encryptedFieldsFromMap($this->manager, $this->databaseName, $collectionName);
@@ -110,7 +125,7 @@ class Database
         }
         // Queryable Encryption: state collections, the collection itself, then the __safeContent__ index
         $ef = Functions::documentToArray($options['encryptedFields']);
-        $aux = array_intersect_key($options, ['session' => 1, 'writeConcern' => 1]);
+        $aux = array_intersect_key($options, ['session' => 1, 'writeConcern' => 1, 'timeoutMS' => 1]);
         foreach (Functions::encryptedStateCollections($collectionName, $ef) as $state) {
             (new CreateCollection($this->databaseName, $state, $aux + ['clusteredIndex' => ['key' => ['_id' => 1], 'unique' => true]]))->execute($server);
         }
@@ -150,12 +165,14 @@ class Database
 
     public function drop(array $options = []): array|object
     {
+        $options = $this->withTimeout($options);
         $options = $this->writeOptions($options);
         return (new DropDatabase($this->databaseName, $options))->execute(Functions::selectServer($this->manager, $options));
     }
 
     public function dropCollection(string $collectionName, array $options = []): array|object
     {
+        $options = $this->withTimeout($options);
         $options = $this->writeOptions($options);
         return Functions::dropCollection($this->manager, $this->databaseName, $collectionName, $options);
     }
@@ -169,22 +186,26 @@ class Database
 
     public function listCollectionNames(array $options = []): \Iterator
     {
+        $options = $this->withTimeout($options);
         return (new ListCollectionNames($this->databaseName, $options))->execute(Functions::selectServer($this->manager, $options));
     }
 
     public function listCollections(array $options = []): CollectionInfoIterator
     {
+        $options = $this->withTimeout($options);
         return (new ListCollections($this->databaseName, $options))->execute(Functions::selectServer($this->manager, $options));
     }
 
     public function modifyCollection(string $collectionName, array $collectionOptions, array $options = []): array|object
     {
+        $options = $this->withTimeout($options);
         $options = $this->writeOptions($options);
         return (new ModifyCollection($this->databaseName, $collectionName, $collectionOptions, $options))->execute(Functions::selectServer($this->manager, $options));
     }
 
     public function renameCollection(string $fromCollectionName, string $toCollectionName, ?string $toDatabaseName = null, array $options = []): array|object
     {
+        $options = $this->withTimeout($options);
         $options = $this->writeOptions($options);
         return (new RenameCollection($this->databaseName, $fromCollectionName, $toDatabaseName ?? $this->databaseName, $toCollectionName, $options))
             ->execute(Functions::selectServer($this->manager, $options));
@@ -205,12 +226,13 @@ class Database
     public function selectGridFSBucket(array $options = []): Bucket
     {
         $options += ['readConcern' => $this->readConcern, 'readPreference' => $this->readPreference, 'typeMap' => $this->typeMap,
-            'writeConcern' => $this->writeConcern];
+            'writeConcern' => $this->writeConcern] + ($this->timeoutMS !== null ? ['timeoutMS' => $this->timeoutMS] : []);
         return new Bucket($this->manager, $this->databaseName, $options);
     }
 
     public function watch(array $pipeline = [], array $options = []): ChangeStream
     {
+        $options = $this->withTimeout($options);
         $inTx = Functions::isInTransaction($options);
         if (!isset($options['readPreference']) && !$inTx) $options['readPreference'] = $this->readPreference;
         if (!isset($options['readConcern']) && !$inTx && !$this->readConcern->isDefault()) $options['readConcern'] = $this->readConcern;

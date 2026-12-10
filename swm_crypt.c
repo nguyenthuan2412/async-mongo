@@ -370,6 +370,9 @@ static int run_ctx(swm_crypt *cr, mongocrypt_ctx_t *ctx, zend_string *db, zend_s
             case MONGOCRYPT_CTX_ERROR:
                 return ctx_err(ctx, err, "Encryption error");
             case MONGOCRYPT_CTX_NEED_MONGO_COLLINFO:
+#ifdef SWM_HAVE_MONGOCRYPT_COLLINFO_DB
+            case MONGOCRYPT_CTX_NEED_MONGO_COLLINFO_WITH_DB:
+#endif
             case MONGOCRYPT_CTX_NEED_MONGO_KEYS:
             case MONGOCRYPT_CTX_NEED_MONGO_MARKINGS: {
                 mongocrypt_ctx_state_t state = mongocrypt_ctx_state(ctx);
@@ -407,14 +410,29 @@ static int run_ctx(swm_crypt *cr, mongocrypt_ctx_t *ctx, zend_string *db, zend_s
                     mongocrypt_binary_destroy(rb);
                     zend_string_release(raw);
                     zval_ptr_dtor(&reply);
-                } else if (state == MONGOCRYPT_CTX_NEED_MONGO_COLLINFO) {
+                } else if (state != MONGOCRYPT_CTX_NEED_MONGO_KEYS) {
+                    /* collection info, from the command's database or (bulkWrite) the one libmongocrypt names */
+                    zend_string *cdb = zend_string_copy(db);
                     mongocrypt_binary_destroy(op);
+#ifdef SWM_HAVE_MONGOCRYPT_COLLINFO_DB
+                    if (state == MONGOCRYPT_CTX_NEED_MONGO_COLLINFO_WITH_DB) {
+                        const char *name = mongocrypt_ctx_mongo_db(ctx);
+                        if (!name) { zend_string_release(cdb); zval_ptr_dtor(&opdoc); return ctx_err(ctx, err, "mongo_db"); }
+                        zend_string_release(cdb);
+                        cdb = zend_string_init(name, strlen(name), 0);
+                    }
+#endif
                     array_init(&cmd);
                     add_assoc_long(&cmd, "listCollections", 1);
                     add_assoc_zval(&cmd, "filter", &opdoc);
-                    rc = run_cursor(cr->owner, db, &cmd, 0, feed_ctx, ctx, err);
+                    rc = run_cursor(cr->owner, cdb, &cmd, 0, feed_ctx, ctx, err);
+                    zend_string_release(cdb);
                     zval_ptr_dtor(&cmd);
-                    if (rc == FAILURE) return FAILURE;
+                    if (rc == FAILURE) {
+                        /* a document libmongocrypt refused: report its own message */
+                        if (err->kind == SWM_ERR_RUNTIME_CRYPT) { swm_error_clear(err); return ctx_err(ctx, err, "collection info"); }
+                        return FAILURE;
+                    }
                 } else {
                     zval rc_doc;
                     mongocrypt_binary_destroy(op);
@@ -426,7 +444,11 @@ static int run_ctx(swm_crypt *cr, mongocrypt_ctx_t *ctx, zend_string *db, zend_s
                     add_assoc_zval(&cmd, "readConcern", &rc_doc);
                     rc = run_cursor(cr->keyvault, cr->kv_db, &cmd, 0, feed_ctx, ctx, err);
                     zval_ptr_dtor(&cmd);
-                    if (rc == FAILURE) return FAILURE;
+                    if (rc == FAILURE) {
+                        /* a document libmongocrypt refused: report its own message */
+                        if (err->kind == SWM_ERR_RUNTIME_CRYPT) { swm_error_clear(err); return ctx_err(ctx, err, "key document"); }
+                        return FAILURE;
+                    }
                 }
                 if (!mongocrypt_ctx_mongo_done(ctx)) return ctx_err(ctx, err, "mongo_done");
                 break;
@@ -437,7 +459,17 @@ static int run_ctx(swm_crypt *cr, mongocrypt_ctx_t *ctx, zend_string *db, zend_s
             case MONGOCRYPT_CTX_NEED_KMS: {
                 mongocrypt_kms_ctx_t *kms;
                 while ((kms = mongocrypt_ctx_next_kms_ctx(ctx))) {
-                    if (kms_request(cr, kms, err) == FAILURE) return FAILURE;
+#ifdef SWM_HAVE_MONGOCRYPT_1_13
+                    int64_t wait = mongocrypt_kms_ctx_usleep(kms); /* backoff before a retried request */
+                    if (wait > 0) swm_sleep_us(wait);
+#endif
+                    if (kms_request(cr, kms, err) == FAILURE) {
+#ifdef SWM_HAVE_MONGOCRYPT_1_13
+                        /* a network error: libmongocrypt hands the request out again while retries remain */
+                        if (err->kind == SWM_ERR_NETWORK && mongocrypt_kms_ctx_fail(kms)) { swm_error_clear(err); continue; }
+#endif
+                        return FAILURE;
+                    }
                 }
                 if (!mongocrypt_ctx_kms_done(ctx)) return ctx_err(ctx, err, "kms_done");
                 break;
@@ -526,6 +558,28 @@ swm_crypt *swm_crypt_new(swm_client *owner, zval *opts, zend_bool auto_mode, swm
 
     cr->mc = mongocrypt_new();
     mongocrypt_setopt_use_need_kms_credentials_state(cr->mc);
+#ifdef SWM_HAVE_MONGOCRYPT_1_13
+    /* client-side encryption spec: KMS requests are retried after network and HTTP errors */
+    mongocrypt_setopt_retry_kms(cr->mc, true);
+    /* collection schemas of several collections ($lookup) */
+    mongocrypt_setopt_enable_multiple_collinfo(cr->mc);
+#endif
+#ifdef SWM_HAVE_MONGOCRYPT_COLLINFO_DB
+    /* bulkWrite runs on "admin" while its collections may be in other databases */
+    mongocrypt_setopt_use_need_mongo_collinfo_with_db_state(cr->mc);
+#endif
+    if ((v = hfind(opts, "keyExpirationMS")) && Z_TYPE_P(v) != IS_NULL) {
+        if (Z_TYPE_P(v) != IS_LONG || Z_LVAL_P(v) < 0) {
+            swm_error_set(err, SWM_ERR_ARG, 0, "The \"keyExpirationMS\" option must be a non-negative integer");
+            goto fail;
+        }
+#ifdef SWM_HAVE_MONGOCRYPT_1_13
+        mongocrypt_setopt_key_expiration(cr->mc, (uint64_t) Z_LVAL_P(v));
+#else
+        swm_error_set(err, SWM_ERR_ARG, 0, "The \"keyExpirationMS\" option requires libmongocrypt 1.13 or later");
+        goto fail;
+#endif
+    }
     if (set_bson_opt(cr, &cr->kms_providers, mongocrypt_setopt_kms_providers, "kmsProviders", err) == FAILURE) goto fail;
     if (auto_mode) {
         if ((v = hfind(opts, "schemaMap")) && Z_TYPE_P(v) != IS_NULL && set_bson_opt(cr, v, mongocrypt_setopt_schema_map, "schemaMap", err) == FAILURE) goto fail;
@@ -705,7 +759,23 @@ static int kv_command(swm_ce_obj *o, zval *cmd, zend_bool write, zval *reply, sw
     eo.no_crypt = 1;
     eo.write = write;
     eo.retryable = write;
-    return swm_execute(o->keyvault, o->cr->kv_db, cmd, &eo, reply, NULL, NULL, err);
+    if (swm_execute(o->keyvault, o->cr->kv_db, cmd, &eo, reply, NULL, NULL, err) == FAILURE) return FAILURE;
+    if (write) {
+        /* a key vault write that did not succeed (write error, or a write concern error with ok: 1) is an error */
+        zval *we = hfind(reply, "writeErrors"), *wce = hfind(reply, "writeConcernError"), *e = NULL;
+        if (we && Z_TYPE_P(we) == IS_ARRAY && zend_hash_num_elements(Z_ARRVAL_P(we))) e = zend_hash_index_find(Z_ARRVAL_P(we), 0);
+        else if (wce && Z_TYPE_P(wce) == IS_ARRAY) e = wce;
+        if (e) {
+            zval *m = hfind(e, "errmsg"), *c = hfind(e, "code");
+            swm_error_set(err, SWM_ERR_SERVER, c ? zval_get_long(c) : 0, "%s",
+                          m && Z_TYPE_P(m) == IS_STRING ? Z_STRVAL_P(m) : (e == wce ? "Write concern error" : "Write error"));
+            ZVAL_COPY(&err->reply, reply);
+            zval_ptr_dtor(reply);
+            ZVAL_UNDEF(reply);
+            return FAILURE;
+        }
+    }
+    return SUCCESS;
 }
 
 static void majority(zval *cmd)

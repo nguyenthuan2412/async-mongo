@@ -235,6 +235,8 @@ typedef struct {
     zend_bool snapshot;
     zval snapshot_time;    /* atClusterTime of the first snapshot read */
     void *pinned_conn;     /* load balanced mode: connection pinned to the transaction */
+    int64_t default_timeout_us; /* defaultTimeoutMS (CSOT): 0 = none, -1 = timeoutMS 0 */
+    int64_t wt_deadline;        /* withTransaction() under timeoutMS: deadline of every command it runs (0 = none) */
     zend_object std;
 } swm_session_obj;
 
@@ -260,6 +262,7 @@ typedef struct {
     zval pbrt;    /* postBatchResumeToken (internal array) */
     zval op_time; /* operationTime of the cursor-creating reply (Timestamp) or UNDEF */
     int64_t timeout_us;
+    int64_t deadline;    /* CSOT timeoutMode cursorLifetime: absolute deadline of the getMores (0 = none) */
     void *pinned_conn;   /* load balanced mode */
     swm_server_session implicit; /* implicit session of the cursor-creating command */
     zend_bool has_implicit;
@@ -301,11 +304,13 @@ typedef struct {
     zend_bool causal_read;
     zend_bool txn_control; /* commitTransaction / abortTransaction */
     zend_bool no_flush;
-    int64_t timeout_us;  /* timeoutMS (CSOT) for this operation, 0 = client default */
+    int64_t timeout_us;  /* timeoutMS (CSOT) for this operation, 0 = client default, -1 = none (timeoutMS: 0) */
     void *use_conn;      /* load balanced mode: run on this pinned connection */
     void **pin_out;      /* load balanced mode: keep the connection when a cursor stays open */
     zend_bool pinned_dead; /* out: the pinned connection was closed because of an error */
     zend_bool no_crypt;  /* skip automatic encryption / decryption */
+    zend_bool no_max_time; /* CSOT timeoutMode iteration: do not derive maxTimeMS from timeoutMS */
+    int64_t deadline_us;   /* CSOT: absolute deadline shared with other commands of one operation (0 = from timeout_us) */
     swm_server_session *implicit_in; /* implicit session owned by a cursor (getMore / killCursors) */
     zend_bool keep_implicit;         /* a cursor may adopt the implicit session of this command */
     zend_bool implicit_kept;         /* out: implicit_out holds the session, the caller releases it */
@@ -340,6 +345,7 @@ int swm_client_pool_stats(swm_client *c, zend_string *address, zval *out);
 void swm_client_pool_test(swm_client *c, zend_string *op, zval *arg, zval *ret, swm_error *err);
 void swm_conn_unpin(swm_client *c, void *conn, zend_bool close);
 zend_bool swm_client_load_balanced(swm_client *c);
+int64_t swm_client_timeout_us(swm_client *c); /* client timeoutMS in us, 0 = none */
 zend_bool swm_client_can_io(swm_client *c);
 void swm_client_queue_kill(swm_client *c, zend_string *server, zend_string *db, zend_string *coll, int64_t id);
 zend_long swm_client_max_batch(swm_client *c);
@@ -433,6 +439,7 @@ int64_t swm_dval_to_int64(zval *v);
 uint64_t swm_strtod_bits(const char *s, int *ok);
 void swm_append_double(smart_str *s, uint64_t bits, zend_bool relaxed);
 void swm_zval_set_double_bits(zval *z, uint64_t bits);
+void swm_zval_set_double_from_long(zval *z, zend_long v);
 
 /* arginfo shared by all compilation units */
 #define SWM_ARGINFO_RET(name, type) \

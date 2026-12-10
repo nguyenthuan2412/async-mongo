@@ -33,3 +33,6 @@ for r in amp react; do
   echo "== testsuite/runtimes.php $r (amp + react installed)"
   SWM_VENDOR=/opt/both/vendor/autoload.php php-sanitize testsuite/runtimes.php $r
 done
+# plain blocking code with the event loops installed and loaded, but not running
+echo "== testsuite/runtimes.php blocking (amp + react installed)"
+SWM_VENDOR=/opt/both/vendor/autoload.php php-sanitize testsuite/runtimes.php blocking

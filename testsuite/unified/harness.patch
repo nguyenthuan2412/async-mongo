@@ -1,8 +1,34 @@
+diff --git a/tests/UnifiedSpecTests/CollectionData.php b/tests/UnifiedSpecTests/CollectionData.php
+index b7ca2f3..e74cff5 100644
+--- a/tests/UnifiedSpecTests/CollectionData.php
++++ b/tests/UnifiedSpecTests/CollectionData.php
+@@ -60,7 +60,12 @@ class CollectionData
+             ['writeConcern' => new WriteConcern(WriteConcern::MAJORITY)],
+         );
+ 
+-        $database->dropCollection($this->collectionName, ['session' => $session]);
++        /* async-mongo: dropping with the encryptedFields also drops the Queryable Encryption state collections
++         * (enxcol_.<name>.esc / ecoc), which would otherwise keep the counters of earlier tests */
++        $database->dropCollection(
++            $this->collectionName,
++            ['session' => $session] + array_intersect_key($this->createOptions, ['encryptedFields' => 1]),
++        );
+ 
+         if (empty($this->documents) || ! empty($this->createOptions)) {
+             $database->createCollection($this->collectionName, ['session' => $session] + $this->createOptions);
 diff --git a/tests/UnifiedSpecTests/Constraint/Matches.php b/tests/UnifiedSpecTests/Constraint/Matches.php
-index fad0cc9..db6c43b 100644
+index fad0cc9..04f1113 100644
 --- a/tests/UnifiedSpecTests/Constraint/Matches.php
 +++ b/tests/UnifiedSpecTests/Constraint/Matches.php
-@@ -234,8 +234,9 @@ class Matches extends Constraint
+@@ -34,6 +34,7 @@ use function PHPUnit\Framework\assertIsBool;
+ use function PHPUnit\Framework\assertIsString;
+ use function PHPUnit\Framework\assertJson;
+ use function PHPUnit\Framework\assertLessThanOrEqual;
++use function PHPUnit\Framework\assertGreaterThanOrEqual;
+ use function PHPUnit\Framework\assertMatchesRegularExpression;
+ use function PHPUnit\Framework\assertNotNull;
+ use function PHPUnit\Framework\assertStringStartsWith;
+@@ -234,8 +235,9 @@ class Matches extends Constraint
              );
          }
  
@@ -14,11 +40,36 @@ index fad0cc9..db6c43b 100644
              return;
          }
  
+@@ -372,6 +374,14 @@ class Matches extends Constraint
+             return;
+         }
+ 
++        if ($name === '$$gte') { // async-mongo: unified test format 1.30
++            assertTrue(self::isNumeric($operator['$$gte']), '$$gte requires number');
++            assertTrue(self::isNumeric($actual), '$actual operand for $$gte should be a number');
++            assertGreaterThanOrEqual($operator['$$gte'], $actual);
++
++            return;
++        }
++
+         throw new LogicException('unsupported operator: ' . $name);
+     }
+ 
 diff --git a/tests/UnifiedSpecTests/Context.php b/tests/UnifiedSpecTests/Context.php
-index cf9bda3..f7a4768 100644
+index cf9bda3..fb7ea01 100644
 --- a/tests/UnifiedSpecTests/Context.php
 +++ b/tests/UnifiedSpecTests/Context.php
-@@ -12,6 +12,7 @@ use MongoDB\Tests\SpecTests\ClientSideEncryptionSpecTest;
+@@ -5,13 +5,17 @@ namespace MongoDB\Tests\UnifiedSpecTests;
+ use LogicException;
+ use MongoDB\Client;
+ use MongoDB\Driver\ClientEncryption;
++use MongoDB\Driver\Command;
+ use MongoDB\Driver\ServerApi;
++use MongoDB\Driver\ReadPreference;
++use MongoDB\Driver\Server;
+ use MongoDB\Model\BSONArray;
+ use MongoDB\Tests\FunctionalTestCase;
+ use MongoDB\Tests\SpecTests\ClientSideEncryptionSpecTest;
  use PHPUnit\Framework\Assert;
  use stdClass;
  
@@ -26,7 +77,7 @@ index cf9bda3..f7a4768 100644
  use function array_key_exists;
  use function array_map;
  use function current;
-@@ -50,6 +51,13 @@ final class Context
+@@ -50,6 +54,13 @@ final class Context
      /** @var array<string, EventObserver> */
      private array $eventObserversByClient = [];
  
@@ -40,7 +91,7 @@ index cf9bda3..f7a4768 100644
      private bool $inLoop = false;
  
      private string $singleMongosUri;
-@@ -104,6 +112,7 @@ final class Context
+@@ -104,6 +115,7 @@ final class Context
                  'collection' => $this->createCollection($id, $def),
                  'session' => $this->createSession($id, $def),
                  'bucket' => $this->createBucket($id, $def),
@@ -48,7 +99,7 @@ index cf9bda3..f7a4768 100644
                  default => throw new LogicException('Unsupported entity type: ' . $type),
              };
          }
-@@ -165,11 +174,14 @@ final class Context
+@@ -165,11 +177,14 @@ final class Context
  
              assertIsString($client);
              assertArrayHasKey($client, $this->eventObserversByClient);
@@ -66,7 +117,7 @@ index cf9bda3..f7a4768 100644
              $this->eventObserversByClient[$client]->assert($expectedEvents, $ignoreExtraEvents);
          }
      }
-@@ -179,6 +191,10 @@ final class Context
+@@ -179,6 +194,10 @@ final class Context
          foreach ($this->eventObserversByClient as $eventObserver) {
              $eventObserver->start();
          }
@@ -77,7 +128,7 @@ index cf9bda3..f7a4768 100644
      }
  
      public function stopEventObservers(): void
-@@ -186,6 +202,21 @@ final class Context
+@@ -186,6 +205,21 @@ final class Context
          foreach ($this->eventObserversByClient as $eventObserver) {
              $eventObserver->stop();
          }
@@ -99,7 +150,16 @@ index cf9bda3..f7a4768 100644
      }
  
      public function getEventObserverForClient(string $id): EventObserver
-@@ -280,6 +311,7 @@ final class Context
+@@ -239,6 +273,8 @@ final class Context
+             'observeSensitiveCommands',
+             'serverApi',
+             'storeEventsAsEntities',
++            'autoEncryptOpts',
++            'awaitMinPoolSizeMS',
+         ]);
+ 
+         $useMultipleMongoses = $o->useMultipleMongoses ?? null;
+@@ -280,6 +316,7 @@ final class Context
              assertIsBool($observeSensitiveCommands);
  
              $this->eventObserversByClient[$id] = new EventObserver($observeEvents, $ignoreCommandMonitoringEvents, $observeSensitiveCommands, $id, $this);
@@ -107,17 +167,28 @@ index cf9bda3..f7a4768 100644
          }
  
          if (isset($storeEventsAsEntities)) {
-@@ -303,6 +335,9 @@ final class Context
+@@ -302,19 +339,33 @@ final class Context
+             );
          }
  
++        if (isset($o->autoEncryptOpts)) {
++            assertIsObject($o->autoEncryptOpts);
++            $driverOptions['autoEncryption'] = self::prepareAutoEncryption($o->autoEncryptOpts);
++        }
++
          $client = FunctionalTestCase::createTestClient($uri, $uriOptions, $driverOptions);
 +        if (isset($this->swmObserversByClient[$id])) {
 +            $client->getManager()->addSubscriber($this->swmObserversByClient[$id]);
 +        }
          $this->entityMap->set($id, $client);
  
++        if (isset($o->awaitMinPoolSizeMS) && (int) ($uriOptions['minPoolSize'] ?? 0) > 0) {
++            self::awaitMinPoolSize($client, (int) $uriOptions['minPoolSize'], $o->awaitMinPoolSizeMS);
++        }
++
          /* Advance the client's cluster time so that operations using an
-@@ -311,7 +346,9 @@ final class Context
+          * implicit session observe the cluster time captured from initialData.
+          * initialData uses an internal client that does not gossip its cluster
           * time to test entities, so a snapshot read may otherwise be served by
           * a mongos that has not yet seen the initialData (DRIVERS-2816). This
           * runs before event observers are started, so it is not observed. */
@@ -127,7 +198,198 @@ index cf9bda3..f7a4768 100644
 +        if ($this->advanceClusterTime !== null && ! SwmEventObserver::observesCmap($observeEvents ?? [])) {
              $session = $client->startSession();
              $session->advanceClusterTime($this->advanceClusterTime);
-             $client->getDatabase('admin')->command(['ping' => 1], ['session' => $session]);
+-            $client->getDatabase('admin')->command(['ping' => 1], ['session' => $session]);
++            $client->getDatabase('admin')->command(['ping' => 1], ['session' => $session, 'timeoutMS' => 0]);
+         }
+     }
+ 
+@@ -343,49 +394,8 @@ final class Context
+ 
+         if (isset($clientEncryptionOpts['kmsProviders'])) {
+             assertIsObject($clientEncryptionOpts['kmsProviders']);
+-
+-            if (isset($clientEncryptionOpts['kmsProviders']->aws->accessKeyId->{'$$placeholder'})) {
+-                $clientEncryptionOpts['kmsProviders']->aws->accessKeyId = static::getEnv('AWS_ACCESS_KEY_ID');
+-            }
+-
+-            if (isset($clientEncryptionOpts['kmsProviders']->aws->secretAccessKey->{'$$placeholder'})) {
+-                $clientEncryptionOpts['kmsProviders']->aws->secretAccessKey = static::getEnv('AWS_SECRET_ACCESS_KEY');
+-            }
+-
+-            if (isset($clientEncryptionOpts['kmsProviders']->azure->clientId->{'$$placeholder'})) {
+-                $clientEncryptionOpts['kmsProviders']->azure->clientId = static::getEnv('AZURE_CLIENT_ID');
+-            }
+-
+-            if (isset($clientEncryptionOpts['kmsProviders']->azure->clientSecret->{'$$placeholder'})) {
+-                $clientEncryptionOpts['kmsProviders']->azure->clientSecret = static::getEnv('AZURE_CLIENT_SECRET');
+-            }
+-
+-            if (isset($clientEncryptionOpts['kmsProviders']->azure->tenantId->{'$$placeholder'})) {
+-                $clientEncryptionOpts['kmsProviders']->azure->tenantId = static::getEnv('AZURE_TENANT_ID');
+-            }
+-
+-            if (isset($clientEncryptionOpts['kmsProviders']->gcp->email->{'$$placeholder'})) {
+-                $clientEncryptionOpts['kmsProviders']->gcp->email = static::getEnv('GCP_EMAIL');
+-            }
+-
+-            if (isset($clientEncryptionOpts['kmsProviders']->gcp->privateKey->{'$$placeholder'})) {
+-                $clientEncryptionOpts['kmsProviders']->gcp->privateKey = static::getEnv('GCP_PRIVATE_KEY');
+-            }
+-
+-            if (isset($clientEncryptionOpts['kmsProviders']->kmip->endpoint->{'$$placeholder'})) {
+-                $clientEncryptionOpts['kmsProviders']->kmip->endpoint = static::getEnv('KMIP_ENDPOINT');
+-            }
+-
+-            if (isset($clientEncryptionOpts['kmsProviders']->local->key->{'$$placeholder'})) {
+-                $clientEncryptionOpts['kmsProviders']->local->key = ClientSideEncryptionSpecTest::LOCAL_MASTERKEY;
+-            }
+-        }
+-
+-        if (isset($clientEncryptionOpts['kmsProviders']->kmip->endpoint)) {
+-            $clientEncryptionOpts['tlsOptions']['kmip'] = [
+-                'tlsCAFile' => static::getEnv('KMS_TLS_CA_FILE'),
+-                'tlsCertificateKeyFile' => static::getEnv('KMS_TLS_CERTIFICATE_KEY_FILE'),
+-            ];
++            $clientEncryptionOpts['kmsProviders'] = self::resolveKmsProviders($clientEncryptionOpts['kmsProviders']);
++            $clientEncryptionOpts += self::kmsTlsOptions($clientEncryptionOpts['kmsProviders']);
+         }
+ 
+         $this->entityMap->set($id, new ClientEncryption($clientEncryptionOpts), $clientId);
+@@ -492,6 +502,107 @@ final class Context
+         $this->entityMap->set($id, $database->getGridFSBucket($options), $databaseId);
+     }
+ 
++    /* async-mongo: fills the $$placeholder values of KMS providers (named ones such as "local:name2" included) */
++    private static function resolveKmsProviders(stdClass $kmsProviders): stdClass
++    {
++        $env = [
++            'aws.accessKeyId' => 'AWS_ACCESS_KEY_ID',
++            'aws.secretAccessKey' => 'AWS_SECRET_ACCESS_KEY',
++            'aws.sessionToken' => 'AWS_SESSION_TOKEN',
++            'azure.clientId' => 'AZURE_CLIENT_ID',
++            'azure.clientSecret' => 'AZURE_CLIENT_SECRET',
++            'azure.tenantId' => 'AZURE_TENANT_ID',
++            'azure.accessToken' => 'AZURE_ACCESS_TOKEN',
++            'gcp.accessToken' => 'GCP_ACCESS_TOKEN',
++            'gcp.email' => 'GCP_EMAIL',
++            'gcp.privateKey' => 'GCP_PRIVATE_KEY',
++            'kmip.endpoint' => 'KMIP_ENDPOINT',
++        ];
++        foreach ($kmsProviders as $name => $options) {
++            assertIsObject($options);
++            $type = explode(':', (string) $name)[0];
++            foreach ($options as $key => $value) {
++                if (! is_object($value) || ! isset($value->{'$$placeholder'})) {
++                    continue;
++                }
++                $options->{$key} = $type === 'local' && $key === 'key'
++                    ? ClientSideEncryptionSpecTest::LOCAL_MASTERKEY
++                    : static::getEnv($env["$type.$key"] ?? Assert::fail("Unsupported KMS placeholder $name.$key"));
++            }
++        }
++
++        return $kmsProviders;
++    }
++
++    /* async-mongo: TLS options for the KMIP providers */
++    private static function kmsTlsOptions(stdClass $kmsProviders): array
++    {
++        $tls = [];
++        foreach ($kmsProviders as $name => $options) {
++            if (explode(':', (string) $name)[0] === 'kmip' && isset($options->endpoint)) {
++                $tls[$name] = [
++                    'tlsCAFile' => static::getEnv('KMS_TLS_CA_FILE'),
++                    'tlsCertificateKeyFile' => static::getEnv('KMS_TLS_CERTIFICATE_KEY_FILE'),
++                ];
++            }
++        }
++
++        return $tls ? ['tlsOptions' => $tls] : [];
++    }
++
++    /* async-mongo: the autoEncryptOpts of a client entity (schema 1.25) as the autoEncryption driver option */
++    private static function prepareAutoEncryption(stdClass $o): array
++    {
++        $opts = (array) $o;
++        assertArrayHasKey('keyVaultNamespace', $opts);
++        assertArrayHasKey('kmsProviders', $opts);
++        $opts['kmsProviders'] = self::resolveKmsProviders($opts['kmsProviders']);
++        $opts += self::kmsTlsOptions($opts['kmsProviders']);
++        $extra = isset($opts['extraOptions']) ? (array) $opts['extraOptions'] : [];
++        $cryptShared = getenv('CRYPT_SHARED_LIB_PATH');
++        /* with query analysis bypassed, crypt_shared is not loaded at all */
++        if ($cryptShared !== false && $cryptShared !== '' && empty($opts['bypassQueryAnalysis']) && empty($opts['bypassAutoEncryption'])) {
++            $extra += ['cryptSharedLibPath' => $cryptShared, 'cryptSharedLibRequired' => true];
++        }
++        if ($extra) {
++            $opts['extraOptions'] = $extra;
++        }
++
++        return $opts;
++    }
++
++    /* async-mongo: schema 1.26 awaitMinPoolSizeMS: every data-bearing server's pool holds minPoolSize connections */
++    private static function awaitMinPoolSize(Client $client, int $minPoolSize, int $timeoutMS): void
++    {
++        $dataBearing = [Server::TYPE_STANDALONE, Server::TYPE_MONGOS, Server::TYPE_RS_PRIMARY, Server::TYPE_RS_SECONDARY, Server::TYPE_LOAD_BALANCER];
++        $deadline = microtime(true) + $timeoutMS / 1000;
++        $client->getManager()->selectServer(new ReadPreference(ReadPreference::PRIMARY_PREFERRED));
++        for (;;) {
++            $missing = [];
++            foreach ($client->getManager()->getServers() as $server) {
++                if (! in_array($server->getType(), $dataBearing, true)) {
++                    continue;
++                }
++                $stats = $server->getPoolStats();
++                if ($stats['available'] + $stats['inUse'] < $minPoolSize) {
++                    $missing[] = $server->getHost() . ':' . $server->getPort();
++                    /* blocking mode has no background tasks to populate the pool: a command opens the connection
++                     * (before the event observers start, so it is not seen by the test) */
++                    if (SwmThread::runtime() === 'blocking') {
++                        $server->executeCommand('admin', new Command(['ping' => 1]), ['timeoutMS' => 0]); // not the client's timeoutMS
++                    }
++                }
++            }
++            if (! $missing) {
++                return;
++            }
++            if (microtime(true) > $deadline) {
++                Assert::fail(sprintf('Connection pools not populated to minPoolSize=%d within %dms: %s', $minPoolSize, $timeoutMS, implode(', ', $missing)));
++            }
++            SwmThread::sleep(0.01, $client);
++        }
++    }
++
+     private static function getEnv(string $name): string
+     {
+         $value = getenv($name);
+@@ -505,13 +616,12 @@ final class Context
+ 
+     private static function prepareCollectionOrDatabaseOptions(array $options): array
+     {
+-        if (array_key_exists('timeoutMS', $options)) {
+-            Assert::markTestIncomplete('CSOT is not yet implemented (PHPC-1760)');
+-        }
++        Util::assertHasOnlyKeys($options, ['readConcern', 'readPreference', 'writeConcern', 'timeoutMS']);
+ 
+-        Util::assertHasOnlyKeys($options, ['readConcern', 'readPreference', 'writeConcern']);
++        // async-mongo: databases and collections take a timeoutMS that their operations inherit (CSOT)
++        $timeout = array_intersect_key($options, ['timeoutMS' => 1]);
+ 
+-        return Util::prepareCommonOptions($options);
++        return Util::prepareCommonOptions(array_diff_key($options, $timeout)) + $timeout;
+     }
+ 
+     private static function prepareBucketOptions(array $options): array
+@@ -531,7 +641,7 @@ final class Context
+ 
+     private static function prepareSessionOptions(array $options): array
+     {
+-        Util::assertHasOnlyKeys($options, ['causalConsistency', 'defaultTransactionOptions', 'snapshot']);
++        Util::assertHasOnlyKeys($options, ['causalConsistency', 'defaultTimeoutMS', 'defaultTransactionOptions', 'snapshot']);
+ 
+         if (array_key_exists('causalConsistency', $options)) {
+             assertIsBool($options['causalConsistency']);
 diff --git a/tests/UnifiedSpecTests/EntityMap.php b/tests/UnifiedSpecTests/EntityMap.php
 index 32b99ff..e99abe7 100644
 --- a/tests/UnifiedSpecTests/EntityMap.php
@@ -210,10 +472,38 @@ index aa057fb..1404263 100644
          }
  
 diff --git a/tests/UnifiedSpecTests/ExpectedError.php b/tests/UnifiedSpecTests/ExpectedError.php
-index 0927014..1d96377 100644
+index 0927014..59109cb 100644
 --- a/tests/UnifiedSpecTests/ExpectedError.php
 +++ b/tests/UnifiedSpecTests/ExpectedError.php
-@@ -163,7 +163,7 @@ final class ExpectedError
+@@ -5,6 +5,7 @@ namespace MongoDB\Tests\UnifiedSpecTests;
+ use MongoDB\Driver\Exception\BulkWriteCommandException;
+ use MongoDB\Driver\Exception\BulkWriteException;
+ use MongoDB\Driver\Exception\CommandException;
++use MongoDB\Driver\Exception\ConnectionTimeoutException;
+ use MongoDB\Driver\Exception\ExecutionTimeoutException;
+ use MongoDB\Driver\Exception\RuntimeException;
+ use MongoDB\Driver\Exception\ServerException;
+@@ -52,6 +53,9 @@ final class ExpectedError
+ 
+     private ?bool $isClientError = null;
+ 
++    /* async-mongo: CSOT timeout errors */
++    private ?bool $isTimeoutError = null;
++
+     private ?string $messageContains = null;
+ 
+     private ?int $code = null;
+@@ -88,7 +92,8 @@ final class ExpectedError
+         }
+ 
+         if (property_exists($o, 'isTimeoutError')) {
+-            Assert::markTestIncomplete('CSOT is not yet implemented (PHPC-1760)');
++            assertIsBool($o->isTimeoutError);
++            $this->isTimeoutError = $o->isTimeoutError;
+         }
+ 
+         if (isset($o->errorContains)) {
+@@ -163,12 +168,16 @@ final class ExpectedError
              return;
          }
  
@@ -222,6 +512,35 @@ index 0927014..1d96377 100644
  
          if (isset($this->isClientError)) {
              $this->assertIsClientError($e);
+         }
+ 
++        if (isset($this->isTimeoutError)) {
++            $this->assertIsTimeoutError($e);
++        }
++
+         if (isset($this->messageContains)) {
+             assertStringContainsStringIgnoringCase($this->messageContains, $e->getMessage());
+         }
+@@ -252,6 +261,19 @@ final class ExpectedError
+         }
+     }
+ 
++    /* async-mongo: a timeoutMS expiry is an ExecutionTimeoutException (MaxTimeMSExpired, or the driver's own deadline),
++     * a server selection timeout a ConnectionTimeoutException */
++    private function assertIsTimeoutError(Throwable $e): void
++    {
++        if (($e instanceof BulkWriteException || $e instanceof BulkWriteCommandException) && $e->getPrevious() !== null) {
++            $e = $e->getPrevious();
++        }
++
++        $isTimeout = $e instanceof ExecutionTimeoutException || $e instanceof ConnectionTimeoutException
++            || (($e instanceof BulkWriteException || $e instanceof BulkWriteCommandException) && $e->getCode() === 50);
++        assertSame($this->isTimeoutError, $isTimeout, sprintf('%s: %s', $e::class, $e->getMessage()));
++    }
++
+     private function assertCodeName(ServerException $e): void
+     {
+         /* BulkWriteException and ExecutionTimeoutException do not expose
 diff --git a/tests/UnifiedSpecTests/ManagesFailPointsTrait.php b/tests/UnifiedSpecTests/ManagesFailPointsTrait.php
 index 2680e89..7c95615 100644
 --- a/tests/UnifiedSpecTests/ManagesFailPointsTrait.php
@@ -235,18 +554,20 @@ index 2680e89..7c95615 100644
          if ($failPoint->mode !== 'off') {
              $this->failPointsAndServers[] = [$failPoint->configureFailPoint, $server];
 diff --git a/tests/UnifiedSpecTests/Operation.php b/tests/UnifiedSpecTests/Operation.php
-index 8f9c645..ccf7744 100644
+index 8f9c645..933edca 100644
 --- a/tests/UnifiedSpecTests/Operation.php
 +++ b/tests/UnifiedSpecTests/Operation.php
-@@ -87,7 +87,6 @@ final class Operation
+@@ -87,9 +87,7 @@ final class Operation
      private ?string $saveResultAsEntity = null;
  
      private static array $unsupportedOperations = [
 -        self::OBJECT_TEST_RUNNER => ['assertNumberConnectionsCheckedOut' => 'PHP does not implement CMAP'],
          Client::class => ['listDatabaseObjects' => 'listDatabaseObjects is not implemented'],
-         Cursor::class => ['iterateOnce' => 'iterateOnce is not implemented (PHPC-1760)'],
+-        Cursor::class => ['iterateOnce' => 'iterateOnce is not implemented (PHPC-1760)'],
          Database::class => [
-@@ -181,10 +180,10 @@ final class Operation
+             'createCommandCursor' => 'commandCursor API is not yet implemented (PHPLIB-1077)',
+             'listCollectionObjects' => 'listCollectionObjects is not implemented',
+@@ -181,10 +179,10 @@ final class Operation
          $object = $this->entityMap[$this->object];
          assertIsObject($object);
  
@@ -259,7 +580,7 @@ index 8f9c645..ccf7744 100644
              case Client::class:
                  $result = $this->executeForClient($object);
                  break;
-@@ -210,7 +209,7 @@ final class Operation
+@@ -210,7 +208,7 @@ final class Operation
                  $result = $this->executeForBucket($object);
                  break;
              default:
@@ -268,7 +589,7 @@ index 8f9c645..ccf7744 100644
          }
  
          return $result;
-@@ -222,6 +221,9 @@ final class Operation
+@@ -222,8 +220,14 @@ final class Operation
          Util::assertArgumentsBySchema(ChangeStream::class, $this->name, $args);
  
          switch ($this->name) {
@@ -277,8 +598,13 @@ index 8f9c645..ccf7744 100644
 +                break;
              case 'iterateUntilDocumentOrError':
                  return $this->iterateUntilDocumentOrError($changeStream);
++            case 'iterateOnce': // async-mongo
++                $this->iterateOnce($changeStream);
++                break;
  
-@@ -236,6 +238,11 @@ final class Operation
+             default:
+                 Assert::fail('Unsupported change stream operation: ' . $this->name);
+@@ -236,6 +240,11 @@ final class Operation
          Util::assertArgumentsBySchema(Client::class, $this->name, $args);
  
          switch ($this->name) {
@@ -290,7 +616,92 @@ index 8f9c645..ccf7744 100644
              case 'clientBulkWrite':
                  assertArrayHasKey('models', $args);
                  assertIsArray($args['models']);
-@@ -873,10 +880,75 @@ final class Operation
+@@ -286,6 +295,20 @@ final class Operation
+         Util::assertArgumentsBySchema(ClientEncryption::class, $this->name, $args);
+ 
+         switch ($this->name) {
++            case 'decrypt': // async-mongo: schema 1.22 explicit encryption operations
++                assertArrayHasKey('value', $args);
++
++                return $clientEncryption->decrypt($args['value']);
++
++            case 'encrypt':
++                assertArrayHasKey('value', $args);
++                $opts = isset($args['opts']) ? (array) $args['opts'] : [];
++                if (isset($opts['rangeOpts'])) {
++                    $opts['rangeOpts'] = (array) $opts['rangeOpts'];
++                }
++
++                return $clientEncryption->encrypt($args['value'], $opts);
++
+             case 'addKeyAltName':
+                 assertArrayHasKey('id', $args);
+                 assertArrayHasKey('keyAltName', $args);
+@@ -339,6 +362,9 @@ final class Operation
+     {
+         $args = $this->prepareArguments();
+         Util::assertArgumentsBySchema(Collection::class, $this->name, $args);
++        if (isset($args['cursorType']) && is_string($args['cursorType'])) {
++            $args['cursorType'] = ['nonTailable' => 1, 'tailable' => 2, 'tailableAwait' => 3][$args['cursorType']];
++        }
+ 
+         switch ($this->name) {
+             case 'aggregate':
+@@ -611,6 +637,9 @@ final class Operation
+                 break;
+             case 'iterateUntilDocumentOrError':
+                 return $this->iterateUntilDocumentOrError($cursor);
++            case 'iterateOnce': // async-mongo
++                $this->iterateOnce($cursor);
++                break;
+ 
+             default:
+                 Assert::fail('Unsupported cursor operation: ' . $this->name);
+@@ -645,11 +674,14 @@ final class Operation
+                 assertArrayHasKey('collection', $args);
+                 assertIsString($args['collection']);
+ 
+-                return $database->createCollection(
++                $result = $database->createCollection(
+                     $args['collection'],
+                     array_diff_key($args, ['collection' => 1]),
+                 );
+ 
++                // async-mongo: the unified format saves the new collection as the entity (createCollection returns it)
++                return $this->saveResultAsEntity !== null ? $database->getCollection($args['collection']) : $result;
++
+             case 'dropCollection':
+                 assertArrayHasKey('collection', $args);
+                 assertIsString($args['collection']);
+@@ -711,10 +743,10 @@ final class Operation
+ 
+         switch ($this->name) {
+             case 'abortTransaction':
+-                return $session->abortTransaction();
++                return $session->abortTransaction($args ?: null);
+ 
+             case 'commitTransaction':
+-                return $session->commitTransaction();
++                return $session->commitTransaction($args ?: null);
+ 
+             case 'endSession':
+                 return $session->endSession();
+@@ -756,6 +788,14 @@ final class Operation
+ 
+                 return $bucket->delete($args['id']);
+ 
++            case 'drop': // async-mongo
++                $bucket->drop();
++
++                return null;
++
++            case 'find': // async-mongo
++                return iterator_to_array($bucket->find($args['filter'] ?? [], array_diff_key($args, ['filter' => 1])));
++
+             case 'deleteByName':
+                 assertArrayHasKey('filename', $args);
+                 assertIsString($args['filename']);
+@@ -873,10 +913,75 @@ final class Operation
              case 'assertNumberConnectionsCheckedOut':
                  assertArrayHasKey('connections', $args);
                  assertIsInt($args['connections']);
@@ -370,8 +781,123 @@ index 8f9c645..ccf7744 100644
                  break;
              case 'assertSessionDirty':
                  assertArrayHasKey('session', $args);
+@@ -952,6 +1057,25 @@ final class Operation
+         );
+     }
+ 
++    private static ?\WeakMap $iterationStarted = null;
++
++    /** async-mongo: one iteration (a getMore at most), whether or not it returns a document */
++    private function iterateOnce(ChangeStream|Cursor $cursorOrChangeStream): void
++    {
++        self::$iterationStarted ??= new \WeakMap();
++        if ($cursorOrChangeStream->key() === null && !isset(self::$iterationStarted[$cursorOrChangeStream])) {
++            self::$iterationStarted[$cursorOrChangeStream] = true;
++            $cursorOrChangeStream->rewind();
++            // a change stream's first batch is usually empty: one iteration is then a getMore
++            if ($cursorOrChangeStream instanceof ChangeStream && ! $cursorOrChangeStream->valid()) {
++                $cursorOrChangeStream->next();
++            }
++
++            return;
++        }
++        $cursorOrChangeStream->next();
++    }
++
+     private function iterateUntilDocumentOrError(ChangeStream|Cursor $cursorOrChangeStream): array|object|null
+     {
+         /* Note: the first iteration should use rewind, otherwise we may
+@@ -961,7 +1085,9 @@ final class Operation
+          * multiple errors from the same ChangeStream we will need a
+          * different approach (e.g. examining internal hasAdvanced
+          * property on the ChangeStream). */
+-        if ($cursorOrChangeStream->key() === null) {
++        self::$iterationStarted ??= new \WeakMap();
++        if ($cursorOrChangeStream->key() === null && !isset(self::$iterationStarted[$cursorOrChangeStream])) {
++            self::$iterationStarted[$cursorOrChangeStream] = true;
+             $cursorOrChangeStream->rewind();
+ 
+             if ($cursorOrChangeStream->valid()) {
+diff --git a/tests/UnifiedSpecTests/RunOnRequirement.php b/tests/UnifiedSpecTests/RunOnRequirement.php
+index 9dff581..3c801a7 100644
+--- a/tests/UnifiedSpecTests/RunOnRequirement.php
++++ b/tests/UnifiedSpecTests/RunOnRequirement.php
+@@ -2,6 +2,8 @@
+ 
+ namespace MongoDB\Tests\UnifiedSpecTests;
+ 
++use MongoDB\Tests\FunctionalTestCase;
++
+ use MongoDB\Tests\UnifiedSpecTests\Constraint\Matches;
+ use stdClass;
+ 
+@@ -45,6 +47,12 @@ class RunOnRequirement
+ 
+     private ?bool $csfle = null;
+ 
++    /* async-mongo: schema 1.30 "dsc" (disaggregated storage cluster); these tests never run against one */
++    private ?string $dsc = null;
++
++    /* async-mongo: schema 1.25 "csfle": {"minLibmongocryptVersion": "x.y.z"} */
++    private ?string $minLibmongocryptVersion = null;
++
+     private static array $supportedTopologies = [
+         self::TOPOLOGY_SINGLE,
+         self::TOPOLOGY_REPLICASET,
+@@ -61,7 +69,7 @@ class RunOnRequirement
+ 
+     public function __construct(stdClass $o)
+     {
+-        Util::assertHasOnlyKeys($o, ['minServerVersion', 'maxServerVersion', 'topologies', 'serverParameters', 'auth', 'serverless', 'csfle']);
++        Util::assertHasOnlyKeys($o, ['minServerVersion', 'maxServerVersion', 'topologies', 'serverParameters', 'auth', 'serverless', 'csfle', 'dsc']);
+ 
+         if (isset($o->minServerVersion)) {
+             assertIsString($o->minServerVersion);
+@@ -98,9 +106,20 @@ class RunOnRequirement
+             $this->serverless = $o->serverless;
+         }
+ 
++        if (isset($o->dsc)) {
++            assertContains($o->dsc, ['require', 'forbid', 'allow']);
++            $this->dsc = $o->dsc;
++        }
++
+         if (isset($o->csfle)) {
+-            assertIsBool($o->csfle);
+-            $this->csfle = $o->csfle;
++            if (is_object($o->csfle)) {
++                Util::assertHasOnlyKeys($o->csfle, ['minLibmongocryptVersion']);
++                $this->csfle = true;
++                $this->minLibmongocryptVersion = $o->csfle->minLibmongocryptVersion ?? null;
++            } else {
++                assertIsBool($o->csfle);
++                $this->csfle = $o->csfle;
++            }
+         }
+     }
+ 
+@@ -139,6 +158,19 @@ class RunOnRequirement
+             return false;
+         }
+ 
++        if ($this->dsc === 'require' && getenv('SWM_DSC') !== '1') {
++            return false;
++        }
++
++        if ($this->dsc === 'forbid' && getenv('SWM_DSC') === '1') {
++            return false;
++        }
++
++        if (isset($this->minLibmongocryptVersion)
++            && version_compare((string) FunctionalTestCase::getModuleInfo('libmongocrypt'), $this->minLibmongocryptVersion, '<')) {
++            return false;
++        }
++
+         return true;
+     }
+ 
 diff --git a/tests/UnifiedSpecTests/UnifiedSpecTest.php b/tests/UnifiedSpecTests/UnifiedSpecTest.php
-index a56a862..5f40586 100644
+index a56a862..60ca389 100644
 --- a/tests/UnifiedSpecTests/UnifiedSpecTest.php
 +++ b/tests/UnifiedSpecTests/UnifiedSpecTest.php
 @@ -30,19 +30,22 @@ class UnifiedSpecTest extends FunctionalTestCase
@@ -405,7 +931,7 @@ index a56a862..5f40586 100644
          'crud/bypassDocumentValidation' => 'bypassDocumentValidation is handled by libmongoc (PHPLIB-1576)',
          // GridFS download now wraps file IDs in $eq; the upstream specifications do not expect this yet
          'retryable-reads/gridfs-download:' => 'Upstream specifications not yet updated for $eq-wrapped file IDs (PHPLIB-1929)',
-@@ -82,16 +85,14 @@ class UnifiedSpecTest extends FunctionalTestCase
+@@ -82,16 +85,18 @@ class UnifiedSpecTest extends FunctionalTestCase
          'sessions/snapshot-sessions: Mixed operation with snapshot and snapshotTime' => 'getSnapshotTime not implemented yet (PHPLIB-1725, PHPC-2658)',
          'sessions/snapshot-sessions: Aggregate operation with snapshot' => 'Cluster time is not sent in first command sent out on single-threaded connections (PHPLIB-1725, PHPC-2658)',
          'sessions/snapshot-sessions: Mixed operation with snapshot' => 'Cluster time is not sent in first command sent out on single-threaded connections (PHPLIB-1725, PHPC-2658)',
@@ -420,11 +946,15 @@ index a56a862..5f40586 100644
      private static array $incompleteTests = [
 -        // Many load balancer tests use CMAP events and/or assertNumberConnectionsCheckedOut
 -        'load-balancers/monitoring events include correct fields: poolClearedEvent events include serviceId' => 'PHPC does not implement CMAP',
++        // async-mongo: client-side operations timeout, parts the PHP API has no place for
++        'client-side-operations-timeout/timeoutMS behaves correctly for tailable awaitData cursors: apply remaining timeoutMS if less than maxAwaitTimeMS' => 'async-mongo: a PHP cursor\'s next() runs one getMore, timeoutMS is refreshed for each',
++        'client-side-operations-timeout/timeoutMS behaves correctly when closing cursors: timeoutMS can be overridden for close' => 'async-mongo: a cursor is closed by destroying it, there is no close() taking options',
++        'client-side-operations-timeout/timeoutMS behaves correctly for change streams: timeoutMS applies to full resume attempt in a next call' => 'async-mongo: a resume within next() gets a timeoutMS of its own',
 +
          // Requires afterClusterTime on writes in transactions, pending libmongoc support (DRIVERS-3274)
          'transactions/commit: reset session state commit' => 'afterClusterTime is not sent on writes pending libmongoc support (PHPLIB-1834, DRIVERS-3274)',
          'transactions/commit: reset session state abort' => 'afterClusterTime is not sent on writes pending libmongoc support (PHPLIB-1834, DRIVERS-3274)',
-@@ -103,11 +104,7 @@ class UnifiedSpecTest extends FunctionalTestCase
+@@ -103,11 +108,7 @@ class UnifiedSpecTest extends FunctionalTestCase
          'transactions/pin-mongos: remain pinned after non-transient error on commit' => 'Blocked on DRIVERS-2104',
          'transactions/pin-mongos: unpin after transient error within a transaction and commit' => 'isMaster failpoints cannot be disabled',
          // PHPC does not implement CMAP
@@ -437,19 +967,49 @@ index a56a862..5f40586 100644
          // libmongoc always adds readConcern to aggregate command
          'index-management/search index operations ignore read and write concern: listSearchIndexes ignores read and write concern' => 'libmongoc appends readConcern to aggregate command',
          // Uses an invalid object name
-@@ -156,6 +153,11 @@ class UnifiedSpecTest extends FunctionalTestCase
+@@ -156,6 +157,41 @@ class UnifiedSpecTest extends FunctionalTestCase
              $this->markTestIncomplete(self::$incompleteLoadBalancerTests[$this->dataDescription()]);
          }
  
 +        // async-mongo: these need threads that really overlap, i.e. an async runtime (SWM_UNIFIED_RUNTIME)
-+        if (! SwmThread::concurrent() && preg_match('#^server-discovery-and-monitoring/(find|insert)-shutdown-error#', $this->dataDescription())) {
++        if (! SwmThread::concurrent() && preg_match('#^(server-discovery-and-monitoring/(find|insert)-shutdown-error|client-side-operations-timeout/WaitQueueTimeoutError)#', $this->dataDescription())) {
 +            $this->markTestIncomplete('async-mongo: needs concurrent threads, run with SWM_UNIFIED_RUNTIME=swoole|openswoole|swow|amp|react');
++        }
++
++        // async-mongo: local runs against a one-member replica set (SWM_RS_SINGLE=1): these need a secondary
++        if (getenv('SWM_RS_SINGLE') && in_array($this->dataDescription(), [
++            'server-discovery-and-monitoring/rediscover-quickly-after-step-down: Rediscover quickly after replSetStepDown',
++            'server-discovery-and-monitoring/replicaset-emit-topology-description-changed-before-close: Topology lifecycle',
++        ], true)) {
++            $this->markTestSkipped('async-mongo: needs a replica set with secondaries');
++        }
++
++        // async-mongo: under the async runtimes the server checks run in the background when an operation finds them
++        // due, not on a timer: after the test's idle second there is a single round trip time sample, too few for
++        // the short-circuit (the blocking runtime checks before the operation and has two)
++        if (SwmThread::concurrent() && in_array($this->dataDescription(), [
++            'client-side-operations-timeout/timeoutMS behaves correctly during command execution: command is not sent if RTT is greater than timeoutMS',
++            'client-side-operations-timeout/timeoutMS behaves correctly during command execution: maxTimeMS value in the command is less than timeoutMS',
++        ], true)) {
++            $this->markTestIncomplete('async-mongo: server checks are not timer driven, one RTT sample after an idle period');
++        }
++
++        // async-mongo: like mongo-php-library's, the GridFS API takes no per-operation options: no timeoutMS for one
++        // call, and each command of a GridFS operation gets the bucket's timeoutMS of its own
++        if (preg_match('#^client-side-operations-timeout/timeoutMS behaves correctly for (advanced )?GridFS .*: timeoutMS (can be overridden for (a rename|drop|delete|download|upload)|applied to (entire|upload as a whole|drop as a whole))#', $this->dataDescription())) {
++            $this->markTestIncomplete('async-mongo: GridFS operations take no timeoutMS option, and their commands do not share one deadline');
++        }
++
++        // async-mongo: libmongocrypt 1.21 removed these query types; the spec tests have no maximum version for them yet
++        if (preg_match('#^client-side-encryption/QE-Text-(prefix|suffix|substring)Preview#', $this->dataDescription())
++            && version_compare((string) FunctionalTestCase::getModuleInfo('libmongocrypt'), '1.21.0', '>=')) {
++            $this->markTestSkipped('libmongocrypt 1.21 removed the prefixPreview, suffixPreview and substringPreview query types');
 +        }
 +
          foreach (self::$incompleteTestGroups as $testGroup => $reason) {
              if (str_starts_with(strtolower($this->dataDescription()), strtolower($testGroup))) {
                  $this->markTestIncomplete($reason);
-@@ -163,6 +165,29 @@ class UnifiedSpecTest extends FunctionalTestCase
+@@ -163,6 +199,29 @@ class UnifiedSpecTest extends FunctionalTestCase
          }
      }
  
@@ -479,10 +1039,91 @@ index a56a862..5f40586 100644
      #[DataProvider('provideCausalConsistencyTests')]
      public function testCausalConsistency(UnifiedTestCase $test): void
      {
+@@ -197,6 +256,18 @@ class UnifiedSpecTest extends FunctionalTestCase
+         return self::provideTests('client-side-encryption/tests/unified', 'client-side-encryption');
+     }
+ 
++    /* async-mongo: client-side operations timeout (timeoutMS), which ext-mongodb does not implement */
++    #[DataProvider('provideSwmCsotTests')]
++    public function testSwmCsot(UnifiedTestCase $test): void
++    {
++        self::$runner->run($test);
++    }
++
++    public static function provideSwmCsotTests(): Generator
++    {
++        return self::provideTests('client-side-operations-timeout/tests', 'client-side-operations-timeout');
++    }
++
+     #[DataProvider('provideCollectionManagementTests')]
+     public function testCollectionManagement(UnifiedTestCase $test): void
+     {
+diff --git a/tests/UnifiedSpecTests/UnifiedTestCase.php b/tests/UnifiedSpecTests/UnifiedTestCase.php
+index 9b12445..a9f029d 100644
+--- a/tests/UnifiedSpecTests/UnifiedTestCase.php
++++ b/tests/UnifiedSpecTests/UnifiedTestCase.php
+@@ -55,9 +55,48 @@ final class UnifiedTestCase implements IteratorAggregate
+          * proper handling of special types. */
+         $json = Document::fromJSON(file_get_contents($filename))->toPHP();
+ 
++        /* async-mongo: the encryption tests need their 64-bit integers ($numberLong) to stay 64-bit when sent back
++         * (Queryable Encryption range fields and their min / max must have the field's type); toPHP() turns them
++         * into PHP integers, which are encoded as int32 when they fit */
++        if (str_contains($filename, '/client-side-encryption/')) {
++            $json = self::decodeKeepingInt64(json_decode(file_get_contents($filename), false, 512, JSON_THROW_ON_ERROR));
++        }
++
+         yield from static::fromJSON($json);
+     }
+ 
++    private const EXTENDED_JSON_KEYS = [
++        '$oid', '$symbol', '$numberInt', '$numberDouble', '$numberDecimal', '$binary', '$code', '$timestamp',
++        '$regularExpression', '$dbPointer', '$date', '$minKey', '$maxKey', '$undefined', '$uuid',
++    ];
++
++    private static function decodeKeepingInt64(mixed $value): mixed
++    {
++        if (is_array($value)) {
++            return array_map(self::decodeKeepingInt64(...), $value);
++        }
++
++        if (! $value instanceof stdClass) {
++            return $value;
++        }
++
++        $vars = get_object_vars($value);
++        $first = array_key_first($vars);
++        if (count($vars) === 1 && $first === '$numberLong') {
++            return new \MongoDB\BSON\Int64($vars['$numberLong']);
++        }
++
++        if (in_array($first, self::EXTENDED_JSON_KEYS, true)) {
++            return Document::fromJSON(json_encode(['v' => $value], JSON_THROW_ON_ERROR))->toPHP()->v;
++        }
++
++        foreach ($vars as $k => $v) {
++            $value->{$k} = self::decodeKeepingInt64($v);
++        }
++
++        return $value;
++    }
++
+     /**
+      * Yields UnifiedTestCase objects for parsed JSON.
+      *
 diff --git a/tests/UnifiedSpecTests/UnifiedTestRunner.php b/tests/UnifiedSpecTests/UnifiedTestRunner.php
-index d3dccd3..94b7206 100644
+index d3dccd3..69540a9 100644
 --- a/tests/UnifiedSpecTests/UnifiedTestRunner.php
 +++ b/tests/UnifiedSpecTests/UnifiedTestRunner.php
+@@ -68,7 +68,7 @@ final class UnifiedTestRunner
+      *   - 1.19: Not implemented
+      *   - 1.20: Not implemented
+      */
+-    public const MAX_SCHEMA_VERSION = '1.21';
++    public const MAX_SCHEMA_VERSION = '1.30';
+ 
+     private Client $internalClient;
+ 
 @@ -104,7 +104,7 @@ final class UnifiedTestRunner
          $hasFailed = false;
  
@@ -493,7 +1134,7 @@ index d3dccd3..94b7206 100644
              /* As is done in PHPUnit\Framework\TestCase::runBare(), exceptions
               * other than a select few will indicate a test failure. We cannot
 diff --git a/tests/UnifiedSpecTests/Util.php b/tests/UnifiedSpecTests/Util.php
-index c81ab5d..a3505a5 100644
+index c81ab5d..e9c9975 100644
 --- a/tests/UnifiedSpecTests/Util.php
 +++ b/tests/UnifiedSpecTests/Util.php
 @@ -48,7 +48,15 @@ final class Util
@@ -521,7 +1162,17 @@ index c81ab5d..a3505a5 100644
              'clientBulkWrite' => ['models', 'bypassDocumentValidation', 'comment', 'let', 'ordered', 'session', 'verboseResults', 'writeConcern'],
              'createChangeStream' => ['pipeline', 'session', 'fullDocument', 'resumeAfter', 'startAfter', 'startAtOperationTime', 'batchSize', 'collation', 'maxAwaitTimeMS', 'showExpandedEvents'],
              'dropDatabase' => ['comment', 'database', 'session', 'writeConcern'],
-@@ -82,7 +91,7 @@ final class Util
+@@ -69,7 +78,9 @@ final class Util
+         ClientEncryption::class => [
+             'addKeyAltName' => ['id', 'keyAltName'],
+             'createDataKey' => ['kmsProvider', 'opts'],
++            'decrypt' => ['value'],
+             'deleteKey' => ['id'],
++            'encrypt' => ['value', 'opts'],
+             'getKey' => ['id'],
+             'getKeyByAltName' => ['keyAltName'],
+             'getKeys' => [],
+@@ -82,7 +93,7 @@ final class Util
              'createCollection' => ['collection', 'session', 'capped', 'changeStreamPreAndPostImages', 'clusteredIndex', 'collation', 'expireAfterSeconds', 'indexOptionDefaults', 'max', 'maxTimeMS', 'pipeline', 'size', 'storageEngine', 'timeseries', 'validationAction', 'validationLevel', 'validator', 'viewOn'],
              'dropCollection' => ['collection', 'session'],
              'listCollectionNames' => ['authorizedCollections', 'filter', 'maxTimeMS', 'session'],
@@ -530,7 +1181,7 @@ index c81ab5d..a3505a5 100644
              'modifyCollection' => ['collection', 'changeStreamPreAndPostImages', 'index', 'validator'],
              // Note: commandName is not used by PHP
              'runCommand' => ['command', 'commandName', 'readPreference', 'session'],
-@@ -117,11 +126,12 @@ final class Util
+@@ -117,15 +128,18 @@ final class Util
              'updateSearchIndex' => ['name', 'definition'],
              'insertMany' => ['documents', 'session', 'ordered', 'bypassDocumentValidation', 'comment'],
              'insertOne' => ['document', 'session', 'bypassDocumentValidation', 'comment'],
@@ -541,9 +1192,34 @@ index c81ab5d..a3505a5 100644
          ],
          ChangeStream::class => [
 +            'close' => [],
++            'iterateOnce' => [],
              'iterateUntilDocumentOrError' => [],
          ],
          Cursor::class => [
+             'close' => [],
++            'iterateOnce' => [],
+             'iterateUntilDocumentOrError' => [],
+         ],
+         Session::class => [
+@@ -138,6 +152,8 @@ final class Util
+         Bucket::class => [
+             'delete' => ['id'],
+             'deleteByName' => ['filename'],
++            'drop' => [],
++            'find' => ['filter', 'batchSize', 'limit', 'skip', 'sort', 'maxTimeMS', 'noCursorTimeout'],
+             'downloadByName' => ['filename', 'revision'],
+             'download' => ['id'],
+             'rename' => ['id', 'newFilename'],
+@@ -159,7 +175,8 @@ final class Util
+     {
+         assertArrayHasKey($executingObjectName, self::$args);
+         assertArrayHasKey($operation, self::$args[$executingObjectName]);
+-        self::assertHasOnlyKeys($args, self::$args[$executingObjectName][$operation]);
++        // async-mongo: every operation takes the CSOT options (client-side operations timeout)
++        self::assertHasOnlyKeys($args, array_merge(self::$args[$executingObjectName][$operation], ['timeoutMS', 'timeoutMode']));
+     }
+ 
+     public static function createReadConcern(stdClass $o): ReadConcern
 diff --git a/tests/bootstrap.php b/tests/bootstrap.php
 index 93032dc..1bef3ef 100644
 --- a/tests/bootstrap.php

@@ -3,6 +3,9 @@
  */
 #include "php_async_mongo.h"
 #include "swm_library.h"
+#ifdef SWM_HAVE_MONGOCRYPT
+#include <mongocrypt.h>
+#endif
 
 ZEND_DECLARE_MODULE_GLOBALS(async_mongo)
 
@@ -196,8 +199,17 @@ PHP_MINFO_FUNCTION(async_mongo)
     php_info_print_table_start();
     php_info_print_table_header(2, "async-mongo support", "enabled");
     php_info_print_table_row(2, "Version", PHP_ASYNC_MONGO_VERSION);
-    php_info_print_table_row(2, "Wire protocol", "OP_MSG, OP_COMPRESSED (zlib)");
-    php_info_print_table_row(2, "Authentication", "SCRAM-SHA-1, SCRAM-SHA-256, PLAIN, MONGODB-X509");
+    php_info_print_table_row(2, "Wire protocol", "OP_MSG, OP_COMPRESSED (zlib; snappy and zstd with the PHP extensions)");
+    php_info_print_table_row(2, "Authentication", "SCRAM-SHA-1, SCRAM-SHA-256, PLAIN, MONGODB-X509, MONGODB-AWS, MONGODB-OIDC"
+#ifdef SWM_HAVE_GSSAPI
+        ", GSSAPI"
+#endif
+    );
+#ifdef SWM_HAVE_MONGOCRYPT
+    php_info_print_table_row(2, "libmongocrypt", mongocrypt_version(NULL));
+#else
+    php_info_print_table_row(2, "libmongocrypt", "disabled");
+#endif
     php_info_print_table_row(2, "Bundled library", SWMG(enable_library) ? "enabled" : "disabled");
     php_info_print_table_row(2, "Async runtimes", "Swoole, OpenSwoole, Swow, Revolt (AMPHP v3), ReactPHP (react/async)");
     php_info_print_table_end();

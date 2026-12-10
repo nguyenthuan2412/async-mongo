@@ -740,8 +740,43 @@ static int opt_timeout(zval *options, int64_t *out, swm_error *err)
         swm_error_set(err, SWM_ERR_ARG, 0, "Expected \"timeoutMS\" option to be a non-negative integer");
         return FAILURE;
     }
-    *out = (int64_t) Z_LVAL_P(v) * 1000;
+    /* 0 disables the client's timeoutMS for this operation (CSOT): -1, as opposed to 0 = the client default */
+    *out = Z_LVAL_P(v) == 0 ? -1 : (int64_t) Z_LVAL_P(v) * 1000;
     return SUCCESS;
+}
+
+/* CSOT timeoutMode of a cursor-creating command: 0 unset, 1 cursorLifetime, 2 iteration. Validates it against the
+ * effective timeoutMS (eff_us, 0 = none), the cursor type and maxAwaitTimeMS. */
+static int opt_timeout_mode(zval *options, int64_t timeout_us, int64_t eff_us, zend_bool tailable, zend_long max_await,
+                            int *mode, swm_error *err)
+{
+    zval *v = hfind(options, "timeoutMode");
+    *mode = 0;
+    if (tailable && max_await > 0 && eff_us > 0 && max_await * 1000 >= eff_us) {
+        swm_error_set(err, SWM_ERR_ARG, 0, "\"maxAwaitTimeMS\" must be less than \"timeoutMS\"");
+        return FAILURE;
+    }
+    if (!v || Z_TYPE_P(v) == IS_NULL) return SUCCESS;
+    if (Z_TYPE_P(v) == IS_STRING && zend_string_equals_literal(Z_STR_P(v), "iteration")) *mode = 2;
+    else if (Z_TYPE_P(v) == IS_STRING && zend_string_equals_literal(Z_STR_P(v), "cursorLifetime")) *mode = 1;
+    else {
+        swm_error_set(err, SWM_ERR_ARG, 0, "Expected \"timeoutMode\" option to be \"cursorLifetime\" or \"iteration\"");
+        return FAILURE;
+    }
+    if (timeout_us == 0 && eff_us == 0) {
+        swm_error_set(err, SWM_ERR_ARG, 0, "\"timeoutMode\" requires \"timeoutMS\" to be set");
+        return FAILURE;
+    }
+    if (tailable && *mode == 1) {
+        swm_error_set(err, SWM_ERR_ARG, 0, "\"timeoutMode\" cannot be \"cursorLifetime\" for a tailable cursor");
+        return FAILURE;
+    }
+    return SUCCESS;
+}
+
+static int64_t effective_timeout(swm_client *c, int64_t timeout_us)
+{
+    return timeout_us > 0 ? timeout_us : timeout_us < 0 ? 0 : swm_client_timeout_us(c);
 }
 
 /* Copies an array/object/Document command document into a fresh internal array */
@@ -830,6 +865,7 @@ static void cursor_kill_now(swm_cursor_obj *c)
     add_next_index_zval(&ids, &idz);
     add_assoc_zval(&cmd, "cursors", &ids);
     o.server = c->server;
+    o.timeout_us = c->timeout_us; /* CSOT: a fresh timeoutMS of the cursor-creating operation */
     o.use_conn = c->pinned_conn;
     if (Z_TYPE(c->session) == IS_OBJECT) o.session = &c->session;
     else if (c->has_implicit) o.implicit_in = &c->implicit;
@@ -959,7 +995,7 @@ static void cursor_setup(zval *out, swm_client *client, zend_string *server, zen
         c->db = zend_string_copy(fallback_db);
         c->coll = ZSTR_EMPTY_ALLOC();
         array_init(&c->batch);
-        add_next_index_str(&c->batch, zend_string_copy(raw));
+        if (raw) add_next_index_str(&c->batch, zend_string_copy(raw)); /* none for an unacknowledged write (w:0) */
         c->id = 0;
     }
 }
@@ -980,6 +1016,16 @@ static int cursor_getmore(swm_cursor_obj *c, swm_error *err)
     if (Z_TYPE(c->comment) != IS_UNDEF) { Z_TRY_ADDREF(c->comment); add_assoc_zval(&cmd, "comment", &c->comment); }
     o.server = c->server;
     o.timeout_us = c->timeout_us;
+    if (c->deadline) {
+        /* timeoutMode cursorLifetime: the getMores share what is left of the cursor-creating command's timeoutMS */
+        int64_t rem = c->deadline - swm_now_us();
+        if (rem <= 0) {
+            zval_ptr_dtor(&cmd);
+            swm_error_set(err, SWM_ERR_SERVER, 50, "Operation exceeded the timeoutMS limit");
+            return FAILURE;
+        }
+        o.timeout_us = rem;
+    }
     o.use_conn = c->pinned_conn;
     if (Z_TYPE(c->session) == IS_OBJECT) o.session = &c->session;
     else if (c->has_implicit) o.implicit_in = &c->implicit;
@@ -987,7 +1033,9 @@ static int cursor_getmore(swm_cursor_obj *c, swm_error *err)
     if (o.pinned_dead) c->pinned_conn = NULL;
     zval_ptr_dtor(&cmd);
     if (rc == FAILURE) {
-        if (err->kind != SWM_ERR_SERVER || err->code == 43 || err->code == 175 || err->code == 237) {
+        if (err->kind == SWM_ERR_SERVER && err->code == 50 && Z_TYPE(err->reply) == IS_UNDEF) {
+            /* timeoutMS expired on our side: the server still has the cursor, closing the cursor kills it (CSOT) */
+        } else if (err->kind != SWM_ERR_SERVER || err->code == 43 || err->code == 175 || err->code == 237) {
             c->id = 0;
             cursor_release_implicit(c);
         } else if (c->server && !c->pinned_conn && swm_client_can_io(c->client)) {
@@ -1261,6 +1309,8 @@ static void exec_command(swm_client *c, zend_string *prefer, zend_string *db, zv
     zval *copts = PROP(Z_OBJ_P(command), 1);
     zend_long batch = 0, max_await = 0;
     zend_bool tailable;
+    int tmode;
+    int64_t eff, t_start;
 
     swm_error_init(&err);
     memset(&o, 0, sizeof(o));
@@ -1308,8 +1358,21 @@ static void exec_command(swm_client *c, zend_string *prefer, zend_string *db, zv
     if ((v = hfind(&cmd, "cursor")) && (v = hfind(v, "batchSize"))) batch = zval_get_long(v);
     if (copts && (v = hfind(copts, "maxAwaitTimeMS"))) max_await = zval_get_long(v);
     tailable = max_await > 0 || ((v = hfind(&cmd, "tailable")) && zend_is_true(v)) || pipeline_is_changestream(&cmd);
+    eff = effective_timeout(c, o.timeout_us);
+    if (opt_timeout_mode(options, o.timeout_us, eff, tailable, max_await, &tmode, &err) == FAILURE) goto arg_fail;
+    if (tmode == 2 && (v = hfind(&cmd, "pipeline")) && Z_TYPE_P(v) == IS_ARRAY && zend_hash_num_elements(Z_ARRVAL_P(v))) {
+        zval *last = zend_hash_index_find(Z_ARRVAL_P(v), zend_hash_num_elements(Z_ARRVAL_P(v)) - 1);
+        HashTable *st = !last ? NULL : Z_TYPE_P(last) == IS_ARRAY ? Z_ARRVAL_P(last)
+                      : Z_TYPE_P(last) == IS_OBJECT && Z_OBJCE_P(last) == zend_standard_class_def ? Z_OBJPROP_P(last) : NULL;
+        if (st && (zend_hash_str_exists(st, ZEND_STRL("$out")) || zend_hash_str_exists(st, ZEND_STRL("$merge")))) {
+            swm_error_set(&err, SWM_ERR_ARG, 0, "\"timeoutMode\" cannot be \"iteration\" for an aggregate with $out or $merge");
+            goto arg_fail;
+        }
+    }
+    o.no_max_time = tmode == 2 && !tailable;
     if (swm_client_load_balanced(c)) o.pin_out = &pinned_slot;
     o.keep_implicit = 1;
+    t_start = swm_now_us();
 
     if (swm_execute(c, db, &cmd, &o, &reply, &raw, &server, &err) == FAILURE) {
         zval_ptr_dtor(&cmd);
@@ -1338,11 +1401,17 @@ static void exec_command(swm_client *c, zend_string *prefer, zend_string *db, zv
     cursor_setup(return_value, c, server, raw, &reply, batch, max_await, tailable, hfind(&cmd, "comment"), sess, db);
     cursor_adopt_implicit(return_value, &o);
     swm_cursor_from(Z_OBJ_P(return_value))->timeout_us = o.timeout_us;
+    if (tmode != 2 && !tailable && eff > 0) swm_cursor_from(Z_OBJ_P(return_value))->deadline = t_start + eff;
     if (o.pin_out) swm_cursor_from(Z_OBJ_P(return_value))->pinned_conn = *o.pin_out;
-    zend_string_release(raw);
+    if (raw) zend_string_release(raw);
     zval_ptr_dtor(&reply);
     zval_ptr_dtor(&cmd);
     zval_ptr_dtor(&primary);
+    return;
+arg_fail:
+    zval_ptr_dtor(&cmd);
+    zval_ptr_dtor(&primary);
+    swm_error_throw(&err);
 }
 
 static const char *query_passthrough[] = {
@@ -1360,6 +1429,8 @@ static void exec_query(swm_client *c, zend_string *prefer, zend_string *ns, zval
     swm_error err;
     zend_long batch = 0, max_await = 0;
     zend_bool tailable = 0;
+    int tmode;
+    int64_t eff, t_start;
 
     swm_error_init(&err);
     memset(&o, 0, sizeof(o));
@@ -1408,6 +1479,13 @@ static void exec_query(swm_client *c, zend_string *prefer, zend_string *ns, zval
         if (l && b && Z_TYPE_P(l) == IS_LONG && Z_TYPE_P(b) == IS_LONG && Z_LVAL_P(l) > 0 && Z_LVAL_P(b) == Z_LVAL_P(l)) ZVAL_LONG(b, Z_LVAL_P(l) + 1);
     }
     apply_default_concern(c, &cmd, "readConcern", NULL, 1);
+    eff = effective_timeout(c, o.timeout_us);
+    {
+        zend_bool await = (v = hfind(&cmd, "awaitData")) && zend_is_true(v);
+        if (opt_timeout_mode(options, o.timeout_us, eff, tailable, await ? max_await : 0, &tmode, &err) == FAILURE) goto fail;
+        /* timeoutMode iteration, and tailable cursors without awaitData: no maxTimeMS on the find */
+        o.no_max_time = tmode == 2 || (tailable && !await);
+    }
     o.session = sess;
     o.read_pref = rp;
     o.retryable = 1;
@@ -1415,12 +1493,14 @@ static void exec_query(swm_client *c, zend_string *prefer, zend_string *ns, zval
     o.prefer = prefer;
     if (swm_client_load_balanced(c)) o.pin_out = &pinned_slot;
     o.keep_implicit = 1;
+    t_start = swm_now_us();
     if (swm_execute(c, db, &cmd, &o, &reply, &raw, &server, &err) == FAILURE) goto fail;
     cursor_setup(return_value, c, server, raw, &reply, batch, max_await, tailable, hfind(&cmd, "comment"), sess, db);
     cursor_adopt_implicit(return_value, &o);
     swm_cursor_from(Z_OBJ_P(return_value))->timeout_us = o.timeout_us;
+    if (tmode != 2 && !tailable && eff > 0) swm_cursor_from(Z_OBJ_P(return_value))->deadline = t_start + eff;
     if (o.pin_out) swm_cursor_from(Z_OBJ_P(return_value))->pinned_conn = *o.pin_out;
-    zend_string_release(raw);
+    if (raw) zend_string_release(raw);
     zval_ptr_dtor(&reply);
     zval_ptr_dtor(&cmd);
     zend_string_release(db);
@@ -1628,9 +1708,9 @@ typedef struct {
     zval wc_error;
     zval labels;    /* errorLabels of the replies (list of strings) */
     zend_string *server;
+    int64_t timeout;  /* timeoutMS option (opt_timeout form) */
+    int64_t deadline; /* CSOT: shared by every batch (0 = none) */
 } bulk_state;
-
-static int64_t g_bulk_timeout = 0;
 
 static int bulk_run_batch(swm_client *c, zend_string *prefer, zend_string *db, zend_string *coll, int kind, zval *batch, zval *index_map,
                           zend_bool has_multi, zval *bopts, zval *wc_arr, zval *sess, bulk_state *st, zend_bool ordered, swm_error *err)
@@ -1661,7 +1741,8 @@ static int bulk_run_batch(swm_client *c, zend_string *prefer, zend_string *db, z
     o.retryable = !has_multi;
     o.session = sess;
     o.prefer = prefer;
-    o.timeout_us = g_bulk_timeout;
+    o.timeout_us = st->timeout;
+    o.deadline_us = st->deadline;
     rc = swm_execute(c, db, &cmd, &o, &reply, NULL, &server, err);
     zval_ptr_dtor(&cmd);
     zval_ptr_dtor(&seqs);
@@ -1754,7 +1835,7 @@ static void exec_bulk(swm_client *c, zend_string *prefer, zend_string *ns, zval 
         return;
     }
     if (opt_object(options, "session", swm_ce_Session, &sess, &err) == FAILURE
-        || opt_timeout(options, &g_bulk_timeout, &err) == FAILURE
+        || opt_timeout(options, &st.timeout, &err) == FAILURE
         || opt_object(options, "writeConcern", swm_ce_WriteConcern, &wc, &err) == FAILURE
         || wc_in_txn(sess, wc, &err) == FAILURE
         || split_ns(ns, &db, &coll, &err) == FAILURE) {
@@ -1762,6 +1843,12 @@ static void exec_bulk(swm_client *c, zend_string *prefer, zend_string *ns, zval 
         return;
     }
     { zval t; ZVAL_TRUE(&t); prop_set(bo, 2, &t); }
+    {
+        /* CSOT: timeoutMS covers the whole bulk write, all of its batches */
+        int64_t t = st.timeout ? st.timeout : sess ? swm_session_from(Z_OBJ_P(sess))->default_timeout_us : 0;
+        int64_t eff = effective_timeout(c, t);
+        st.deadline = eff > 0 ? swm_now_us() + eff : 0;
+    }
     if ((v = hfind(bopts, "ordered"))) ordered = zend_is_true(v);
     if (wc) wc_to_array(wc, &wc_arr);
     else { swm_client_get_option(c, "writeConcern", &wc_arr); if (Z_TYPE(wc_arr) != IS_ARRAY) { zval_ptr_dtor(&wc_arr); ZVAL_UNDEF(&wc_arr); } }
@@ -2921,6 +3008,10 @@ PHP_METHOD(AsyncMongo_Driver_Manager, startSession)
         swm_throw(swm_ce_InvalidArgumentException, "Only one of \"causalConsistency\" and \"snapshot\" can be enabled");
         RETURN_THROWS();
     }
+    if ((v = hfind(options, "defaultTimeoutMS")) && Z_TYPE_P(v) != IS_NULL && (Z_TYPE_P(v) != IS_LONG || Z_LVAL_P(v) < 0)) {
+        swm_throw(swm_ce_InvalidArgumentException, "Expected \"defaultTimeoutMS\" option to be a non-negative integer");
+        RETURN_THROWS();
+    }
     object_init_ex(return_value, swm_ce_Session);
     s = swm_session_from(Z_OBJ_P(return_value));
     array_init(&s->default_txn_opts);
@@ -2938,6 +3029,7 @@ PHP_METHOD(AsyncMongo_Driver_Manager, startSession)
     s->causal = 1;
     if ((v = hfind(options, "causalConsistency"))) s->causal = zend_is_true(v);
     if ((v = hfind(options, "snapshot")) && zend_is_true(v)) { s->snapshot = 1; s->causal = 0; }
+    if ((v = hfind(options, "defaultTimeoutMS")) && Z_TYPE_P(v) == IS_LONG) s->default_timeout_us = Z_LVAL_P(v) ? Z_LVAL_P(v) * 1000 : -1;
 }
 
 static const char *txn_state_name(swm_txn_state st)
@@ -3127,16 +3219,35 @@ PHP_METHOD(AsyncMongo_Driver_Session, startTransaction)
     SESSION_CALL(session_start_txn(THIS_SESSION(), options, &err));
 }
 
+/* commitTransaction / abortTransaction (?array $options): timeoutMS replaces the session's defaultTimeoutMS for the call */
+static void session_end_txn(INTERNAL_FUNCTION_PARAMETERS, zend_bool commit)
+{
+    zval *options = NULL;
+    swm_session_obj *s = THIS_SESSION();
+    swm_error err;
+    int64_t t, saved;
+    int rc;
+    ZEND_PARSE_PARAMETERS_START(0, 1)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_ARRAY_OR_NULL(options)
+    ZEND_PARSE_PARAMETERS_END();
+    swm_error_init(&err);
+    if (opt_timeout(options, &t, &err) == FAILURE) THROW_ERR(err);
+    saved = s->default_timeout_us;
+    if (t) s->default_timeout_us = t;
+    rc = commit ? session_commit(s, &err) : session_abort(s, &err);
+    s->default_timeout_us = saved;
+    if (rc == FAILURE) THROW_ERR(err);
+}
+
 PHP_METHOD(AsyncMongo_Driver_Session, commitTransaction)
 {
-    ZEND_PARSE_PARAMETERS_NONE();
-    SESSION_CALL(session_commit(THIS_SESSION(), &err));
+    session_end_txn(INTERNAL_FUNCTION_PARAM_PASSTHRU, 1);
 }
 
 PHP_METHOD(AsyncMongo_Driver_Session, abortTransaction)
 {
-    ZEND_PARSE_PARAMETERS_NONE();
-    SESSION_CALL(session_abort(THIS_SESSION(), &err));
+    session_end_txn(INTERNAL_FUNCTION_PARAM_PASSTHRU, 0);
 }
 
 static zend_bool exception_has_label(zend_object *ex, const char *label)
@@ -3160,13 +3271,24 @@ PHP_METHOD(AsyncMongo_Driver_Session, withTransaction)
     zend_fcall_info_cache fcc;
     zval *options = NULL, result, arg;
     swm_session_obj *s = THIS_SESSION();
-    int64_t start = swm_now_us();
+    int64_t start = swm_now_us(), limit, timeout;
     ZEND_PARSE_PARAMETERS_START(1, 2)
         Z_PARAM_FUNC(fci, fcc)
         Z_PARAM_OPTIONAL
         Z_PARAM_ARRAY_OR_NULL(options)
     ZEND_PARSE_PARAMETERS_END();
 
+    /* CSOT: with timeoutMS, the whole call (callback, commit and their retries) shares one deadline, which replaces
+     * the 120 second retry limit */
+    {
+        swm_error e;
+        int64_t t;
+        swm_error_init(&e);
+        if (opt_timeout(options, &t, &e) == FAILURE) THROW_ERR(e);
+        if (!t) t = s->default_timeout_us;
+        timeout = t > 0 ? t : t < 0 || !s->client ? 0 : swm_client_timeout_us(s->client);
+    }
+    limit = start + (timeout ? timeout : 120000000);
     ZVAL_COPY(&arg, ZEND_THIS);
     for (;;) {
         swm_error err;
@@ -3179,21 +3301,36 @@ PHP_METHOD(AsyncMongo_Driver_Session, withTransaction)
         fci.retval = &result;
         fci.params = &arg;
         fci.param_count = 1;
+        s->wt_deadline = timeout ? limit : 0;
         zend_call_function(&fci, &fcc);
+        s->wt_deadline = 0;
         if (EG(exception)) {
             zend_object *ex = EG(exception);
             zval exz;
             GC_ADDREF(ex);
             zend_clear_exception();
             if (s->state == SWM_TXN_STARTING || s->state == SWM_TXN_IN_PROGRESS) {
+                /* with a fresh timeoutMS: the callback may have used it all up */
+                s->wt_deadline = timeout ? swm_now_us() + timeout : 0;
                 session_abort(s, &err);
+                s->wt_deadline = 0;
                 swm_error_clear(&err);
                 if (EG(exception)) zend_clear_exception();
             }
             zval_ptr_dtor(&result);
-            if (exception_has_label(ex, "TransientTransactionError") && swm_now_us() - start < 120000000) {
-                OBJ_RELEASE(ex);
-                continue;
+            if (exception_has_label(ex, "TransientTransactionError")) {
+                if (swm_now_us() < limit) {
+                    OBJ_RELEASE(ex);
+                    continue;
+                }
+                if (timeout) {
+                    /* out of time: a timeout error, the last transient error as its cause */
+                    swm_error_set(&err, SWM_ERR_SERVER, 50, "Operation exceeded the timeoutMS limit");
+                    swm_error_throw(&err);
+                    zend_exception_set_previous(EG(exception), ex);
+                    zval_ptr_dtor(&arg);
+                    RETURN_THROWS();
+                }
             }
             ZVAL_OBJ(&exz, ex);
             zend_throw_exception_object(&exz);
@@ -3205,11 +3342,15 @@ PHP_METHOD(AsyncMongo_Driver_Session, withTransaction)
             RETURN_COPY_VALUE(&result);
         }
         for (;;) {
-            if (session_commit(s, &err) == SUCCESS) {
+            int rc;
+            s->wt_deadline = timeout ? limit : 0;
+            rc = session_commit(s, &err);
+            s->wt_deadline = 0;
+            if (rc == SUCCESS) {
                 zval_ptr_dtor(&arg);
                 RETURN_COPY_VALUE(&result);
             }
-            if (swm_now_us() - start < 120000000) {
+            if (swm_now_us() < limit) {
                 if (swm_error_has_label(&err, "UnknownTransactionCommitResult") && err.code != 50) {
                     swm_error_clear(&err);
                     continue;
@@ -3480,6 +3621,9 @@ ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(ai_start_txn, 0, 0, IS_VOID, 0)
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, options, IS_ARRAY, 1, "null")
 ZEND_END_ARG_INFO()
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(ai_txn_end, 0, 0, IS_VOID, 0)
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, options, IS_ARRAY, 1, "null")
+ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(ai_with_txn, 0, 1, IS_MIXED, 0)
     ZEND_ARG_TYPE_INFO(0, callback, IS_CALLABLE, 0)
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, transactionOptions, IS_ARRAY, 1, "null")
@@ -3712,8 +3856,8 @@ static const zend_function_entry cursor_iface_methods[] = {
 };
 static const zend_function_entry session_methods[] = {
     ME_FINAL(Session, startTransaction, ai_start_txn)
-    ME_FINAL(Session, commitTransaction, ai_void)
-    ME_FINAL(Session, abortTransaction, ai_void)
+    ME_FINAL(Session, commitTransaction, ai_txn_end)
+    ME_FINAL(Session, abortTransaction, ai_txn_end)
     ME_FINAL(Session, withTransaction, ai_with_txn)
     ME_FINAL(Session, endSession, ai_void)
     ME_FINAL(Session, getLogicalSessionId, ai_object)

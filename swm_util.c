@@ -12,6 +12,11 @@
 #include <math.h>
 #include "Zend/zend_strtod.h"
 
+void swm_zval_set_double_from_long(zval *z, zend_long v)
+{
+    ZVAL_DOUBLE(z, (double) v);
+}
+
 int64_t swm_now_us(void)
 {
     struct timeval tv;

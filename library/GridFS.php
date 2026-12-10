@@ -499,7 +499,8 @@ class Bucket
         $this->typeMap = $options['typeMap'] ?? self::$defaultTypeMap;
         $this->writeConcern = $options['writeConcern'] ?? $manager->getWriteConcern();
         $collectionOptions = ['readConcern' => $this->readConcern, 'readPreference' => $this->readPreference,
-            'typeMap' => $this->typeMap, 'writeConcern' => $this->writeConcern];
+            'typeMap' => $this->typeMap, 'writeConcern' => $this->writeConcern]
+            + (isset($options['timeoutMS']) ? ['timeoutMS' => $options['timeoutMS']] : []);
         $this->collectionWrapper = new CollectionWrapper($manager, $databaseName, $this->bucketName, $collectionOptions);
         $this->registerStreamWrapper();
     }

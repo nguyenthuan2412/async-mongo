@@ -62,6 +62,15 @@ total time spent retrying is still what you want.
 
 ### Fixed
 
+- **AMPHP / Revolt: no background task ever ran.** `Revolt\EventLoop::queue()` takes a `Closure` only and the driver
+  gave it a callable string: the call failed silently, so `minPoolSize` was never filled and every server check ran
+  in the request that found it due instead of in the background. A runtime test now checks that background tasks run.
+  Outside a Fiber (blocking code with Revolt or ReactPHP installed, their loop not running), the work is done right
+  away instead of being queued to a loop that may never run.
+- **Crash on an unacknowledged command.** `executeWriteCommand()` (and `executeCommand()`, `executeReadWriteCommand()`)
+  and a `w: 0` write concern option got no reply and crashed PHP (segmentation fault) building the cursor; it now
+  returns an empty cursor.
+
 - **Crash on the second request of a PHP-FPM / Apache / `php -S` process.** The list of live clients was allocated in
   request memory but kept across requests. 1.0.0 is affected under every SAPI that serves more than one request per
   process; upgrading is recommended.
@@ -130,6 +139,55 @@ total time spent retrying is still what you want.
   "deprioritized servers").
 - A retried `commitTransaction` keeps its write concern after an overload error and switches to `w: "majority"` only
   after other errors (transactions specification).
+- **OpenSwoole: an operation could hang forever.** A wait with less than a millisecond left (the end of a `timeoutMS`
+  budget, or a pool wait queue) asked OpenSwoole for a 0 ms timer, which it refuses: the coroutine then slept until the
+  scheduler gave up ("all coroutines are asleep - deadlock"). Waits and socket timeouts now last at least 1 ms.
+- Freeing a client, session or cursor after the coroutine scheduler has ended (at script shutdown, for example) no
+  longer ends in a fatal error ("API must be called in the coroutine") when another coroutine was waiting for a pooled
+  connection.
+- `ClientEncryption` reports a write error or a write concern error of its key vault writes (`createDataKey()`,
+  `deleteKey()`, `addKeyAltName()`, `rewrapManyDataKey()`...). Before, a write concern error was ignored.
+- Errors from libmongocrypt while it reads collection information or key documents carry libmongocrypt's message
+  instead of "libmongocrypt rejected a document".
+- `AsyncMongo\BSON\Int64` supports comparison (`==`, `<`, ...), casts (`(int)`, `(float)`, `(bool)`) and the
+  arithmetic and bitwise operators, like ext-mongodb 1.16+. An integer result is an `Int64`, a float result a float.
+
+### Client-side encryption
+
+- With libmongocrypt 1.13 or later (checked when the extension is built):
+  - KMS requests are retried after network and HTTP errors, with a backoff (client-side encryption specification);
+  - the `keyExpirationMS` option of `autoEncryption` and `ClientEncryption` sets how long data keys stay cached;
+  - automatic encryption handles `$lookup` and client `bulkWrite` on collections of other databases.
+- `phpinfo()` shows the libmongocrypt version, and the authentication mechanisms that are actually available.
+- The Docker image uses libmongocrypt 1.21.3 and crypt_shared 8.2.2.
+
+### Client-side operations timeout (`timeoutMS`)
+
+- `timeoutMS` can be set on a `Database`, a `Collection` and a `GridFS\Bucket` (constructor options, `withOptions()`,
+  `selectCollection()`, `selectGridFSBucket()`), and is inherited client → database → collection → operation.
+  `timeoutMS: 0` on an operation turns a client-level timeout off for that operation.
+- `startSession(['defaultTimeoutMS' => ...])`: the timeout of the operations run with that session.
+- Retryable reads and writes are retried until `timeoutMS` expires, not only once.
+- With `timeoutMS` set, the deprecated `maxTimeMS` and `wTimeoutMS` options are ignored: `maxTimeMS` is derived from
+  what is left of `timeoutMS`, and the write concern does not carry a `wtimeout`.
+- Cursors: `timeoutMode` (`cursorLifetime`, the default for non-tailable cursors, where the `getMore`s share the
+  timeout of the cursor, or `iteration`, where each one gets the whole timeout). The invalid combinations raise an
+  `InvalidArgumentException`: `timeoutMode` without `timeoutMS`, `cursorLifetime` on a tailable cursor, `iteration`
+  with `$out` / `$merge`, `maxAwaitTimeMS` not below `timeoutMS`.
+- A bulk write's batches share one deadline; `withTransaction()` runs its callback, commit and retries within one
+  `timeoutMS` (which then replaces the 120 second retry limit; an operation in the callback cannot set its own).
+  `Session::commitTransaction()` and `abortTransaction()` take a `timeoutMS` option.
+- The `killCursors` sent when a cursor is closed gets a fresh `timeoutMS`. A cursor whose `getMore` timed out on the
+  client side is killed when it is closed, as the server still has it; behind a load balancer, over a new connection
+  (the pinned one may still receive the late `getMore` reply).
+- A command is not sent when what is left of `timeoutMS` is below the server's minimum round trip time (of the last
+  ten checks, once there are two); `maxTimeMS` is the remaining time minus that round trip time.
+- The connection handshake gets at least `connectTimeoutMS`: a `socketTimeoutMS` below it is for commands only.
+- Change streams honour `timeoutMS`, and no longer send `maxAwaitTimeMS: 1000` when none is given: the server's
+  default wait applies, as in the official driver.
+- `createIndex()` no longer puts `timeoutMS` into the index specification, and the write concern of
+  `findOneAndDelete/Replace/Update()` goes through the driver like every other one (it was put into the command
+  document as is, `wtimeout` included).
 
 ### Tests
 
@@ -139,6 +197,11 @@ total time spent retrying is still what you want.
   has no connection pool: CMAP and SDAM events, `waitForEvent`, `assertEventCount`, `assertNumberConnectionsCheckedOut`,
   threads, topology operations. This enables the server-discovery-and-monitoring and client-backpressure test
   directories and the pool, handshake-retry and backpressure tests the runner used to skip.
+- The unified tests also run on a sharded cluster with two mongos and behind a load balancer (HAProxy), for every
+  runtime, and with crypt_shared: the 418 client-side encryption tests (schema 1.25) and the write concern error tests
+  of `ClientEncryption` run as well. The runner supports the test format up to schema 1.30 (`autoEncryptOpts`,
+  `keyExpirationMS`, `csfle.minLibmongocryptVersion`, `accessToken`, `awaitMinPoolSizeMS`, `dsc`), and the client-side
+  operations timeout (`timeoutMS`) test directory, which the stock runner does not run.
 - The Docker health checks of the test servers stop once the servers are up. Each check ran `mongosh`, whose commands
   (an `aggregate` among them) used up the fail points of the tests running at that moment: the cause of the rare
   failures of fail point tests in CI.

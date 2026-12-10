@@ -730,6 +730,98 @@ PHP_METHOD(AsyncMongo_BSON_Int64, jsonSerialize)
     add_assoc_str(return_value, "$numberLong", zend_long_to_str(Z_LVAL_P(PROP(Z_OBJ_P(ZEND_THIS), 0))));
 }
 
+/* Like ext-mongodb 1.16+: Int64 compares with and casts to numbers, and supports the arithmetic and bitwise operators
+ * (an integer result is an Int64 again, a float result stays a float) */
+static zend_object_handlers int64_handlers;
+
+static zend_long int64_value(zend_object *o)
+{
+    zval *v = PROP(o, 0);
+    return v && Z_TYPE_P(v) == IS_LONG ? Z_LVAL_P(v) : 0;
+}
+
+static zend_object *int64_create(zend_class_entry *ce)
+{
+    zend_object *o = zend_objects_new(ce);
+    object_properties_init(o, ce);
+    o->handlers = &int64_handlers;
+    return o;
+}
+
+static zend_object *int64_clone(zend_object *old)
+{
+    zend_object *o = int64_create(old->ce);
+    zend_objects_clone_members(o, old);
+    return o;
+}
+
+static zend_result int64_cast(zend_object *o, zval *ret, int type)
+{
+    switch (type) {
+        case IS_LONG:
+        case _IS_NUMBER:
+            ZVAL_LONG(ret, int64_value(o));
+            return SUCCESS;
+        case IS_DOUBLE:
+            swm_zval_set_double_from_long(ret, int64_value(o)); /* FP code lives in swm_util.c */
+            return SUCCESS;
+        case _IS_BOOL:
+            ZVAL_BOOL(ret, int64_value(o) != 0);
+            return SUCCESS;
+        default:
+            return zend_std_cast_object_tostring(o, ret, type);
+    }
+}
+
+/* an Int64 operand as a PHP integer (1), anything else as is (0) */
+static int int64_operand(zval *in, zval *out)
+{
+    ZVAL_DEREF(in);
+    if (Z_TYPE_P(in) == IS_OBJECT && Z_OBJCE_P(in) == swm_ce_Int64) {
+        ZVAL_LONG(out, int64_value(Z_OBJ_P(in)));
+        return 1;
+    }
+    ZVAL_COPY_VALUE(out, in);
+    return 0;
+}
+
+static zend_result int64_do_operation(zend_uchar opcode, zval *result, zval *op1, zval *op2)
+{
+    zval a, b, r;
+    int any = int64_operand(op1, &a);
+    zend_result rc;
+    if (op2) any |= int64_operand(op2, &b); else ZVAL_UNDEF(&b);
+    if (!any) return FAILURE;
+    switch (opcode) {
+        case ZEND_ADD: case ZEND_SUB: case ZEND_MUL: case ZEND_DIV: case ZEND_MOD: case ZEND_POW:
+        case ZEND_SL: case ZEND_SR: case ZEND_BW_OR: case ZEND_BW_AND: case ZEND_BW_XOR:
+            if (!op2) return FAILURE;
+            rc = get_binary_op(opcode)(&r, &a, &b);
+            break;
+        case ZEND_BW_NOT:
+            rc = bitwise_not_function(&r, &a);
+            break;
+        default:
+            return FAILURE;
+    }
+    if (rc == FAILURE) return FAILURE;
+    if (result == op1) zval_ptr_dtor(result);
+    if (Z_TYPE(r) == IS_LONG) swm_new_int64(result, Z_LVAL(r)); else ZVAL_COPY_VALUE(result, &r);
+    return SUCCESS;
+}
+
+static int int64_compare(zval *o1, zval *o2)
+{
+    zval a, b, *x = o1, *y = o2;
+    ZVAL_DEREF(x);
+    ZVAL_DEREF(y);
+    int64_operand(x, &a);
+    int64_operand(y, &b);
+    /* another kind of object on one side: the standard object comparison */
+    if (Z_TYPE(a) == IS_OBJECT || Z_TYPE(b) == IS_OBJECT) return zend_std_compare_objects(o1, o2);
+    return zend_compare(&a, &b);
+}
+
 /* ============================================================== Decimal128 */
 #define DEC_EXP_MAX 6111
 #define DEC_EXP_MIN (-6176)
@@ -2987,6 +3079,12 @@ void swm_bson_minit(void)
     swm_ce_Regex = reg_type("AsyncMongo\\BSON\\Regex", regex_methods, p_re);
     swm_ce_Timestamp = reg_type("AsyncMongo\\BSON\\Timestamp", ts_methods, p_ts);
     swm_ce_Int64 = reg_type("AsyncMongo\\BSON\\Int64", int64_methods, p_i64);
+    swm_ce_Int64->create_object = int64_create;
+    memcpy(&int64_handlers, zend_get_std_object_handlers(), sizeof(zend_object_handlers));
+    int64_handlers.clone_obj = int64_clone;
+    int64_handlers.cast_object = int64_cast;
+    int64_handlers.do_operation = int64_do_operation;
+    int64_handlers.compare = int64_compare;
     swm_ce_Decimal128 = reg_type("AsyncMongo\\BSON\\Decimal128", dec_methods, p_dec);
     swm_ce_MinKey = reg_type("AsyncMongo\\BSON\\MinKey", minkey_methods, NULL);
     swm_ce_MaxKey = reg_type("AsyncMongo\\BSON\\MaxKey", maxkey_methods, NULL);

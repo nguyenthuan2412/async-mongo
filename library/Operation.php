@@ -93,7 +93,7 @@ abstract class AbstractOperation
     protected function executeOptions(array $keys): array
     {
         $o = [];
-        $keys[] = 'timeoutMS';
+        array_push($keys, 'timeoutMS', 'timeoutMode');
         foreach ($keys as $k) if (isset($this->options[$k])) $o[$k] = $this->options[$k];
         return $o;
     }
@@ -540,7 +540,7 @@ final class CountDocuments extends AbstractOperation implements Executable
         if (isset($options['skip'])) $pipeline[] = ['$skip' => $options['skip']];
         if (isset($options['limit'])) $pipeline[] = ['$limit' => $options['limit']];
         $pipeline[] = ['$group' => ['_id' => 1, 'n' => ['$sum' => 1]]];
-        $aggOptions = array_intersect_key($options, array_flip(['collation', 'comment', 'hint', 'maxTimeMS', 'readConcern', 'readPreference', 'session']));
+        $aggOptions = array_intersect_key($options, array_flip(['collation', 'comment', 'hint', 'maxTimeMS', 'readConcern', 'readPreference', 'session', 'timeoutMS']));
         $aggOptions['typeMap'] = ['root' => 'array'];
         $this->aggregate = new Aggregate($databaseName, $collectionName, $pipeline, $aggOptions);
     }
@@ -665,7 +665,9 @@ final class FindAndModify extends AbstractOperation implements Executable, Expla
 
     public function execute(Server $server): array|object|null
     {
-        $cursor = $server->executeWriteCommand($this->databaseName, new Command($this->getCommandDocument()), $this->executeOptions(['session', 'writeConcern']));
+        $cmd = $this->getCommandDocument();
+        unset($cmd['writeConcern']); // applied by the driver from the options (and dropped of its wtimeout under timeoutMS)
+        $cursor = $server->executeWriteCommand($this->databaseName, new Command($cmd), $this->executeOptions(['session', 'writeConcern']));
         if (isset($this->options['writeConcern']) && !$this->options['writeConcern']->isAcknowledged()) {
             return null; /* unacknowledged: there is no result to report */
         }

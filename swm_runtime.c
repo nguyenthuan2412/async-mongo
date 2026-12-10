@@ -214,7 +214,7 @@ static const char loop_glue[] =
     "        $s->suspend();\n"
     "    }\n"
     "    public static function revoltSpawn(callable $fn, mixed ...$args): void {\n"
-    "        \\Revolt\\EventLoop::queue($fn, ...$args);\n"
+    "        \\Revolt\\EventLoop::queue(\\Closure::fromCallable($fn), ...$args); /* a Closure only */\n"
     "    }\n"
     "    public static function reactWait($stream, bool $write, int $timeoutUs): bool {\n"
     "        $loop = \\React\\EventLoop\\Loop::get();\n"
@@ -247,7 +247,8 @@ static const char loop_glue[] =
     "    public function park(int $timeoutUs): bool {\n"
     "        switch ($this->kind) {\n"
     "            case 2: case 3:\n"
-    "                return $this->ch->pop($timeoutUs > 0 ? $timeoutUs / 1e6 : -1) === true;\n"
+    "                // at least 1 ms: OpenSwoole refuses a timer under 1 ms, and the pop would then wait forever\n"
+    "                return $this->ch->pop($timeoutUs > 0 ? \\max($timeoutUs, 1000) / 1e6 : -1) === true;\n"
     "            case 4:\n"
     "                try { return $this->ch->pop($timeoutUs > 0 ? \\max(1, \\intdiv($timeoutUs + 999, 1000)) : -1) === true; }\n"
     "                catch (\\Swow\\ChannelException $e) { return false; }\n"
@@ -273,6 +274,9 @@ static const char loop_glue[] =
     "    public function unpark(): void {\n"
     "        switch ($this->kind) {\n"
     "            case 2: case 3:\n"
+    "                // outside any coroutine (the scheduler has ended, e.g. objects freed at shutdown) the waiting\n"
+    "                // coroutine cannot run again, and Channel::push() would be a fatal error\n"
+    "                if (($this->kind === 3 && \\class_exists(\\OpenSwoole\\Coroutine::class) ? \\OpenSwoole\\Coroutine::getCid() : \\Swoole\\Coroutine::getCid()) < 0) return;\n"
     "                if ($this->ch->isEmpty()) $this->ch->push(true);\n"
     "                return;\n"
     "            case 4:\n"
@@ -416,6 +420,9 @@ int swm_rt_spawn(const char *fn, uint32_t argc, zval *argv)
             break;
         case SWM_RT_REVOLT:
         case SWM_RT_REACT:
+            /* outside a Fiber the event loop may never run (Revolt / ReactPHP installed, plain blocking code): a
+             * queued task would wait for it forever, the caller does the work itself */
+            if (!EG(active_fiber)) break;
             rc = loop_call(kind == SWM_RT_REVOLT ? "revoltSpawn" : "reactSpawn", argc + 1, all, &ret);
             zval_ptr_dtor(&ret);
             break;

@@ -10,8 +10,8 @@ ARG OPENSWOOLE_VERSION=26.11.1
 ARG SWOW_VERSION=2.2.0
 # "asan": build async-mongo with AddressSanitizer + UndefinedBehaviorSanitizer (tests run through docker/php-sanitize)
 ARG SANITIZE=
-ARG LIBMONGOCRYPT_VERSION=1.11.0
-ARG CRYPT_SHARED_VERSION=8.0.4
+ARG LIBMONGOCRYPT_VERSION=1.21.3
+ARG CRYPT_SHARED_VERSION=8.2.2
 
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $PHPIZE_DEPS zlib1g-dev libzstd-dev libicu-dev \

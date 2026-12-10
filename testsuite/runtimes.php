@@ -20,6 +20,9 @@ if (in_array($name, ['amp', 'react'], true)) {
     $vendor = getenv('SWM_VENDOR') ?: '';
     if (!is_file($vendor)) { echo "$name: set SWM_VENDOR to a composer autoload.php with amphp/amp or react/async\n"; exit(1); }
     require $vendor;
+} elseif ($name === 'blocking' && is_file((string) getenv('SWM_VENDOR'))) {
+    require getenv('SWM_VENDOR'); // blocking code with an event loop library installed, loaded, not running
+    class_exists('Revolt\\EventLoop');
 }
 
 interface Rt
@@ -140,6 +143,38 @@ $rt->main(function () use ($rt, $uri, $sep, $concurrent) {
         $platforms = array_map(fn ($o) => $o['clientMetadata']['platform'] ?? '', $cursor->toArray()[0]['inprog']);
         $want = $rt->expected() === 'blocking' ? 'PHP ' : '/ ' . $rt->expected();
         ok((bool) array_filter($platforms, fn ($p) => str_contains($p, $want)), 'platform ' . json_encode($platforms) . " lacks $want");
+    });
+
+    t('background tasks run: minPoolSize is filled' . ($concurrent ? '' : ' (not in blocking mode)'), function () use ($rt, $uri, $sep, $concurrent) {
+        $c = new Client($uri . $sep . 'minPoolSize=2');
+        $m = $c->getManager();
+        $m->selectServer(new AsyncMongo\Driver\ReadPreference('primary'));
+        $server = $m->selectServer(new AsyncMongo\Driver\ReadPreference('primary'));
+        for ($i = 0; $i < 100 && $server->getPoolStats()['total'] < 2; $i++) $rt->sleep(0.02);
+        $total = $server->getPoolStats()['total'];
+        ok($concurrent ? $total >= 2 : $total === 0, "pool total $total");
+        $m->close();
+    });
+
+    t('servers are checked again every heartbeatFrequencyMS', function () use ($rt, $uri, $sep) {
+        $sub = new class implements AsyncMongo\Driver\Monitoring\SDAMSubscriber {
+            public int $checks = 0;
+            public function serverHeartbeatStarted($e): void { $this->checks++; }
+            public function serverChanged($e): void {} public function serverClosed($e): void {} public function serverOpening($e): void {}
+            public function serverHeartbeatFailed($e): void {} public function serverHeartbeatSucceeded($e): void {}
+            public function topologyChanged($e): void {} public function topologyClosed($e): void {} public function topologyOpening($e): void {}
+        };
+        $c = new Client($uri . $sep . 'heartbeatFrequencyMS=500');
+        $c->getManager()->addSubscriber($sub);
+        $coll = $c->selectCollection('swm_rt', 'c');
+        $coll->findOne();
+        $first = $sub->checks;
+        // server selection only (no I/O of its own that could run the event loop as a side effect)
+        $rp = new AsyncMongo\Driver\ReadPreference('primary');
+        for ($i = 0; $i < 3; $i++) { $rt->sleep(0.6); $c->getManager()->selectServer($rp); }
+        $rt->sleep(0.1);
+        ok($sub->checks > $first, "no server check after the first ($first)");
+        $c->getManager()->close();
     });
 
     t('slow queries overlap and the scheduler keeps running' . ($concurrent ? '' : ' (sequential)'), function () use ($rt, $coll, $concurrent) {

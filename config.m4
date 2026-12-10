@@ -88,6 +88,24 @@ if test "$PHP_ASYNC_MONGO" != "no"; then
       PHP_EVAL_LIBLINE($SWM_MC_LIBS, ASYNC_MONGO_SHARED_LIBADD)
       PHP_ADD_LIBPATH($SWM_MC_LIBDIR, ASYNC_MONGO_SHARED_LIBADD)
       SWM_MC_FOUND=yes
+      dnl libmongocrypt 1.13+: KMS retries, key cache expiration, bulkWrite collection info from other databases
+      AC_MSG_CHECKING([for libmongocrypt 1.13 features])
+      SWM_SAVE_CFLAGS="$CFLAGS"
+      SWM_SAVE_LIBS="$LIBS"
+      CFLAGS="$CFLAGS $SWM_MC_CFLAGS"
+      LIBS="$LIBS $SWM_MC_LIBS"
+      AC_LINK_IFELSE([AC_LANG_PROGRAM([[#include <mongocrypt.h>]],
+        [[mongocrypt_t *m = 0; mongocrypt_setopt_retry_kms(m, true); mongocrypt_setopt_key_expiration(m, 0);
+          mongocrypt_setopt_enable_multiple_collinfo(m);]])],
+        [AC_MSG_RESULT([yes]); SWM_EXTRA_CFLAGS="$SWM_EXTRA_CFLAGS -DSWM_HAVE_MONGOCRYPT_1_13=1"],
+        [AC_MSG_RESULT([no (upgrade libmongocrypt for KMS retries, keyExpirationMS and \$lookup)])])
+      AC_MSG_CHECKING([for libmongocrypt collection info from other databases (bulkWrite)])
+      AC_LINK_IFELSE([AC_LANG_PROGRAM([[#include <mongocrypt.h>]],
+        [[mongocrypt_setopt_use_need_mongo_collinfo_with_db_state(0); (void) mongocrypt_ctx_mongo_db(0);]])],
+        [AC_MSG_RESULT([yes]); SWM_EXTRA_CFLAGS="$SWM_EXTRA_CFLAGS -DSWM_HAVE_MONGOCRYPT_COLLINFO_DB=1"],
+        [AC_MSG_RESULT([no])])
+      CFLAGS="$SWM_SAVE_CFLAGS"
+      LIBS="$SWM_SAVE_LIBS"
     else
       AC_MSG_RESULT([no])
       if test "$PHP_ASYNC_MONGO_MONGOCRYPT" != "auto"; then

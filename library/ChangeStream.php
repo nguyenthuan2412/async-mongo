@@ -8,6 +8,8 @@ use AsyncMongo\BSON\Int64;
 use AsyncMongo\Driver\Command;
 use AsyncMongo\Driver\Cursor;
 use AsyncMongo\Driver\Exception\ConnectionException;
+use AsyncMongo\Driver\Exception\ConnectionTimeoutException;
+use AsyncMongo\Driver\Exception\ExecutionTimeoutException;
 use AsyncMongo\Driver\Exception\RuntimeException as DriverRuntimeException;
 use AsyncMongo\Driver\Exception\ServerException;
 use AsyncMongo\Driver\Manager;
@@ -43,6 +45,7 @@ class ChangeStream implements \Iterator
     private bool $firstBatchEmpty = false;
     private ?object $operationTime = null;
     private int $maxWireVersion = 0;
+    private bool $resumeNext = false;
 
     /** @internal use Collection::watch(), Database::watch() or Client::watch() */
     public function __construct(
@@ -83,12 +86,13 @@ class ChangeStream implements \Iterator
             if (isset($this->options[$k])) $cmd[$k] = $this->options[$k];
         }
         $execOptions = [];
-        foreach (['readConcern', 'readPreference', 'session'] as $k) {
+        foreach (['readConcern', 'readPreference', 'session', 'timeoutMS'] as $k) {
             if (isset($this->options[$k])) $execOptions[$k] = $this->options[$k];
         }
         if (isset($execOptions['readConcern']) && $execOptions['readConcern']->isDefault()) unset($execOptions['readConcern']);
         $server ??= Functions::selectServer($this->manager, $execOptions);
-        $command = new Command($cmd, ['maxAwaitTimeMS' => $this->options['maxAwaitTimeMS'] ?? 1000]);
+        // without maxAwaitTimeMS, the server waits up to a second for new events
+        $command = new Command($cmd, isset($this->options['maxAwaitTimeMS']) ? ['maxAwaitTimeMS' => $this->options['maxAwaitTimeMS']] : []);
         $this->cursor = $server->executeReadCommand($this->databaseName ?? 'admin', $command, $execOptions);
         $this->cursor->setTypeMap($this->typeMap);
         $this->serverAddress = $server->getHost() . ':' . $server->getPort();
@@ -153,11 +157,22 @@ class ChangeStream implements \Iterator
 
     private function withResume(callable $step): void
     {
+        if ($this->resumeNext) {
+            // the previous iteration ran out of timeoutMS: this one starts with the resume
+            $this->resumeNext = false;
+            try { $this->cursor?->kill(); } catch (\Throwable) {}
+            $this->createCursor();
+        }
         for ($attempt = 0; ; $attempt++) {
             try {
                 $step();
                 return;
             } catch (DriverRuntimeException $e) {
+                // CSOT: a timeout ends the iteration; the next one resumes the change stream
+                if (($this->options['timeoutMS'] ?? 0) > 0 && ($e instanceof ExecutionTimeoutException || $e instanceof ConnectionTimeoutException)) {
+                    $this->resumeNext = true;
+                    throw $e;
+                }
                 if ($attempt > 0 || !$this->isResumable($e)) throw $e;
                 try { $this->cursor?->kill(); } catch (\Throwable) {}
                 $this->createCursor();

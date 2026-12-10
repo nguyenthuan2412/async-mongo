@@ -44,6 +44,13 @@ Swoole\Coroutine\run(function () {
         Swoole\Coroutine::sleep(0.2);
         ok($coll->countDocuments(['unack' => 1]) === 1);
     });
+    t('w:0 command with no reply (findOneAndDelete, executeWriteCommand)', null, function () use ($coll) {
+        $coll->insertOne(['fam0' => 1]);
+        ok($coll->findOneAndDelete(['fam0' => 1], ['writeConcern' => new WriteConcern(0)]) === null);
+        $cur = $coll->getManager()->executeWriteCommand('swm_feat', new AsyncMongo\Driver\Command(
+            ['delete' => 'c', 'deletes' => [['q' => ['fam0' => 2], 'limit' => 1]]]), ['writeConcern' => new WriteConcern(0)]);
+        ok($cur->toArray() === []);
+    });
     t('timeoutMS (operation and client)', null, function () use ($coll, $RS) {
         $t = microtime(true);
         try { $coll->findOne(['$where' => 'sleep(2000) || true'], ['timeoutMS' => 300]); ok(false); } catch (ExecutionTimeoutException) {}

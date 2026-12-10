@@ -142,14 +142,14 @@ final class Functions
         $ef = $options['encryptedFields'] ?? self::encryptedFieldsFromMap($manager, $db, $coll);
         if ($ef === null && $manager->getEncryptedFieldsMap() !== null) {
             // auto encryption is configured: look the collection options up on the server
-            $info = (new Operation\ListCollections($db, ['filter' => ['name' => $coll]] + array_intersect_key($options, ['session' => 1])))->execute($server);
+            $info = (new Operation\ListCollections($db, ['filter' => ['name' => $coll]] + array_intersect_key($options, ['session' => 1, 'timeoutMS' => 1])))->execute($server);
             foreach ($info as $ci) {
                 $ef = $ci->getOptions()['encryptedFields'] ?? null;
             }
         }
         unset($options['encryptedFields']);
         if ($ef !== null) {
-            $aux = array_intersect_key($options, ['session' => 1, 'writeConcern' => 1]);
+            $aux = array_intersect_key($options, ['session' => 1, 'writeConcern' => 1, 'timeoutMS' => 1]);
             foreach (self::encryptedStateCollections($coll, self::documentToArray($ef)) as $state) {
                 (new Operation\DropCollection($db, $state, $aux))->execute($server);
             }

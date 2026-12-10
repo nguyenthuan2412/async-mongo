@@ -147,6 +147,8 @@ struct _swm_server {
     zend_bool removed;
     srv_type type;
     int64_t rtt;          /* microseconds, EWMA */
+    int64_t rtt_samples[10]; /* the last round trip times (CSOT minimum RTT) */
+    int rtt_n;               /* samples taken (only the last 10 are kept) */
     int64_t last_update;
     zend_string *set_name;
     zend_string *error;
@@ -1237,6 +1239,8 @@ static void io_error(swm_conn *conn, const char *what, swm_error *err)
 static void conn_set_timeout(swm_conn *conn, int64_t us)
 {
     struct timeval tv;
+    /* at least 1 ms: the coroutine runtimes keep timeouts in milliseconds, a smaller one could become "no timeout" */
+    if (us > 0 && us < 1000) us = 1000;
     if (us > 0) { tv.tv_sec = (time_t) (us / 1000000); tv.tv_usec = (suseconds_t) (us % 1000000); }
     else { tv.tv_sec = -1; tv.tv_usec = 0; }
     php_stream_set_option(conn->stream, PHP_STREAM_OPTION_READ_TIMEOUT, 0, &tv);
@@ -2728,8 +2732,9 @@ static swm_conn *conn_open(swm_client *c, swm_server *s, zend_bool do_auth, zval
     conn->persist_id = persist_id;
     conn->rt_kind = kind;
     conn->nonblock = polling_connect; /* the actual socket mode; swm_io_prepare() switches it for the runtime in use */
-    /* SDAM: monitoring connections (no authentication) use connectTimeoutMS as their socket timeout */
-    conn_set_timeout(conn, do_auth ? c->socket_timeout : c->connect_timeout);
+    /* SDAM: monitoring connections (no authentication) use connectTimeoutMS as their socket timeout. The handshake of
+     * the others gets at least connectTimeoutMS too (a tiny socketTimeoutMS is for commands), see the end. */
+    conn_set_timeout(conn, !do_auth || (c->socket_timeout > 0 && c->socket_timeout < c->connect_timeout) ? c->connect_timeout : c->socket_timeout);
     conn->server = s;
     server_addref(s);
     conn->generation = s->generation;
@@ -2813,6 +2818,7 @@ static swm_conn *conn_open(swm_client *c, swm_server *s, zend_bool do_auth, zval
     }
     if (hello_out) ZVAL_COPY_VALUE(hello_out, &reply); else zval_ptr_dtor(&reply);
     if (slot) slot->conn = NULL;
+    if (do_auth) conn_set_timeout(conn, c->socket_timeout);
     return conn;
 fail_hello:
     zval_ptr_dtor(&cmd);
@@ -3053,6 +3059,16 @@ static void collect_hosts(zval *reply, const char *key, zval *out)
     } ZEND_HASH_FOREACH_END();
 }
 
+/* CSOT: the minimum of the last 10 round trip times, 0 until there are 2 of them */
+static int64_t server_min_rtt(swm_server *s)
+{
+    int64_t m = 0;
+    int n = s->rtt_n < 10 ? s->rtt_n : 10;
+    if (n < 2) return 0;
+    for (int i = 0; i < n; i++) if (!i || s->rtt_samples[i] < m) m = s->rtt_samples[i];
+    return m;
+}
+
 static void server_update(swm_client *c, swm_server *s, zval *reply, int64_t rtt)
 {
     zval *v;
@@ -3080,6 +3096,7 @@ static void server_update(swm_client *c, swm_server *s, zval *reply, int64_t rtt
     if (s->set_name) { zend_string_release(s->set_name); s->set_name = NULL; }
     if ((v = hfind(reply, "setName")) && Z_TYPE_P(v) == IS_STRING) s->set_name = zend_string_copy(Z_STR_P(v));
     s->rtt = s->rtt == 0 ? rtt : (rtt + 4 * s->rtt) / 5;
+    s->rtt_samples[s->rtt_n++ % 10] = rtt;
     s->max_wire = zv_long(hfind(reply, "maxWireVersion"), 0);
     s->max_bson = zv_long(hfind(reply, "maxBsonObjectSize"), 16 * 1024 * 1024);
     s->max_msg = zv_long(hfind(reply, "maxMessageSizeBytes"), SWM_MAX_MESSAGE);
@@ -4549,6 +4566,11 @@ zend_bool swm_client_load_balanced(swm_client *c)
     return c->load_balanced;
 }
 
+int64_t swm_client_timeout_us(swm_client *c)
+{
+    return c->timeout;
+}
+
 /* ============================================================ sessions */
 void swm_session_pool_acquire(swm_client *c, swm_server_session *out)
 {
@@ -5218,7 +5240,25 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
     int64_t txn_number = 0;
     readpref rp = {0};
     zend_string *cmd_name = NULL;
-    int64_t timeout = o->timeout_us > 0 ? o->timeout_us : c->timeout, deadline = timeout ? swm_now_us() + timeout : 0;
+    /* timeoutMS: the operation's, else the session's defaultTimeoutMS, else the client's */
+    int64_t op_timeout = o->timeout_us ? o->timeout_us : sess ? sess->default_timeout_us : 0;
+    int64_t timeout = op_timeout > 0 ? op_timeout : op_timeout < 0 ? 0 : c->timeout, deadline = timeout ? swm_now_us() + timeout : 0;
+    if (o->deadline_us) {
+        /* one operation made of several commands (a bulk write's batches): they share its deadline */
+        deadline = o->deadline_us;
+        if (swm_now_us() >= deadline) {
+            swm_error_set(err, SWM_ERR_SERVER, 50, "Operation exceeded the timeoutMS limit");
+            return FAILURE;
+        }
+    }
+    if (sess && sess->wt_deadline) {
+        /* inside withTransaction() under timeoutMS: its deadline applies, an operation cannot set its own */
+        if (o->timeout_us) {
+            swm_error_set(err, SWM_ERR_ARG, 0, "Cannot override timeoutMS inside withTransaction()");
+            return FAILURE;
+        }
+        deadline = sess->wt_deadline;
+    }
     zend_bool unack = 0, cmd_w0 = 0;
     zend_bool overload_seen = 0;
     zend_bool non_overload_failed = 0;   /* a failed attempt was not an overload error: a retried commit uses w:majority */   /* client backpressure: an overload error caps every retry policy */
@@ -5420,9 +5460,19 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
             if (c->api_strict >= 0) add_assoc_bool(&final, "apiStrict", c->api_strict);
             if (c->api_deprecation >= 0) add_assoc_bool(&final, "apiDeprecationErrors", c->api_deprecation);
         }
-        if (deadline && !zend_string_equals_literal(cmd_name, "getMore") && !hfind(&final, "maxTimeMS")) {
-            int64_t rem = deadline - swm_now_us() - s->rtt;
-            if (rem > 1000) add_assoc_long(&final, "maxTimeMS", (zend_long) (rem / 1000));
+        if (deadline) {
+            /* CSOT: timeoutMS replaces the deprecated wtimeout and maxTimeMS options */
+            zval *wcz = hfind(&final, "writeConcern");
+            if (wcz && Z_TYPE_P(wcz) == IS_ARRAY && hfind(wcz, "wtimeout")) {
+                SEPARATE_ARRAY(wcz);
+                zend_hash_str_del(Z_ARRVAL_P(wcz), ZEND_STRL("wtimeout"));
+                if (!zend_hash_num_elements(Z_ARRVAL_P(wcz))) zend_hash_str_del(Z_ARRVAL(final), ZEND_STRL("writeConcern"));
+            }
+            if (!zend_string_equals_literal(cmd_name, "getMore") && !o->no_max_time) {
+                int64_t rem = deadline - swm_now_us() - server_min_rtt(s);
+                zend_hash_str_del(Z_ARRVAL(final), ZEND_STRL("maxTimeMS"));
+                if (rem > 1000) add_assoc_long(&final, "maxTimeMS", (zend_long) (rem / 1000));
+            }
         }
         if (sess && in_txn && !o->txn_control && sess->state == SWM_TXN_STARTING) {
             txn_started_now = 1;
@@ -5436,9 +5486,23 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
         sensitive = sensitive_command(cmd_name, &final);
         {
             swm_conn *use = (swm_conn *) o->use_conn;
+            if (use && use->broken && zend_string_equals_literal(cmd_name, "killCursors")) {
+                /* the cursor's pinned connection broke (e.g. timeoutMS expired during a getMore, a reply may still be
+                 * on its way): the server still has the cursor, kill it over a fresh connection */
+                swm_conn_unpin(c, use, 1);
+                o->use_conn = NULL;
+                o->pinned_dead = 1;
+                use = NULL;
+            }
             if (!use && sess && sess->pinned_conn && (in_txn || o->txn_control)) use = (swm_conn *) sess->pinned_conn;
             conn = use ? use : pool_checkout(c, s, deadline, err);
             pinned_use = use != NULL;
+        }
+        if (conn && !pinned_use && deadline && deadline - swm_now_us() < server_min_rtt(s)) {
+            /* CSOT: the reply cannot arrive in time, the command is not sent */
+            pool_checkin(c, s, conn);
+            conn = NULL;
+            swm_error_set(err, SWM_ERR_SERVER, 50, "Operation exceeded the timeoutMS limit: the remaining time is below the server's round trip time");
         }
         if (!conn) {
             rc = FAILURE;
@@ -5658,6 +5722,8 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
                 && (o->retryable || o->txn_control || (c->retry_reads && c->retry_writes));
             if (overload) overload_seen = 1; else non_overload_failed = 1;
             allowed = overload_seen ? (int) c->max_adaptive_retries : 1;
+            /* CSOT: with timeoutMS set, retryable errors are retried until it expires (timeoutMS: 0, without end) */
+            if (!overload_seen && normal && (deadline || op_timeout < 0)) allowed = INT_MAX;
             if (!(normal || overload_retry) || attempts + 1 > allowed) { server_release(s); goto fail; }
             if (deadline && swm_now_us() >= deadline) { server_release(s); goto fail; }
             if (overload) {

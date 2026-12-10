@@ -84,6 +84,7 @@ jobs:
           -e MONGODB_MULTI_MONGOS_LB_URI='${{ matrix.lb_multi }}'
           -e SWM_UNIFIED_RUNTIME=${{ matrix.runtime }}
           -e SWM_VENDOR=${{ matrix.vendor }}
+          -e CRYPT_SHARED_LIB_PATH=/opt/crypt/mongo_crypt_v1.so
           -e PHP_ARGS='-d async_mongo.runtime=auto'
           tests sh tools/run-unified.sh
       - name: Tear down
