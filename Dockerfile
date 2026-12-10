@@ -7,6 +7,8 @@ FROM php:${PHP_VERSION}-cli
 ARG ASYNC_RUNTIME=swoole
 ARG SWOOLE_VERSION=5.1.7
 ARG OPENSWOOLE_VERSION=26.11.1
+# the current OpenSwoole needs PHP 8.3: PHP 8.1 and 8.2 get the last 22.x
+ARG OPENSWOOLE_LEGACY_VERSION=22.1.2
 ARG SWOW_VERSION=2.2.0
 # "asan": build async-mongo with AddressSanitizer + UndefinedBehaviorSanitizer (tests run through docker/php-sanitize)
 ARG SANITIZE=
@@ -21,7 +23,8 @@ RUN apt-get update \
  && docker-php-ext-enable zstd \
  && case "$ASYNC_RUNTIME" in \
       swoole) pecl install -D 'enable-openssl="yes"' swoole-${SWOOLE_VERSION} && docker-php-ext-enable swoole ;; \
-      openswoole) pecl install -D 'enable-openssl="yes"' openswoole-${OPENSWOOLE_VERSION} && docker-php-ext-enable openswoole ;; \
+      openswoole) v=${OPENSWOOLE_VERSION}; php -r 'exit(PHP_VERSION_ID < 80300 ? 0 : 1);' && v=${OPENSWOOLE_LEGACY_VERSION}; \
+            pecl install -D 'enable-openssl="yes"' openswoole-$v && docker-php-ext-enable openswoole ;; \
       swow) curl -fsSL https://github.com/swow/swow/archive/refs/tags/v${SWOW_VERSION}.tar.gz | tar xz -C /tmp \
             && cd /tmp/swow-${SWOW_VERSION}/ext && phpize && ./configure && make -j"$(nproc)" && make install \
             && docker-php-ext-enable swow && cd / && rm -rf /tmp/swow-* ;; \
