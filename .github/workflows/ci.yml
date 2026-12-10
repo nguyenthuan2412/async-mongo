@@ -20,6 +20,7 @@ jobs:
           - { php: '8.3', swoole: '6.2.7', mongo: '8' }
           - { php: '8.4', swoole: '6.2.7', mongo: '8' }
           - { php: '8.5', swoole: '6.2.7', mongo: '8' }
+          - { php: '8.5', swoole: '6.2.7', mongo: '9' }
           # every suite (including the BSON fuzzer) with AddressSanitizer + UndefinedBehaviorSanitizer
           - { php: '8.3', swoole: '5.1.7', mongo: '7', sanitize: asan }
           # the other coroutine runtimes (every job also runs AMPHP, ReactPHP and blocking mode)

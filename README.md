@@ -765,7 +765,7 @@ ASYNC_RUNTIME=swow docker compose up --build --exit-code-from tests --abort-on-c
 SANITIZE=asan docker compose up --build --exit-code-from tests --abort-on-container-exit tests
 ```
 
-GitHub Actions runs every suite for each push on Linux x86_64 and arm64, across PHP 8.1–8.5, Swoole 5.1 and 6.2, OpenSwoole 22 and 26, Swow 2 and MongoDB 6, 7 and 8, plus one run under ASan/UBSan; every job also runs the runtime and soak suites under AMPHP, ReactPHP and blocking mode. The unified spec tests also run against a MongoDB 4.4, 5.0, 6.0, 7.0 and 9.0 replica set. A separate workflow soaks every runtime for an hour.
+GitHub Actions runs every suite for each push on Linux x86_64 and arm64, across PHP 8.1–8.5, Swoole 5.1 and 6.2, OpenSwoole 22 and 26, Swow 2 and MongoDB 6, 7, 8 and 9, plus one run under ASan/UBSan; every job also runs the runtime and soak suites under AMPHP, ReactPHP and blocking mode. The unified spec tests also run against a MongoDB 4.4, 5.0, 6.0, 7.0 and 9.0 replica set. A separate workflow soaks every runtime for an hour.
 
 ## Limitations
 
