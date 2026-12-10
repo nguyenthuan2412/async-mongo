@@ -422,6 +422,11 @@ zend_string *swm_quiet_end(swm_quiet *q);
 void swm_add_assoc_us_as_ms(zval *arr, const char *key, int64_t us);
 zend_bool swm_in_coroutine(void);
 int swm_call_function(const char *name, zval *retval, uint32_t argc, zval *argv);
+typedef struct { zend_object *ex; const zend_op *op; } swm_exc_park_t;
+void swm_exc_park(swm_exc_park_t *st);
+void swm_exc_unpark(swm_exc_park_t *st);
+void swm_exc_done(swm_exc_park_t *st);
+zend_bool swm_exc_is_unwind(void);
 /* FPU helpers (implemented in swm_util.c, the only file allowed to use FP registers) */
 int64_t swm_dval_to_int64(zval *v);
 uint64_t swm_strtod_bits(const char *s, int *ok);

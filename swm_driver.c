@@ -3070,9 +3070,13 @@ static int session_abort(swm_session_obj *s, swm_error *err)
             break;
     }
     swm_error_init(&ignored);
-    session_finish(s, "abortTransaction", 0, &ignored);
+    {
+        swm_exc_park_t st; /* may run while an exception propagates (session freed during unwinding): keep it */
+        swm_exc_park(&st);
+        session_finish(s, "abortTransaction", 0, &ignored);
+        swm_exc_done(&st);
+    }
     swm_error_clear(&ignored);
-    if (EG(exception)) zend_clear_exception();
     s->state = SWM_TXN_ABORTED;
     if (s->pinned) { zend_string_release(s->pinned); s->pinned = NULL; }
     return SUCCESS;
@@ -3198,10 +3202,12 @@ PHP_METHOD(AsyncMongo_Driver_Session, endSession)
     if (s->ended || !s->client) return;
     if (s->state == SWM_TXN_STARTING || s->state == SWM_TXN_IN_PROGRESS) {
         swm_error err;
+        swm_exc_park_t st; /* freed during unwinding: keep the exception that is propagating */
         swm_error_init(&err);
+        swm_exc_park(&st);
         session_abort(s, &err);
+        swm_exc_done(&st);
         swm_error_clear(&err);
-        if (EG(exception)) zend_clear_exception();
     }
     if (s->pinned_conn) { swm_conn_unpin(s->client, s->pinned_conn, 0); s->pinned_conn = NULL; }
     swm_session_pool_release(s->client, &s->ss);

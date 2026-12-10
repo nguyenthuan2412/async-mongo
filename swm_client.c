@@ -287,8 +287,12 @@ static void check_hooks(swm_client *c, zend_bool is_unix)
     }
     if (!flag || Z_TYPE_P(flag) != IS_LONG) return;
     need = Z_LVAL_P(flag);
-    zend_call_method(NULL, ce, NULL, ZEND_STRL("gethookflags"), &r, 0, NULL, NULL);
-    if (EG(exception)) zend_clear_exception();
+    {
+        swm_exc_park_t st;
+        swm_exc_park(&st);
+        zend_call_method(NULL, ce, NULL, ZEND_STRL("gethookflags"), &r, 0, NULL, NULL);
+        swm_exc_done(&st);
+    }
     if (Z_TYPE(r) == IS_LONG && !(Z_LVAL(r) & need)) {
         warned = 1;
         php_error_docref(NULL, E_WARNING,
@@ -675,7 +679,6 @@ static int resolve_srv(swm_client *c, zend_string *host, swm_error *err)
     if (swm_call_function("dns_get_record", &ret, 2, args) == FAILURE || Z_TYPE(ret) != IS_ARRAY) {
         zval_ptr_dtor(&args[0]);
         zval_ptr_dtor(&ret);
-        if (EG(exception)) zend_clear_exception();
         swm_error_set(err, SWM_ERR_NETWORK, 0, "Failed to look up SRV record for \"%s\"", ZSTR_VAL(host));
         return FAILURE;
     }
@@ -734,7 +737,6 @@ static int resolve_srv(swm_client *c, zend_string *host, swm_error *err)
             }
         } ZEND_HASH_FOREACH_END();
     }
-    if (EG(exception)) zend_clear_exception();
     zval_ptr_dtor(&args[0]);
     zval_ptr_dtor(&ret);
     if (!opt(c, "tls") && !opt(c, "ssl")) {
@@ -1354,7 +1356,6 @@ static int conn_command(swm_client *c, swm_conn *conn, const char *db, zval *cmd
                 cz = Z_STR(r);
             } else {
                 zval_ptr_dtor(&r);
-                if (EG(exception)) zend_clear_exception();
             }
             zval_ptr_dtor(&a);
         }
@@ -1446,7 +1447,6 @@ static int conn_command(swm_client *c, swm_conn *conn, const char *db, zval *cmd
             }
             zval_ptr_dtor(&r);
             zval_ptr_dtor(&a);
-            if (EG(exception)) zend_clear_exception();
             if (!ok) { zend_string_release(u); goto proto; }
         } else {
             zend_string_release(u);
@@ -1830,7 +1830,7 @@ static zend_string *saslprep(zend_string *in, swm_error *err)
         ZVAL_STR_COPY(&a[0], mapped);
         ZVAL_LONG(&a[1], form && Z_TYPE_P(form) == IS_LONG ? Z_LVAL_P(form) : 5);
         if (swm_call_function("normalizer_normalize", &r, 2, a) == SUCCESS && Z_TYPE(r) == IS_STRING) norm = Z_STR(r);
-        else { zval_ptr_dtor(&r); if (EG(exception)) zend_clear_exception(); }
+        else zval_ptr_dtor(&r);
         zval_ptr_dtor(&a[0]);
     }
     if (norm) { zend_string_release(mapped); mapped = norm; }
@@ -1878,7 +1878,6 @@ static zend_string *http_request(const char *method, const char *url, const char
         }
         EG(error_reporting) = saved;
     }
-    if (EG(exception)) zend_clear_exception();
     zval_ptr_dtor(&r);
     zval_ptr_dtor(&args[0]);
     zval_ptr_dtor(&ctx);
@@ -1890,7 +1889,6 @@ static zend_string *http_request(const char *method, const char *url, const char
 static int json_decode_assoc(zend_string *s, zval *out)
 {
     if (php_json_decode_ex(out, ZSTR_VAL(s), ZSTR_LEN(s), PHP_JSON_OBJECT_AS_ARRAY, 64) == FAILURE || Z_TYPE_P(out) != IS_ARRAY) {
-        if (EG(exception)) zend_clear_exception();
         zval_ptr_dtor(out);
         ZVAL_UNDEF(out);
         return FAILURE;
@@ -1909,7 +1907,6 @@ static zend_string *read_file(const char *path)
         if (swm_call_function("file_get_contents", &r, 1, &a) == SUCCESS && Z_TYPE(r) == IS_STRING) res = zend_string_copy(Z_STR(r));
         EG(error_reporting) = saved;
     }
-    if (EG(exception)) zend_clear_exception();
     zval_ptr_dtor(&r);
     zval_ptr_dtor(&a);
     if (res) {
@@ -2845,16 +2842,25 @@ static zend_bool has_sdam(swm_client *c)
     return found;
 }
 
+/* Calls a monitoring subscriber. What it throws is discarded; an exception already propagating (a client freed
+ * during unwinding publishes its closing events) is kept. */
+static void swm_call_subscriber(zval *sub, const char *method, zval *event)
+{
+    zval ret;
+    swm_exc_park_t st;
+    swm_exc_park(&st);
+    zend_call_method(Z_OBJ_P(sub), Z_OBJCE_P(sub), NULL, method, strlen(method), &ret, 1, event, NULL);
+    zval_ptr_dtor(&ret);
+    swm_exc_done(&st);
+}
+
 static void notify_sdam(swm_client *c, const char *method, zval *event)
 {
     zval *sub, subs;
     collect_subscribers(c, &subs);
     ZEND_HASH_FOREACH_VAL(Z_ARRVAL(subs), sub) {
-        zval ret;
         if (Z_TYPE_P(sub) != IS_OBJECT || !instanceof_function(Z_OBJCE_P(sub), swm_ce_SDAMSubscriber)) continue;
-        zend_call_method(Z_OBJ_P(sub), Z_OBJCE_P(sub), NULL, method, strlen(method), &ret, 1, event, NULL);
-        zval_ptr_dtor(&ret);
-        if (EG(exception)) zend_clear_exception();
+        swm_call_subscriber(sub, method, event); /* subscribers must not break the operation */
     } ZEND_HASH_FOREACH_END();
     zval_ptr_dtor(&subs);
 }
@@ -3626,11 +3632,8 @@ static void cmap_emit_full(swm_client *c, swm_server *s, int kind, zend_long con
     zval_ptr_dtor(&options);
     collect_subscribers(c, &subs);
     ZEND_HASH_FOREACH_VAL(Z_ARRVAL(subs), sub) {
-        zval ret;
         if (Z_TYPE_P(sub) != IS_OBJECT || !instanceof_function(Z_OBJCE_P(sub), swm_ce_ConnectionPoolSubscriber)) continue;
-        zend_call_method(Z_OBJ_P(sub), Z_OBJCE_P(sub), NULL, method, strlen(method), &ret, 1, &ev, NULL);
-        zval_ptr_dtor(&ret);
-        if (EG(exception)) zend_clear_exception();
+        swm_call_subscriber(sub, method, &ev); /* subscribers must not break the operation */
     } ZEND_HASH_FOREACH_END();
     zval_ptr_dtor(&subs);
     zval_ptr_dtor(&ev);
@@ -4227,11 +4230,14 @@ void swm_client_persist_free(void)
 static zend_bool serialize_into(smart_str *buf, zval *v)
 {
     php_serialize_data_t vh;
+    swm_exc_park_t exc;
     if (!v) { smart_str_appends(buf, "N;"); return 1; }
+    swm_exc_park(&exc);
     PHP_VAR_SERIALIZE_INIT(vh);
     php_var_serialize(buf, v, &vh);
     PHP_VAR_SERIALIZE_DESTROY(vh);
-    if (EG(exception)) { zend_clear_exception(); return 0; } /* closures and such: no persistence */
+    if (EG(exception)) { zend_clear_exception(); swm_exc_unpark(&exc); return 0; } /* closures and such: no persistence */
+    swm_exc_unpark(&exc);
     return 1;
 }
 
@@ -4954,11 +4960,8 @@ static void notify(swm_client *c, const char *method, zval *event)
     zval subs;
     collect_subscribers(c, &subs);
     ZEND_HASH_FOREACH_VAL(Z_ARRVAL(subs), sub) {
-        zval ret;
         if (Z_TYPE_P(sub) != IS_OBJECT || !instanceof_function(Z_OBJCE_P(sub), swm_ce_CommandSubscriber)) continue;
-        zend_call_method(Z_OBJ_P(sub), Z_OBJCE_P(sub), NULL, method, strlen(method), &ret, 1, event, NULL);
-        zval_ptr_dtor(&ret);
-        if (EG(exception)) zend_clear_exception(); /* subscribers must not break the operation */
+        swm_call_subscriber(sub, method, event); /* subscribers must not break the operation */
     } ZEND_HASH_FOREACH_END();
     zval_ptr_dtor(&subs);
 }

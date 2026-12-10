@@ -130,6 +130,52 @@ check('Swoole: a client used before Coroutine\run() runs concurrently inside it'
     same($col->countDocuments() >= 0, true, 'client usable again after run()');
 });
 
+check('an exception propagating while a client or session is freed reaches its catch block', function () use ($uri, $cmd) {
+    // Run in a child: before the fix, the exception was cleared by the subscriber calls made while the client closed,
+    // and the script then stopped silently with exit code 0.
+    $code = <<<'PHP'
+use AsyncMongo\Driver\Monitoring as M;
+class Sub implements M\CommandSubscriber, M\SDAMSubscriber, M\ConnectionPoolSubscriber {
+    public function __call($n, $a) {}
+    public function commandStarted(M\CommandStartedEvent $e): void {} public function commandSucceeded(M\CommandSucceededEvent $e): void {}
+    public function commandFailed(M\CommandFailedEvent $e): void {}
+    public function serverChanged($e): void {} public function serverClosed($e): void { throw new LogicException('subscriber'); }
+    public function serverOpening($e): void {} public function serverHeartbeatFailed($e): void {} public function serverHeartbeatStarted($e): void {}
+    public function serverHeartbeatSucceeded($e): void {} public function topologyChanged($e): void {} public function topologyClosed($e): void {}
+    public function topologyOpening($e): void {}
+    public function connectionPoolCreated($e): void {} public function connectionPoolReady($e): void {} public function connectionPoolCleared($e): void {}
+    public function connectionPoolClosed($e): void {} public function connectionCreated($e): void {} public function connectionReady($e): void {}
+    public function connectionClosed($e): void {} public function connectionCheckOutStarted($e): void {} public function connectionCheckOutFailed($e): void {}
+    public function connectionCheckedOut($e): void {} public function connectionCheckedIn($e): void {}
+}
+M\addSubscriber(new Sub);
+$uri = getenv('SWM_RS_URI');
+function client_freed(string $uri) {
+    $m = new AsyncMongo\Driver\Manager($uri);
+    $m->executeCommand('admin', new AsyncMongo\Driver\Command(['ping' => 1]));
+    throw new RuntimeException('client');
+}
+function session_freed(string $uri) {
+    $m = new AsyncMongo\Driver\Manager($uri);
+    $s = $m->startSession();
+    $s->startTransaction();
+    $bw = new AsyncMongo\Driver\BulkWrite(); $bw->insert(['x' => 1]);
+    $m->executeBulkWrite('swm_lifecycle.unwind', $bw, ['session' => $s]);
+    throw new RuntimeException('session');
+}
+foreach (['client_freed', 'session_freed'] as $f) {
+    try { $f($uri); echo "$f: not thrown\n"; } catch (RuntimeException $e) { echo "$f: caught ", $e->getMessage(), "\n"; }
+}
+echo "end\n";
+PHP;
+    $child = $cmd;
+    array_splice($child, array_search('-S', $child, true), 4, ['-r', $code]);
+    $p = proc_open($child, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pp, null, ['SWM_RS_URI' => $uri] + getenv());
+    $out = stream_get_contents($pp[1]) . stream_get_contents($pp[2]);
+    proc_close($p);
+    same(trim($out), "client_freed: caught client\nsession_freed: caught session\nend", 'child output');
+});
+
 proc_terminate($proc);
 proc_close($proc);
 $log = (string) @file_get_contents("$dir/server.log");

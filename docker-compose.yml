@@ -1,8 +1,13 @@
 # Full test environment: docker compose up --build --exit-code-from tests
+# Every 2s while a container starts, then hourly once it is healthy (start_interval: Docker 25+). Each mongosh run
+# sends commands to the server, an aggregate among them: a check during the tests would use up the fail points the
+# tests set (failCommand without appName applies to every client) and make them flaky.
 x-primary-check: &primary
-  interval: 2s
+  interval: 1h
+  start_period: 5m
+  start_interval: 2s
   timeout: 10s
-  retries: 60
+  retries: 3
 
 services:
   mongo-rs:

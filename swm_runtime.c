@@ -53,31 +53,10 @@ int swm_rt_parse(const char *name, size_t len)
 /* Calls into PHP fail while an exception is pending (a destructor running during unwinding, e.g. a session that
  * aborts its transaction). Park the exception around runtime calls so waits and sleeps still work, then put it back
  * (chained under any exception the call threw). */
-typedef struct { zend_object *ex; const zend_op *op; } exc_park_t;
-
-static void exc_park(exc_park_t *st)
-{
-    st->ex = EG(exception);
-    st->op = EG(opline_before_exception);
-    EG(exception) = NULL;
-}
-
-static void exc_unpark(exc_park_t *st)
-{
-    if (!st->ex) return;
-    if (EG(exception)) {
-        zend_exception_set_previous(EG(exception), st->ex);
-    } else {
-        EG(exception) = st->ex;
-        EG(opline_before_exception) = st->op;
-    }
-}
-
-/* the fiber is being destroyed (or exit()): never swallow this, the caller must stop */
-static zend_bool exc_is_unwind(void)
-{
-    return EG(exception) && (zend_is_unwind_exit(EG(exception)) || zend_is_graceful_exit(EG(exception)));
-}
+typedef swm_exc_park_t exc_park_t;
+#define exc_park swm_exc_park
+#define exc_unpark swm_exc_unpark
+#define exc_is_unwind swm_exc_is_unwind
 
 static zend_class_entry *find_class(const char *lc_name, size_t len)
 {

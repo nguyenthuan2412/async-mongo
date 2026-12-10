@@ -65,6 +65,12 @@ total time spent retrying is still what you want.
 - **Crash on the second request of a PHP-FPM / Apache / `php -S` process.** The list of live clients was allocated in
   request memory but kept across requests. 1.0.0 is affected under every SAPI that serves more than one request per
   process; upgrading is recommended.
+- **With a monitoring subscriber, an exception could vanish and the script stop silently with exit code 0.** When a
+  client was freed while an exception was propagating (for example a local `Manager` going out of scope in a function
+  that throws), the driver published the closing events to the subscribers, then cleared "the subscriber's" exception,
+  which was the application's. Neither the `catch` block nor anything after it ran. Affects every subscriber, global or
+  registered on the client. The pending exception is now set aside around every call the driver makes into PHP and
+  restored afterwards.
 - **Leaked connections when a subscriber references its Manager.** A subscriber that holds the Manager it is registered
   on (for example a service that registers itself) forms a reference cycle. The cycle collector could not see the
   Manager's subscribers, so such clients and their sockets stayed open until the end of the process. A long-running
@@ -102,6 +108,9 @@ total time spent retrying is still what you want.
   has no connection pool: CMAP and SDAM events, `waitForEvent`, `assertEventCount`, `assertNumberConnectionsCheckedOut`,
   threads, topology operations. This enables the server-discovery-and-monitoring and client-backpressure test
   directories and the pool, handshake-retry and backpressure tests the runner used to skip.
+- The Docker health checks of the test servers stop once the servers are up. Each check ran `mongosh`, whose commands
+  (an `aggregate` among them) used up the fail points of the tests running at that moment: the cause of the rare
+  failures of fail point tests in CI.
 
 ## 1.0.0
 

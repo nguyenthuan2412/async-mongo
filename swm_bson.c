@@ -1894,14 +1894,17 @@ void swm_array_to_object_doc(zval *arr, zval *out)
 {
     smart_str s = {0};
     swm_error err;
+    swm_exc_park_t st; /* also used while building events during unwinding: keep a propagating exception */
     swm_error_init(&err);
+    swm_exc_park(&st);
     if (swm_bson_encode(&s, arr, &err) == SUCCESS && swm_bson_decode_tm(ZSTR_VAL(s.s), ZSTR_LEN(s.s), NULL, out, &err) == SUCCESS) {
         smart_str_free(&s);
+        swm_exc_done(&st);
         return;
     }
     smart_str_free(&s);
     swm_error_clear(&err);
-    if (EG(exception)) zend_clear_exception();
+    swm_exc_done(&st);
     ZVAL_COPY(out, arr);
 }
 
