@@ -7,8 +7,8 @@ on:
 
 jobs:
   test:
-    name: PHP ${{ matrix.php }} · ${{ matrix.runtime || format('Swoole {0}', matrix.swoole) }} · MongoDB ${{ matrix.mongo }}${{ matrix.sanitize && ' · ASan/UBSan' || '' }}
-    runs-on: ubuntu-latest
+    name: PHP ${{ matrix.php }} · ${{ matrix.runtime || format('Swoole {0}', matrix.swoole) }} · MongoDB ${{ matrix.mongo }}${{ matrix.sanitize && ' · ASan/UBSan' || '' }}${{ matrix.os && ' · arm64' || '' }}
+    runs-on: ${{ matrix.os || 'ubuntu-latest' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -23,8 +23,16 @@ jobs:
           # every suite (including the BSON fuzzer) with AddressSanitizer + UndefinedBehaviorSanitizer
           - { php: '8.3', swoole: '5.1.7', mongo: '7', sanitize: asan }
           # the other coroutine runtimes (every job also runs AMPHP, ReactPHP and blocking mode)
+          - { php: '8.2', swoole: '', mongo: '7', runtime: openswoole }
           - { php: '8.3', swoole: '', mongo: '8', runtime: openswoole }
+          - { php: '8.4', swoole: '', mongo: '8', runtime: openswoole }
+          - { php: '8.1', swoole: '', mongo: '6', runtime: swow }
+          - { php: '8.3', swoole: '', mongo: '7', runtime: swow }
           - { php: '8.4', swoole: '', mongo: '8', runtime: swow }
+          - { php: '8.5', swoole: '', mongo: '8', runtime: swow }
+          # Linux arm64 (the macOS arm64 build is tested by hand)
+          - { php: '8.4', swoole: '6.2.7', mongo: '8', os: ubuntu-24.04-arm }
+          - { php: '8.4', swoole: '', mongo: '8', runtime: swow, os: ubuntu-24.04-arm }
     env:
       PHP_VERSION: ${{ matrix.php }}
       SWOOLE_VERSION: ${{ matrix.swoole || '5.1.7' }}

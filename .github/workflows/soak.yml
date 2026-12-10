@@ -1,0 +1,45 @@
+name: Soak
+
+# testsuite/soak.php for an hour under every runtime: 32 tasks of mixed operations, then no growth of memory, open
+# sockets or server cursors. Every push runs it for 15 s (ci.yml); this long run is started by hand and weekly.
+on:
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Duration of each run, in seconds
+        default: '3600'
+  schedule:
+    - cron: '0 3 * * 1'
+
+jobs:
+  soak:
+    name: Soak ${{ inputs.seconds || '3600' }} s · ${{ matrix.runtime }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runtime: swoole, image: swoole, php: '8.3' }
+          - { runtime: openswoole, image: openswoole, php: '8.3' }
+          - { runtime: swow, image: swow, php: '8.4' }
+          - { runtime: amp, image: swoole, php: '8.3', vendor: /opt/amp/vendor/autoload.php }
+          - { runtime: react, image: swoole, php: '8.3', vendor: /opt/react/vendor/autoload.php }
+          - { runtime: blocking, image: swoole, php: '8.3' }
+    env:
+      PHP_VERSION: ${{ matrix.php }}
+      SWOOLE_VERSION: '6.2.7'
+      ASYNC_RUNTIME: ${{ matrix.image }}
+      MONGO_IMAGE: mongo:8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start MongoDB 8
+        run: docker compose up -d --wait mongo-rs mongocryptd
+      - name: Soak
+        run: >
+          docker compose run --rm --no-deps
+          -e SWM_VENDOR=${{ matrix.vendor }}
+          tests php testsuite/soak.php ${{ matrix.runtime }} ${{ inputs.seconds || '3600' }}
+      - name: Tear down
+        if: always()
+        run: docker compose down -v

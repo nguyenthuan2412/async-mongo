@@ -152,6 +152,15 @@ $rt->main(function () use ($rt, $uri, $seconds, $tasks, $maxPool, $name) {
     if ($timeouts === 0 && $seconds >= 10) $fail[] = 'no operation hit its timeoutMS';
     // a little slack for the allocator and PHP's own caches; a leak per operation grows far beyond it
     if ($memGrowth > 2 * 1048576) $fail[] = sprintf('memory grew by %.1f MB after the warm-up', $memGrowth / 1048576);
+    // long runs: a slow leak shows as a trend, the median of the last tenth of the samples above that of the second
+    $n = count($warmSamples);
+    if ($seconds >= 600 && $n >= 20) {
+        $median = function (array $s): int { $m = array_column($s, 1); sort($m); return $m[intdiv(count($m), 2)]; };
+        $tenth = intdiv($n, 10);
+        $trend = $median(array_slice($warmSamples, -$tenth)) - $median(array_slice($warmSamples, $tenth, $tenth));
+        printf("  memory trend over the run: %+.1f KB\n", $trend / 1024);
+        if ($trend > 1048576) $fail[] = sprintf('memory keeps growing: %+.1f MB between the start and the end of the run', $trend / 1048576);
+    }
     if ($fdGrowth > 2) $fail[] = "$fdGrowth more open descriptors than after the warm-up";
     if ($cursorsAfter > $cursorsBefore) $fail[] = ($cursorsAfter - $cursorsBefore) . ' cursors left open on the server';
     $coll->drop();
