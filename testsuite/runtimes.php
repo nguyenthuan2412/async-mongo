@@ -198,7 +198,9 @@ $rt->main(function () use ($rt, $uri, $sep, $concurrent, $background) {
         $el = microtime(true) - $t;
         ok($r === array_fill(0, 4, true), json_encode($r));
         ok($el < 4.0, sprintf('took %.2fs: tasks waited for the pool', $el));
-        // every cursor was killed, at once or with a later command
+        // every cursor was killed, at once or with a later command. A task's gc_collect_cycles() does nothing while
+        // another task's collection is suspended in a destructor's killCursors: collect what is left
+        gc_collect_cycles();
         $c->countDocuments([]);
         $open = $openCursors() - $before;
         ok($open <= 0, "$open cursors left open on the server");
