@@ -134,6 +134,7 @@ typedef struct {
                                   * but must not change the server description (CMAP PoolClearedError) */
 #define SWM_ERRF_POOL         2 /* the pool itself failed the check out (wait queue timeout, closed): no SDAM update */
 #define SWM_ERRF_HANDSHAKE    4 /* failed while establishing a new connection (connect, TLS, hello, auth) */
+#define SWM_ERRF_SOCKET      16 /* a read or write on an established connection failed (libmongoc: MONGOC_ERROR_STREAM_SOCKET) */
 #define SWM_ERRF_NO_WAIT      8 /* the check out had to wait where the task cannot (swm_rt_can_suspend() is false) */
 
 void swm_error_init(swm_error *e);

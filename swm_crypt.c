@@ -554,7 +554,29 @@ swm_crypt *swm_crypt_new(swm_client *owner, zval *opts, zend_bool auto_mode, swm
     if (!v || (Z_TYPE_P(v) != IS_ARRAY && Z_TYPE_P(v) != IS_OBJECT)) { swm_error_set(err, SWM_ERR_ARG, 0, "The \"kmsProviders\" option is required"); goto fail; }
     if (Z_TYPE_P(v) == IS_ARRAY) ZVAL_COPY(&cr->kms_providers, v);
     else { HashTable *ht = zend_get_properties_for(v, ZEND_PROP_PURPOSE_ARRAY_CAST); ZVAL_ARR(&cr->kms_providers, zend_array_dup(ht)); zend_release_properties(ht); }
-    if ((v = hfind(opts, "tlsOptions")) && Z_TYPE_P(v) == IS_ARRAY) ZVAL_COPY(&cr->tls_options, v);
+    /* tlsOptions: per KMS provider, each an array or object (documents, as ext-mongodb accepts) */
+    if ((v = hfind(opts, "tlsOptions")) && (Z_TYPE_P(v) == IS_ARRAY || Z_TYPE_P(v) == IS_OBJECT)) {
+        zval *pv;
+        zend_string *pk;
+        HashTable *ht = Z_TYPE_P(v) == IS_ARRAY ? Z_ARRVAL_P(v) : zend_get_properties_for(v, ZEND_PROP_PURPOSE_ARRAY_CAST);
+        array_init(&cr->tls_options);
+        ZEND_HASH_FOREACH_STR_KEY_VAL(ht, pk, pv) {
+            zval e;
+            ZVAL_DEREF(pv);
+            if (!pk) continue;
+            if (Z_TYPE_P(pv) == IS_OBJECT) {
+                HashTable *ph = zend_get_properties_for(pv, ZEND_PROP_PURPOSE_ARRAY_CAST);
+                ZVAL_ARR(&e, zend_array_dup(ph));
+                zend_release_properties(ph);
+            } else if (Z_TYPE_P(pv) == IS_ARRAY) {
+                ZVAL_COPY(&e, pv);
+            } else {
+                continue;
+            }
+            zend_hash_update(Z_ARRVAL(cr->tls_options), pk, &e);
+        } ZEND_HASH_FOREACH_END();
+        if (Z_TYPE_P(v) == IS_OBJECT) zend_release_properties(ht);
+    }
 
     cr->mc = mongocrypt_new();
     mongocrypt_setopt_use_need_kms_credentials_state(cr->mc);

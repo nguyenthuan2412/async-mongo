@@ -157,6 +157,13 @@ final class Functions
         return (new Operation\DropCollection($db, $coll, $options))->execute($server);
     }
 
+    /** A document for a command as given: an array becomes an object, documents and objects keep their BSON types
+     *  (an Int64 that fits in 32 bits stays an int64, as BSON encryption schemas and queries on long fields need) */
+    public static function commandDocument(array|object $document): object
+    {
+        return is_array($document) ? (object) $document : $document;
+    }
+
     public static function documentToArray(array|object $document): array
     {
         if ($document instanceof Document) {

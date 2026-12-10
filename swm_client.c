@@ -1668,11 +1668,12 @@ static void io_error(swm_conn *conn, const char *what, swm_error *err)
     if (conn->interrupted) {
         /* the pool was cleared with interruptInUseConnections (the server monitor timed out): retryable */
         swm_error_set(err, SWM_ERR_NETWORK, 0, "Connection to %s interrupted due to server monitor timeout", ZSTR_VAL(conn->server->address));
-        err->flags |= SWM_ERRF_POOL_CLEARED;
+        err->flags |= SWM_ERRF_POOL_CLEARED | SWM_ERRF_SOCKET;
     } else if (conn->timed_out) {
         swm_error_set(err, SWM_ERR_TIMEOUT, 0, "Socket timed out while %s %s", what, ZSTR_VAL(conn->server->address));
     } else {
         swm_error_set(err, SWM_ERR_NETWORK, 0, "Connection to %s closed while %s", ZSTR_VAL(conn->server->address), what);
+        err->flags |= SWM_ERRF_SOCKET;
     }
 }
 
@@ -4370,7 +4371,7 @@ static swm_server *select_server(swm_client *c, readpref *rp, zend_bool write, z
         }
         if (swm_now_us() >= deadline) {
             smart_str msg = {0};
-            smart_str_appends(&msg, "No suitable server found");
+            smart_str_appends(&msg, "No suitable servers found");
             if (pinned) { smart_str_appends(&msg, " (pinned to "); smart_str_append(&msg, pinned); smart_str_appendc(&msg, ')'); }
             smart_str_appends(&msg, " for ");
             smart_str_appends(&msg, write ? "write" : rp_names[rp->mode]);

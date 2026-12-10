@@ -219,7 +219,8 @@ void swm_error_to_exception(swm_error *e, zval *out)
         case SWM_ERR_ARG: ce = swm_ce_InvalidArgumentException; break;
         case SWM_ERR_LOGIC: ce = swm_ce_LogicException; break;
         case SWM_ERR_BSON: ce = swm_ce_UnexpectedValueException; break;
-        case SWM_ERR_NETWORK: ce = swm_ce_ConnectionException; break;
+        /* as ext-mongodb: a failed read or write on an open connection is a ConnectionTimeoutException */
+        case SWM_ERR_NETWORK: ce = (e->flags & SWM_ERRF_SOCKET) ? swm_ce_ConnectionTimeoutException : swm_ce_ConnectionException; break;
         case SWM_ERR_TIMEOUT:
         case SWM_ERR_SELECTION: ce = swm_ce_ConnectionTimeoutException; break;
         case SWM_ERR_AUTH: ce = swm_ce_AuthenticationException; break;

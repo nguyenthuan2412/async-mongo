@@ -262,7 +262,7 @@ class Delete extends AbstractOperation implements Executable, Explainable
 
     public function getCommandDocument(): array
     {
-        $delete = ['q' => (object) Functions::documentToArray($this->filter), 'limit' => $this->limit];
+        $delete = ['q' => Functions::commandDocument($this->filter), 'limit' => $this->limit];
         self::copy($this->options, $delete, ['collation', 'hint']);
         $cmd = ['delete' => $this->collectionName, 'deletes' => [$delete]];
         self::copy($this->options, $cmd, ['comment', 'let']);
@@ -419,7 +419,7 @@ final class Find extends AbstractOperation implements Executable, Explainable
 
     public function getCommandDocument(): array
     {
-        $cmd = ['find' => $this->collectionName, 'filter' => (object) Functions::documentToArray($this->filter)];
+        $cmd = ['find' => $this->collectionName, 'filter' => Functions::commandDocument($this->filter)];
         $o = $this->createQueryOptions();
         if (isset($o['limit']) && $o['limit'] < 0) { $o['limit'] = -$o['limit']; $o['singleBatch'] = true; }
         unset($o['maxAwaitTimeMS'], $o['readConcern']);
@@ -536,7 +536,7 @@ final class CountDocuments extends AbstractOperation implements Executable
     {
         self::checkType($options, 'limit', 'int');
         self::checkType($options, 'skip', 'int');
-        $pipeline = [['$match' => (object) Functions::documentToArray($filter)]];
+        $pipeline = [['$match' => Functions::commandDocument($filter)]];
         if (isset($options['skip'])) $pipeline[] = ['$skip' => $options['skip']];
         if (isset($options['limit'])) $pipeline[] = ['$limit' => $options['limit']];
         $pipeline[] = ['$group' => ['_id' => 1, 'n' => ['$sum' => 1]]];
@@ -578,8 +578,7 @@ final class Count extends AbstractOperation implements Executable, Explainable
     public function getCommandDocument(): array
     {
         $cmd = ['count' => $this->collectionName];
-        $filter = Functions::documentToArray($this->filter);
-        if ($filter !== []) $cmd['query'] = (object) $filter;
+        if (!empty($this->filter)) $cmd['query'] = Functions::commandDocument($this->filter);
         self::copy($this->options, $cmd, ['collation', 'comment', 'hint', 'limit', 'maxTimeMS', 'skip']);
         return $cmd;
     }
@@ -632,8 +631,7 @@ final class Distinct extends AbstractOperation implements Executable, Explainabl
     public function getCommandDocument(): array
     {
         $cmd = ['distinct' => $this->collectionName, 'key' => $this->fieldName];
-        $filter = Functions::documentToArray($this->filter);
-        $cmd['query'] = (object) $filter;
+        $cmd['query'] = Functions::commandDocument($this->filter);
         self::copy($this->options, $cmd, ['collation', 'comment', 'hint', 'maxTimeMS']);
         return $cmd;
     }
@@ -691,10 +689,10 @@ final class FindAndModify extends AbstractOperation implements Executable, Expla
             $cmd['upsert'] = $this->options['upsert'];
         }
         foreach (['fields', 'query', 'sort'] as $doc) {
-            if (isset($this->options[$doc])) $cmd[$doc] = (object) Functions::documentToArray($this->options[$doc]);
+            if (isset($this->options[$doc])) $cmd[$doc] = Functions::commandDocument($this->options[$doc]);
         }
         if (isset($this->options['update'])) {
-            $cmd['update'] = Functions::isPipeline($this->options['update']) ? $this->options['update'] : (object) Functions::documentToArray($this->options['update']);
+            $cmd['update'] = Functions::isPipeline($this->options['update']) ? $this->options['update'] : Functions::commandDocument($this->options['update']);
         }
         self::copy($this->options, $cmd, ['arrayFilters', 'bypassDocumentValidation', 'collation', 'comment', 'hint', 'let', 'maxTimeMS']);
         if (isset($this->options['writeConcern'])) $cmd['writeConcern'] = $this->options['writeConcern'];
@@ -888,7 +886,7 @@ final class UpdateSearchIndex extends AbstractOperation implements Executable
     public function execute(Server $server): mixed
     {
         $server->executeCommand($this->databaseName, new Command(['updateSearchIndex' => $this->collectionName, 'name' => $this->name,
-            'definition' => (object) Functions::documentToArray($this->definition)]), $this->executeOptions(['session']));
+            'definition' => Functions::commandDocument($this->definition)]), $this->executeOptions(['session']));
         return null;
     }
 }
@@ -1096,7 +1094,7 @@ final class ListCollections extends AbstractOperation implements Executable
     public function cursor(Server $server): \Iterator
     {
         $cmd = ['listCollections' => 1];
-        if (isset($this->options['filter'])) $cmd['filter'] = (object) Functions::documentToArray($this->options['filter']);
+        if (isset($this->options['filter'])) $cmd['filter'] = Functions::commandDocument($this->options['filter']);
         self::copy($this->options, $cmd, ['authorizedCollections', 'comment', 'maxTimeMS', 'nameOnly']);
         if (isset($this->options['batchSize'])) $cmd['cursor'] = ['batchSize' => $this->options['batchSize']];
         $cursor = $server->executeReadCommand($this->databaseName, new Command($cmd), $this->executeOptions(['session']));
@@ -1140,7 +1138,7 @@ final class ListDatabases extends AbstractOperation implements Executable
     public function databases(Server $server): array
     {
         $cmd = ['listDatabases' => 1];
-        if (isset($this->options['filter'])) $cmd['filter'] = (object) Functions::documentToArray($this->options['filter']);
+        if (isset($this->options['filter'])) $cmd['filter'] = Functions::commandDocument($this->options['filter']);
         self::copy($this->options, $cmd, ['authorizedDatabases', 'comment', 'maxTimeMS', 'nameOnly']);
         $cursor = $server->executeReadCommand('admin', new Command($cmd), $this->executeOptions(['session']));
         $cursor->setTypeMap(['root' => 'array', 'document' => 'array']);

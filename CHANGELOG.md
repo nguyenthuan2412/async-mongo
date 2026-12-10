@@ -126,6 +126,16 @@ total time spent retrying is still what you want.
 
 ### Fixed
 
+- Compatibility with ext-mongodb, found by mongo-php-library's client-side encryption prose tests:
+  - a bulk write that fails on authentication or encryption raises a `BulkWriteException`, with the original exception
+    as its previous one, as it does for network errors;
+  - a connection closed or reset while a command is sent or its reply read raises a
+    `ConnectionTimeoutException` (ext-mongodb maps socket errors to it), still a `ConnectionException`;
+  - server selection errors read "No suitable servers found", as in ext-mongodb;
+  - the `tlsOptions` of `autoEncryption` and `ClientEncryption` (and each provider's entry) may be objects;
+  - the library passes command documents (filters, updates, sorts, projections, ...) to the driver as they are, so
+    `Int64` values in them keep their type. They were converted to arrays first, which turned a 32-bit-sized `Int64`
+    into an `int` and broke Queryable Encryption range queries on `long` fields.
 - End of a request (PHP-FPM, Apache, `php -S`): cursors still open are killed and transactions in progress are
   aborted before the connections are kept for the next request, also after a fatal error, `exit()` or an uncaught
   exception. They used to stay open on the server: cursors until the server's 10 minute timeout, and transactions,

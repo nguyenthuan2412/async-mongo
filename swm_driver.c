@@ -1969,8 +1969,10 @@ static void exec_bulk(swm_client *c, zend_string *prefer, zend_string *ns, zval 
 fail_batch:
             zval_ptr_dtor(&batch);
             zval_ptr_dtor(&map);
-            /* as ext-mongodb: server and network errors become a BulkWriteException carrying the partial WriteResult */
-            if (err.kind == SWM_ERR_NETWORK || (err.kind == SWM_ERR_SERVER && err.code != 50)) {
+            /* as ext-mongodb: server, network, authentication and encryption errors become a BulkWriteException
+             * carrying the partial WriteResult (the error itself as the previous exception, except a server error) */
+            if (err.kind == SWM_ERR_NETWORK || err.kind == SWM_ERR_AUTH || err.kind == SWM_ERR_RUNTIME_CRYPT
+                || (err.kind == SWM_ERR_SERVER && err.code != 50)) {
                 bulk_fatal = 1;
                 goto write_result;
             }
