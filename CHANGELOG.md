@@ -267,6 +267,8 @@ total time spent retrying is still what you want.
   its temporary `mongod`, a sporadic failure of the official image that aborted whole CI jobs.
 - The unified spec tests also run against MongoDB 4.4, 5.0, 6.0 and 7.0 (a replica set, under Swoole). The test
   servers' health checks work with the legacy `mongo` shell of the 4.4 image.
+- CI also runs on Linux arm64 (Swoole and Swow), Swow on PHP 8.1, 8.3, 8.4 and 8.5, and OpenSwoole on PHP 8.2, 8.3 and 8.4
+  (OpenSwoole 22.1 on PHP 8.2, the current release needs PHP 8.3). A weekly workflow soaks every runtime for an hour.
 - `testsuite/soak.php`: 32 tasks run a mix of operations under one runtime for a while, and memory, open sockets and
   server cursors must not grow. CI runs it for 15 s under every runtime.
 - Not run: `rediscover-quickly-after-step-down` expects the streaming server monitoring protocol, which this driver does

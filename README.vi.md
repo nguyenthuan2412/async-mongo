@@ -759,7 +759,7 @@ ASYNC_RUNTIME=swow docker compose up --build --exit-code-from tests --abort-on-c
 SANITIZE=asan docker compose up --build --exit-code-from tests --abort-on-container-exit tests
 ```
 
-Mỗi lần push, GitHub Actions chạy toàn bộ các bộ test trên Linux x86_64 với PHP 8.1–8.5, Swoole 5.1 và 6.2, MongoDB 6, 7 và 8, thêm một lượt chạy dưới ASan/UBSan. Unified spec test còn chạy trên replica set MongoDB 4.4, 5.0, 6.0 và 7.0. Các job riêng chạy bộ test runtime dưới OpenSwoole và Swow; job nào cũng chạy thêm dưới AMPHP, ReactPHP và chế độ blocking.
+Mỗi lần push, GitHub Actions chạy toàn bộ các bộ test trên Linux x86_64 và arm64 với PHP 8.1–8.5, Swoole 5.1 và 6.2, OpenSwoole 22 và 26, Swow 2, MongoDB 6, 7 và 8, thêm một lượt chạy dưới ASan/UBSan; job nào cũng chạy thêm bộ test runtime và soak dưới AMPHP, ReactPHP và chế độ blocking. Unified spec test còn chạy trên replica set MongoDB 4.4, 5.0, 6.0 và 7.0. Một workflow riêng chạy soak 1 giờ cho từng runtime.
 
 ## Hạn chế
 
