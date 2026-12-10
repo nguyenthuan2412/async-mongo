@@ -317,6 +317,14 @@ total time spent retrying is still what you want.
 - `testsuite/fpm.php`: php-fpm workers behind a FastCGI client, with and without opcache and the tracing JIT, on PHP
   8.1, 8.3 and 8.5 in CI. `testsuite/srv.php`: the mongodb+srv spec tests against a replica set, a sharded cluster and
   a load balancer.
+- Client-side encryption against the mock KMS servers of drivers-evergreen-tools (`docker/kms`: KMIP, TLS error
+  endpoints, KMS fail points) in CI: the unified client-side-encryption tests and mongo-php-library's prose tests
+  (`SWM_UNIFIED_TEST`), including those it marks incomplete for ext-mongodb (Decimal128 range, named KMS providers,
+  compact). Only tests that need real AWS, Azure or GCP credentials skip.
+- `testsuite/enterprise_auth.php`: MongoDB Enterprise with PLAIN through OpenLDAP, MONGODB-AWS through a mock STS
+  that checks the SigV4 signature (URI, environment, ECS, EC2 IMDSv2 and web identity credentials, and their cache),
+  and MONGODB-OIDC with a mock identity provider (callback, token cache, reauthentication, `ENVIRONMENT` test, k8s,
+  azure, gcp), in blocking mode and inside Swoole (`docker/eauth`, a CI job).
 - Not run: `rediscover-quickly-after-step-down` expects the streaming server monitoring protocol, which this driver does
   not implement (see Limitations in the README).
 

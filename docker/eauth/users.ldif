@@ -1,0 +1,16 @@
+dn: dc=example,dc=org
+objectClass: dcObject
+objectClass: organization
+o: example
+dc: example
+
+dn: ou=people,dc=example,dc=org
+objectClass: organizationalUnit
+ou: people
+
+dn: uid=swmldap,ou=people,dc=example,dc=org
+objectClass: inetOrgPerson
+uid: swmldap
+cn: swmldap
+sn: swmldap
+userPassword: swmldappass

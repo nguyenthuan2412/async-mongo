@@ -250,7 +250,49 @@ services:
       SWM_RS_URI: mongodb://mongo-rs:27017/?replicaSet=rs0
     command: ["php", "testsuite/fpm.php"]
 
+  # Enterprise authentication against mocks (testsuite/enterprise_auth.php): PLAIN through OpenLDAP, MONGODB-AWS
+  # through a mock STS that checks the SigV4 signature, MONGODB-OIDC with a mock identity provider, and the EC2, ECS,
+  # Azure and GCP metadata services on their link-local addresses. docker compose --profile eauth run --rm eauth-tests
+  eauth-mock:
+    build: { context: ./docker/eauth }
+    profiles: [eauth]
+    cap_add: [NET_ADMIN]
+    extra_hosts: ["sts.amazonaws.com:127.0.0.1", "metadata:169.254.169.254"]
+    volumes: ["eauth-certs:/certs"]
+    healthcheck:
+      test: ["CMD", "test", "-f", "/certs/ready"]
+      interval: 1s
+      retries: 120
+  eauth-mongod:
+    image: mongodb/mongodb-enterprise-server:8.0-ubuntu2204
+    profiles: [eauth]
+    user: root
+    entrypoint: ["sh", "/eauth/mongod.sh"]
+    volumes: ["./docker/eauth/mongod.sh:/eauth/mongod.sh:ro", "eauth-certs:/certs:ro"]
+    depends_on: [eauth-mock]
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      retries: 180
+  eauth-tests:
+    build:
+      context: .
+      args:
+        PHP_VERSION: ${PHP_VERSION:-8.3}
+        SWOOLE_VERSION: ${SWOOLE_VERSION:-5.1.7}
+        ASYNC_RUNTIME: ${ASYNC_RUNTIME:-swoole}
+    profiles: [eauth]
+    network_mode: "service:eauth-mock"
+    depends_on:
+      eauth-mock: { condition: service_healthy }
+      eauth-mongod: { condition: service_healthy }
+    volumes: ["eauth-certs:/eauth-certs:ro"]
+    environment:
+      SWM_EAUTH_HOST: eauth-mongod:27017
+    command: ["php", "-d", "openssl.cafile=/eauth-certs/ca.pem", "testsuite/enterprise_auth.php"]
+
 volumes:
+  eauth-certs:
   kms-certs:
   krb-keytab:
   srv-certs:
