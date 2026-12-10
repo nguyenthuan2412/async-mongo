@@ -131,6 +131,32 @@ jobs:
         if: always()
         run: docker compose down -v
 
+  srv:
+    # mongodb+srv (testsuite/srv.php): the seedlist discovery spec tests against the public records under
+    # test.build.10gen.cc (they point at localhost) and each deployment they need, the SRV polling tests on mongos
+    name: mongodb+srv spec tests · ${{ matrix.topology }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        topology: [replica-set, sharded, load-balanced]
+    env:
+      PHP_VERSION: '8.3'
+      SWOOLE_VERSION: '6.2.7'
+      ASYNC_RUNTIME: swoole
+      SRV_TOPOLOGY: ${{ matrix.topology }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: testsuite/srv.php
+        run: docker compose --profile srv run --rm srv-tests
+      - name: Cluster logs
+        if: failure()
+        run: docker compose --profile srv logs --tail=200
+      - name: Tear down
+        if: always()
+        run: docker compose --profile srv down -v
+
   install:
     name: Install with PECL and PIE (clean php:8.3-cli)
     runs-on: ubuntu-latest

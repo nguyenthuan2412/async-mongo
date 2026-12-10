@@ -2854,22 +2854,37 @@ PHP_METHOD(AsyncMongo_Driver_Manager, __toString)
 PHP_METHOD(AsyncMongo_Driver_Manager, __swmParseUri)
 {
     zend_string *uri;
-    zval *uri_options = NULL;
+    zval *uri_options = NULL, *driver_options = NULL;
     swm_error err;
     swm_client *c;
-    ZEND_PARSE_PARAMETERS_START(1, 2)
+    ZEND_PARSE_PARAMETERS_START(1, 3)
         Z_PARAM_STR(uri)
         Z_PARAM_OPTIONAL
         Z_PARAM_ARRAY_OR_NULL(uri_options)
+        Z_PARAM_ARRAY_OR_NULL(driver_options)
     ZEND_PARSE_PARAMETERS_END();
     swm_error_init(&err);
-    c = swm_client_create(uri, uri_options, NULL, &err);
+    c = swm_client_create(uri, uri_options, driver_options, &err);
     if (!c) {
         swm_error_throw(&err);
         RETURN_THROWS();
     }
     swm_client_uri_info(c, return_value);
     swm_client_release(c);
+}
+
+/* @internal answers DNS lookups from records ("SRV <name>" / "TXT <name>" => list of dns_get_record() shaped
+ * records, or false for a failed lookup; null: real DNS again) and lowers the SRV rescan interval floor (tests) */
+PHP_METHOD(AsyncMongo_Driver_Manager, __swmStubDns)
+{
+    zval *records;
+    zend_long min_rescan = 0;
+    ZEND_PARSE_PARAMETERS_START(1, 2)
+        Z_PARAM_ARRAY_OR_NULL(records)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_LONG(min_rescan)
+    ZEND_PARSE_PARAMETERS_END();
+    swm_dns_stub(records, min_rescan);
 }
 
 PHP_METHOD(AsyncMongo_Driver_Manager, close)
@@ -3636,6 +3651,11 @@ ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(ai_swm_parse_uri, 0, 1, IS_ARRAY, 0)
     ZEND_ARG_TYPE_INFO(0, uri, IS_STRING, 0)
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, uriOptions, IS_ARRAY, 1, "null")
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, driverOptions, IS_ARRAY, 1, "null")
+ZEND_END_ARG_INFO()
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(ai_swm_stub_dns, 0, 1, IS_VOID, 0)
+    ZEND_ARG_TYPE_INFO(0, records, IS_ARRAY, 1)
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, minRescanMS, IS_LONG, 0, "0")
 ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_INFO_EX(ai_mgr_ctor, 0, 0, 0)
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, uri, IS_STRING, 1, "null")
@@ -3825,6 +3845,7 @@ static const zend_function_entry manager_methods[] = {
     PHP_ME(AsyncMongo_Driver_Manager, __swmPool, ai_swm_pool, ZEND_ACC_PUBLIC)
     PHP_ME(AsyncMongo_Driver_Manager, __swmSdam, ai_swm_pool, ZEND_ACC_PUBLIC)
     PHP_ME(AsyncMongo_Driver_Manager, __swmParseUri, ai_swm_parse_uri, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+    PHP_ME(AsyncMongo_Driver_Manager, __swmStubDns, ai_swm_stub_dns, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_FE_END
 };
 static const zend_function_entry server_methods[] = {

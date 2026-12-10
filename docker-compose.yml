@@ -185,6 +185,44 @@ services:
       SWM_SOCKS_URI: mongodb://mongo-rs:27017/?directConnection=true&proxyHost=socks&proxyPort=1080&proxyUsername=pu&proxyPassword=pp
     command: ["sh", "docker/run-tests.sh"]
 
+  # mongodb+srv spec tests (testsuite/srv.php): a deployment on the localhost ports the public records under
+  # test.build.10gen.cc point at; srv-tests shares its network namespace (SRV_TOPOLOGY: replica-set, sharded or
+  # load-balanced). docker compose --profile srv run --rm srv-tests
+  srv-cluster:
+    image: mongo:8
+    profiles: [srv]
+    volumes: ["./docker/srv/cluster.sh:/cluster.sh:ro", "srv-certs:/certs"]
+    entrypoint: ["sh", "/cluster.sh", "${SRV_TOPOLOGY:-replica-set}"]
+    healthcheck:
+      test: ["CMD", "test", "-f", "/data/srv/ready"]
+      interval: 2s
+      retries: 150
+  srv-lb:
+    image: haproxy:2.9-alpine
+    profiles: [srv]
+    network_mode: "service:srv-cluster"
+    volumes: ["./docker/srv/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro"]
+    depends_on:
+      srv-cluster: { condition: service_healthy }
+  srv-tests:
+    build:
+      context: .
+      args:
+        PHP_VERSION: ${PHP_VERSION:-8.3}
+        SWOOLE_VERSION: ${SWOOLE_VERSION:-5.1.7}
+        ASYNC_RUNTIME: ${ASYNC_RUNTIME:-swoole}
+    profiles: [srv]
+    network_mode: "service:srv-cluster"
+    depends_on:
+      srv-cluster: { condition: service_healthy }
+      srv-lb: { condition: service_started }
+    volumes: ["srv-certs:/srv-certs:ro"]
+    environment:
+      SWM_SRV_LIVE: ${SRV_TOPOLOGY:-replica-set}
+      SWM_SRV_CA: /srv-certs/ca.pem
+    command: ["php", "testsuite/srv.php", "-v"]
+
 volumes:
   krb-keytab:
+  srv-certs:
   tls-certs:

@@ -126,6 +126,7 @@ typedef struct {
     zval reply;  /* server reply (array) or UNDEF */
     zval labels; /* array of strings or UNDEF */
     int flags;   /* SWM_ERRF_* */
+    zend_object *previous; /* the exception that caused it (a user callback's), or NULL */
 } swm_error;
 
 /* swm_error.flags */
@@ -322,6 +323,7 @@ typedef struct {
 } swm_exec_opts;
 
 swm_client *swm_client_create(zend_string *uri, zval *uri_options, zval *driver_options, swm_error *err);
+void swm_dns_stub(zval *records, zend_long min_rescan_ms);
 void swm_client_addref(swm_client *c);
 void swm_client_release(swm_client *c);
 void swm_client_uri_info(swm_client *c, zval *out);

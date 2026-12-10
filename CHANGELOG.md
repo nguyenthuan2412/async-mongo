@@ -104,6 +104,26 @@ The driver now follows the Client Backpressure specification:
 **If your application has its own retry loop around MongoDB calls**, it now runs on top of these retries. Check that the
 total time spent retrying is still what you want.
 
+### `mongodb+srv://` (Initial DNS Seedlist Discovery, SRV polling)
+
+`mongodb+srv://` now follows the current specification. All its spec tests (`replica-set`, `sharded`, `load-balanced`,
+`stub`) and prose tests pass, and CI runs them against each deployment (`testsuite/srv.php`).
+
+- Host names with one or two labels are accepted (`mongodb+srv://localhost`, `mongodb+srv://mongo.local`); a returned
+  host then needs one more label. They used to be rejected.
+- Returned host names are normalized: the trailing `.` is removed, international names are converted to their A-label
+  (Punycode) form with ext-intl, or with a built-in converter if ext-intl is not loaded, and the name is lowercased.
+  Every label must be non-empty and contain only letters, digits, `-` and `_`.
+- A returned host outside the SRV domain is now an error. It used to be dropped silently.
+- The TXT record may only set `authSource`, `replicaSet` and `loadBalanced`. More than one TXT record is an error.
+- `srvMaxHosts` conflicts with `replicaSet` and with `loadBalanced=true`, including when they come from the TXT record.
+- `srvServiceName`, `srvMaxHosts` and `srvAllowedHostsSuffix` are rejected with a `mongodb://` URI.
+- New URI option `srvAllowedHostsSuffix` and driver option `srvHostValidator`. If the validator throws, the exception
+  is the previous exception of the driver's error.
+- SRV polling: with mongos (or a topology that is still unknown), the SRV records are looked up again once their
+  lowest TTL has passed, at least 60 s apart. Hosts that disappear are removed and new ones added, within
+  `srvMaxHosts`. A failed lookup changes nothing and is retried after `heartbeatFrequencyMS`.
+
 ### Fixed
 
 - `timeoutMS` short-circuit (the remaining time below the server's minimum round trip time): a server's RTT samples

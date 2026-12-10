@@ -168,6 +168,7 @@ void swm_error_init(swm_error *e)
     ZVAL_UNDEF(&e->reply);
     ZVAL_UNDEF(&e->labels);
     e->flags = 0;
+    e->previous = NULL;
 }
 
 void swm_error_clear(swm_error *e)
@@ -175,6 +176,7 @@ void swm_error_clear(swm_error *e)
     if (e->msg) zend_string_release(e->msg);
     zval_ptr_dtor(&e->reply);
     zval_ptr_dtor(&e->labels);
+    if (e->previous) OBJ_RELEASE(e->previous);
     swm_error_init(e);
 }
 
@@ -230,6 +232,10 @@ void swm_error_to_exception(swm_error *e, zval *out)
     zend_update_property_long(zend_ce_exception, Z_OBJ_P(out), ZEND_STRL("code"), e->code);
     if (Z_TYPE(e->labels) == IS_ARRAY && instanceof_function(ce, swm_ce_RuntimeException)) {
         zend_update_property(swm_ce_RuntimeException, Z_OBJ_P(out), ZEND_STRL("errorLabels"), &e->labels);
+    }
+    if (e->previous) {
+        GC_ADDREF(e->previous);
+        zend_exception_set_previous(Z_OBJ_P(out), e->previous);
     }
     if (ce == swm_ce_CommandException && Z_TYPE(e->reply) == IS_ARRAY) {
         zval doc;

@@ -270,9 +270,16 @@ struct _swm_client {
     int pending_checks;     /* parallel heartbeat checks in flight */
     zend_bool bg_scan;      /* a background refresh is running */
     swm_crypt *crypt;       /* driverOptions['autoEncryption'] */
+    /* mongodb+srv */
+    zend_string *srv_host;  /* the host name the SRV and TXT records are looked up for (NULL: not mongodb+srv) */
+    zend_string *srv_suffix; /* ".domainname" a returned host name ends with (NULL: srvHostValidator decides) */
+    zval srv_validator;     /* driverOptions['srvHostValidator'] */
+    int64_t srv_interval;   /* rescanSRVIntervalMS, in microseconds */
+    int64_t srv_last;       /* end of the last SRV lookup */
 };
 
 static zend_bool has_sdam(swm_client *c);
+static void remove_server(swm_server *s);
 static void emit_server_event(swm_client *c, int kind, const char *method, swm_server *s);
 
 /* ======================================================== small helpers */
@@ -690,92 +697,517 @@ static zend_long dns_const(const char *name)
     return v && Z_TYPE_P(v) == IS_LONG ? Z_LVAL_P(v) : 0;
 }
 
-static int resolve_srv(swm_client *c, zend_string *host, swm_error *err)
+/* ---- DNS: initial seedlist discovery (mongodb+srv) and SRV polling for mongos discovery */
+
+/* tests (Manager::__swmStubDns): answers by "SRV <name>" / "TXT <name>", each a list of records shaped like
+ * dns_get_record()'s (false: the lookup fails); UNDEF: real DNS */
+static zval g_dns_stub;
+static int64_t g_srv_min_rescan = 60000000; /* rescanSRVIntervalMS floor (60 s; tests lower it) */
+
+void swm_dns_stub(zval *records, zend_long min_rescan_ms)
 {
-    zval args[2], ret, *rec;
-    const char *dot = memchr(ZSTR_VAL(host), '.', ZSTR_LEN(host));
-    const char *parent;
-    int found = 0;
-    if (!dot || !memchr(dot + 1, '.', ZSTR_VAL(host) + ZSTR_LEN(host) - dot - 1)) {
-        swm_error_set(err, SWM_ERR_ARG, 0, "mongodb+srv host \"%s\" must have at least three domain parts", ZSTR_VAL(host));
-        return FAILURE;
+    zval_ptr_dtor(&g_dns_stub);
+    ZVAL_UNDEF(&g_dns_stub);
+    if (records && Z_TYPE_P(records) == IS_ARRAY) ZVAL_COPY(&g_dns_stub, records);
+    g_srv_min_rescan = min_rescan_ms > 0 ? (int64_t) min_rescan_ms * 1000 : 60000000;
+}
+
+/* type: "SRV" or "TXT"; FAILURE: the lookup failed (records: none) */
+static int dns_query(const char *type, zend_string *name, zval *records)
+{
+    ZVAL_UNDEF(records);
+    if (Z_TYPE(g_dns_stub) == IS_ARRAY) {
+        zend_string *key = zend_strpprintf(0, "%s %s", type, ZSTR_VAL(name));
+        zval *v = zend_hash_find(Z_ARRVAL(g_dns_stub), key);
+        zend_string_release(key);
+        if (v && Z_TYPE_P(v) == IS_ARRAY) { ZVAL_COPY(records, v); return SUCCESS; }
+        if (v) return FAILURE;
+        array_init(records);
+        return SUCCESS;
     }
-    parent = dot; /* includes leading '.' */
     {
-        zend_string *svc = opt_str(c, "srvservicename");
-        ZVAL_STR(&args[0], zend_strpprintf(0, "_%s._tcp.%s", svc ? ZSTR_VAL(svc) : "mongodb", ZSTR_VAL(host)));
-        if (svc) zend_string_release(svc);
+        zval args[2], ret;
+        int rc, er = EG(error_reporting);
+        ZVAL_STR_COPY(&args[0], name);
+        ZVAL_LONG(&args[1], dns_const(!strcmp(type, "SRV") ? "DNS_SRV" : "DNS_TXT"));
+        EG(error_reporting) = 0; /* "A temporary server error occurred", "DNS Query failed": the caller reports */
+        rc = swm_call_function("dns_get_record", &ret, 2, args);
+        EG(error_reporting) = er;
+        zval_ptr_dtor(&args[0]);
+        if (rc == FAILURE || Z_TYPE(ret) != IS_ARRAY) { zval_ptr_dtor(&ret); return FAILURE; }
+        ZVAL_COPY_VALUE(records, &ret);
+        return SUCCESS;
     }
-    ZVAL_LONG(&args[1], dns_const("DNS_SRV"));
-    if (swm_call_function("dns_get_record", &ret, 2, args) == FAILURE || Z_TYPE(ret) != IS_ARRAY) {
+}
+
+/* RFC 3492 Punycode of one label (code points), appended to out */
+static int puny_adapt(uint32_t delta, uint32_t numpoints, zend_bool first)
+{
+    uint32_t k = 0;
+    delta = first ? delta / 700 : delta / 2;
+    delta += delta / numpoints;
+    while (delta > ((36 - 1) * 26) / 2) { delta /= 36 - 1; k += 36; }
+    return (int) (k + (36 - 1 + 1) * delta / (delta + 38));
+}
+
+static int puny_encode(const uint32_t *cp, size_t n, smart_str *out)
+{
+    uint32_t nn = 128, delta = 0, bias = 72, h, b = 0;
+    for (size_t i = 0; i < n; i++) if (cp[i] < 0x80) { smart_str_appendc(out, (char) cp[i]); b++; }
+    h = b;
+    if (b > 0) smart_str_appendc(out, '-');
+    while (h < n) {
+        uint32_t m = UINT32_MAX;
+        for (size_t i = 0; i < n; i++) if (cp[i] >= nn && cp[i] < m) m = cp[i];
+        if ((uint64_t) (m - nn) * (h + 1) > UINT32_MAX - delta) return FAILURE;
+        delta += (m - nn) * (h + 1);
+        nn = m;
+        for (size_t i = 0; i < n; i++) {
+            if (cp[i] < nn && ++delta == 0) return FAILURE;
+            if (cp[i] == nn) {
+                uint32_t q = delta;
+                for (uint32_t k = 36;; k += 36) {
+                    uint32_t t = k <= bias ? 1 : k >= bias + 26 ? 26 : k - bias, d;
+                    if (q < t) break;
+                    d = t + (q - t) % (36 - t);
+                    smart_str_appendc(out, (char) (d < 26 ? 'a' + d : '0' + d - 26));
+                    q = (q - t) / (36 - t);
+                }
+                smart_str_appendc(out, (char) (q < 26 ? 'a' + q : '0' + q - 26));
+                bias = (uint32_t) puny_adapt(delta, h + 1, h == b);
+                delta = 0;
+                h++;
+            }
+        }
+        delta++;
+        nn++;
+    }
+    return SUCCESS;
+}
+
+/* A-label form of a host name with non-ASCII characters: ext-intl's UTS #46 processing when loaded, else
+ * Punycode of each label after the full stop mapping of UTS #46 and lowercasing; NULL: no A-label form */
+static zend_string *to_alabel(const char *h, size_t len)
+{
+    if (zend_hash_str_exists(EG(function_table), ZEND_STRL("idn_to_ascii"))) {
+        zval args[3], ret;
+        zend_string *r = NULL;
+        int er = EG(error_reporting);
+        ZVAL_STRINGL(&args[0], h, len);
+        ZVAL_LONG(&args[1], dns_const("IDNA_NONTRANSITIONAL_TO_ASCII"));
+        ZVAL_LONG(&args[2], dns_const("INTL_IDNA_VARIANT_UTS46"));
+        EG(error_reporting) = 0;
+        if (swm_call_function("idn_to_ascii", &ret, 3, args) == SUCCESS && Z_TYPE(ret) == IS_STRING) r = zend_string_copy(Z_STR(ret));
+        EG(error_reporting) = er;
         zval_ptr_dtor(&args[0]);
         zval_ptr_dtor(&ret);
-        swm_error_set(err, SWM_ERR_NETWORK, 0, "Failed to look up SRV record for \"%s\"", ZSTR_VAL(host));
-        return FAILURE;
-    }
-    zval_ptr_dtor(&args[0]);
-    ZEND_HASH_FOREACH_VAL(Z_ARRVAL(ret), rec) {
-        zval *target = hfind(rec, "target"), *port = hfind(rec, "port");
-        size_t tl, pl = strlen(parent);
-        if (!target || Z_TYPE_P(target) != IS_STRING) continue;
-        tl = Z_STRLEN_P(target);
-        if (Z_STRVAL_P(target)[tl - 1] == '.') tl--;
-        if (tl <= pl || strncasecmp(Z_STRVAL_P(target) + tl - pl, parent, pl) != 0) continue; /* foreign domain */
-        {
-            zend_string *h = zend_string_init(Z_STRVAL_P(target), tl, 0);
-            zend_string *lh = zend_string_tolower(h);
-            add_server(c, lh, (int) zv_long(port, 27017), 0);
-            zend_string_release(h);
-            zend_string_release(lh);
-            found++;
-        }
-    } ZEND_HASH_FOREACH_END();
-    zval_ptr_dtor(&ret);
-    if (!found) {
-        swm_error_set(err, SWM_ERR_NETWORK, 0, "SRV lookup for \"%s\" returned no usable hosts", ZSTR_VAL(host));
-        return FAILURE;
+        return r;
     }
     {
+        uint32_t *cp = safe_emalloc(len + 1, sizeof(uint32_t), 0);
+        size_t n = 0, i = 0, start = 0;
+        smart_str out = {0};
+        while (i < len) {
+            unsigned char c0 = (unsigned char) h[i];
+            uint32_t u;
+            int extra;
+            if (c0 < 0x80) { u = c0; extra = 0; }
+            else if ((c0 & 0xE0) == 0xC0) { u = c0 & 0x1F; extra = 1; }
+            else if ((c0 & 0xF0) == 0xE0) { u = c0 & 0x0F; extra = 2; }
+            else if ((c0 & 0xF8) == 0xF0) { u = c0 & 0x07; extra = 3; }
+            else goto bad;
+            if (i + extra >= len + (extra ? 0 : 1)) goto bad;
+            for (int k = 1; k <= extra; k++) {
+                unsigned char cn = (unsigned char) h[i + k];
+                if ((cn & 0xC0) != 0x80) goto bad;
+                u = (u << 6) | (cn & 0x3F);
+            }
+            if ((extra == 1 && u < 0x80) || (extra == 2 && u < 0x800) || (extra == 3 && (u < 0x10000 || u > 0x10FFFF))
+                || (u >= 0xD800 && u <= 0xDFFF)) goto bad;
+            i += extra + 1;
+            if (u == 0x3002 || u == 0xFF0E || u == 0xFF61) u = '.';        /* UTS #46 full stops */
+            else if (u >= 0xFF00 && u <= 0xFFEF) goto bad;                 /* full / half width forms: mapped by UTS #46 */
+            else if (u >= 'A' && u <= 'Z') u += 32;
+            else if (u >= 0xC0 && u <= 0xDE && u != 0xD7) u += 32;
+            cp[n++] = u;
+        }
+        for (size_t j = 0; j <= n; j++) {
+            if (j == n || cp[j] == '.') {
+                zend_bool ascii = 1;
+                for (size_t k = start; k < j; k++) if (cp[k] >= 0x80) ascii = 0;
+                if (ascii) {
+                    for (size_t k = start; k < j; k++) smart_str_appendc(&out, (char) cp[k]);
+                } else {
+                    smart_str_appends(&out, "xn--");
+                    if (puny_encode(cp + start, j - start, &out) == FAILURE) goto bad;
+                }
+                if (j < n) smart_str_appendc(&out, '.');
+                start = j + 1;
+            }
+        }
+        efree(cp);
+        return smart_str_extract(&out);
+bad:
+        efree(cp);
+        smart_str_free(&out);
+        return NULL;
+    }
+}
+
+/* Host names returned by DNS, and the domain name they are checked against: one trailing '.' stripped, A-label
+ * form, ASCII lowercase (initial DNS seedlist discovery, "Querying DNS"); NULL: no A-label form */
+static zend_string *srv_normalize(const char *h, size_t len)
+{
+    zend_string *r;
+    zend_bool ascii = 1;
+    if (len && h[len - 1] == '.') len--;
+    for (size_t i = 0; i < len; i++) if ((unsigned char) h[i] >= 0x80) { ascii = 0; break; }
+    r = ascii ? zend_string_init(h, len, 0) : to_alabel(h, len);
+    if (!r) return NULL;
+    r = zend_string_separate(r, 0);
+    zend_str_tolower(ZSTR_VAL(r), ZSTR_LEN(r));
+    return r;
+}
+
+/* every '.' separated label is non-empty and only has ASCII letters, digits, '-' and '_' */
+static zend_bool srv_labels_ok(zend_string *h)
+{
+    size_t l = 0;
+    for (size_t i = 0; i < ZSTR_LEN(h); i++) {
+        char ch = ZSTR_VAL(h)[i];
+        if (ch == '.') { if (!l) return 0; l = 0; }
+        else if (isalnum((unsigned char) ch) || ch == '-' || ch == '_') l++;
+        else return 0;
+    }
+    return l > 0;
+}
+
+/* srvAllowedHostsSuffix: its normalized form with a leading '.' */
+static zend_string *srv_allowed_suffix(zend_string *v, swm_error *err)
+{
+    static const char *single[] = {"test", "localhost", "invalid", "example", "local", "internal", "corp", "home", "mail", NULL};
+    const char *s = ZSTR_VAL(v), *e = s + ZSTR_LEN(v);
+    zend_string *n, *r;
+    while (s < e && *s == '.') s++;
+    while (e > s && e[-1] == '.') e--;
+    if (s == e) {
+        swm_error_set(err, SWM_ERR_ARG, 0, "srvAllowedHostsSuffix must name a domain");
+        return NULL;
+    }
+    n = srv_normalize(s, e - s);
+    if (!n) {
+        swm_error_set(err, SWM_ERR_ARG, 0, "srvAllowedHostsSuffix has no A-label (Punycode) form");
+        return NULL;
+    }
+    if (!memchr(ZSTR_VAL(n), '.', ZSTR_LEN(n))) {
+        zend_bool ok = 0;
+        for (int i = 0; single[i]; i++) if (zend_string_equals_cstr(n, single[i], strlen(single[i]))) ok = 1;
+        if (!ok) {
+            swm_error_set(err, SWM_ERR_ARG, 0, "srvAllowedHostsSuffix \"%s\" must have at least two labels", ZSTR_VAL(n));
+            zend_string_release(n);
+            return NULL;
+        }
+    }
+    r = zend_strpprintf(0, ".%s", ZSTR_VAL(n));
+    zend_string_release(n);
+    return r;
+}
+
+/* the verdict of srvHostValidator: 1 valid, 0 not, -1 it threw or returned something else than a bool (err set,
+ * the exception kept as its previous one) */
+static int srv_validate(swm_client *c, zend_string *host, swm_error *err)
+{
+    zval arg, ret;
+    int r;
+    ZVAL_STR_COPY(&arg, host);
+    ZVAL_UNDEF(&ret);
+    if (call_user_function(NULL, NULL, &c->srv_validator, &ret, 1, &arg) == FAILURE || EG(exception)) {
+        swm_error_set(err, SWM_ERR_ARG, 0, "srvHostValidator failed for \"%s\"", ZSTR_VAL(host));
+        if (EG(exception)) {
+            err->previous = EG(exception);
+            GC_ADDREF(err->previous);
+            zend_clear_exception();
+        }
+        r = -1;
+    } else if (Z_TYPE(ret) == IS_TRUE || Z_TYPE(ret) == IS_FALSE) {
+        r = Z_TYPE(ret) == IS_TRUE;
+    } else {
+        swm_error_set(err, SWM_ERR_ARG, 0, "srvHostValidator must return a bool, %s returned for \"%s\"", zend_zval_type_name(&ret), ZSTR_VAL(host));
+        r = -1;
+    }
+    zval_ptr_dtor(&arg);
+    zval_ptr_dtor(&ret);
+    return r;
+}
+
+/* One SRV lookup: the verified hosts as "host:port" => [host, port] (deduplicated), and the lowest TTL.
+ * strict (initial discovery): an unverified host fails the lookup; else (polling) it is left out. */
+static int srv_lookup(swm_client *c, zend_bool strict, zval *hosts, zend_long *min_ttl, swm_error *err)
+{
+    zval recs, *rec;
+    zend_string *name;
+    zend_string *svc = opt_str(c, "srvservicename");
+    name = zend_strpprintf(0, "_%s._tcp.%s", svc ? ZSTR_VAL(svc) : "mongodb", ZSTR_VAL(c->srv_host));
+    if (svc) zend_string_release(svc);
+    array_init(hosts);
+    *min_ttl = -1;
+    if (dns_query("SRV", name, &recs) == FAILURE) {
+        swm_error_set(err, SWM_ERR_NETWORK, 0, "Failed to look up SRV record \"%s\": DNS error", ZSTR_VAL(name));
+        zend_string_release(name);
+        return FAILURE;
+    }
+    ZEND_HASH_FOREACH_VAL(Z_ARRVAL(recs), rec) {
+        zval *target = hfind(rec, "target"), *port = hfind(rec, "port"), *ttl = hfind(rec, "ttl");
+        zend_string *h;
+        int ok;
+        if (!target || Z_TYPE_P(target) != IS_STRING) continue;
+        h = srv_normalize(Z_STRVAL_P(target), Z_STRLEN_P(target));
+        if (!h) {
+            ok = 0;
+        } else if (Z_TYPE(c->srv_validator) != IS_UNDEF) {
+            swm_error verr;
+            swm_error_init(&verr);
+            ok = srv_validate(c, h, &verr);
+            if (ok < 0 && strict) {
+                swm_error_clear(err);
+                *err = verr;
+                zend_string_release(h);
+                goto fail;
+            }
+            swm_error_clear(&verr);
+            ok = ok > 0;
+        } else {
+            size_t sl = ZSTR_LEN(c->srv_suffix);
+            ok = srv_labels_ok(h) && ZSTR_LEN(h) > sl
+                && !memcmp(ZSTR_VAL(h) + ZSTR_LEN(h) - sl, ZSTR_VAL(c->srv_suffix), sl);
+        }
+        if (!ok) {
+            if (strict) {
+                /* a returned name is not shown: it may be anything */
+                swm_error_set(err, SWM_ERR_ARG, 0, "SRV record \"%s\" returned a host name %s", ZSTR_VAL(name),
+                              Z_TYPE(c->srv_validator) != IS_UNDEF ? "rejected by srvHostValidator"
+                              : "that is not a valid host name in the SRV record's domain");
+                if (h) zend_string_release(h);
+                goto fail;
+            }
+            if (h) zend_string_release(h);
+            continue;
+        }
+        {
+            zend_long p = port ? zval_get_long(port) : 27017;
+            zval pair;
+            zend_string *key;
+            if (p <= 0 || p > 65535) p = 27017;
+            key = zend_strpprintf(0, "%s:" ZEND_LONG_FMT, ZSTR_VAL(h), p);
+            array_init(&pair);
+            add_next_index_str(&pair, h);
+            add_next_index_long(&pair, p);
+            zend_hash_update(Z_ARRVAL_P(hosts), key, &pair);
+            zend_string_release(key);
+        }
+        if (ttl && Z_TYPE_P(ttl) == IS_LONG && (*min_ttl < 0 || Z_LVAL_P(ttl) < *min_ttl)) *min_ttl = Z_LVAL_P(ttl);
+    } ZEND_HASH_FOREACH_END();
+    zval_ptr_dtor(&recs);
+    if (zend_hash_num_elements(Z_ARRVAL_P(hosts)) == 0) {
+        swm_error_set(err, SWM_ERR_NETWORK, 0, "Failed to look up SRV record \"%s\": no records", ZSTR_VAL(name));
+        zend_string_release(name);
+        return FAILURE;
+    }
+    zend_string_release(name);
+    return SUCCESS;
+fail:
+    zval_ptr_dtor(&recs);
+    zend_string_release(name);
+    return FAILURE;
+}
+
+/* Fisher-Yates shuffle of a list */
+static void shuffle_list(zval *list)
+{
+    zval *v;
+    int n = 0;
+    zval *a = safe_emalloc(zend_hash_num_elements(Z_ARRVAL_P(list)) + 1, sizeof(zval), 0);
+    ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(list), v) { ZVAL_COPY(&a[n], v); n++; } ZEND_HASH_FOREACH_END();
+    for (int i = n - 1; i > 0; i--) {
+        int j = (int) php_mt_rand_range(0, i);
+        zval t = a[i]; a[i] = a[j]; a[j] = t;
+    }
+    zend_hash_clean(Z_ARRVAL_P(list));
+    for (int i = 0; i < n; i++) add_next_index_zval(list, &a[i]);
+    efree(a);
+}
+
+static void srv_set_interval(swm_client *c, zend_long ttl)
+{
+    int64_t iv = ttl > 0 ? (int64_t) ttl * 1000000 : g_srv_min_rescan;
+    c->srv_interval = iv < g_srv_min_rescan ? g_srv_min_rescan : iv;
+    c->srv_last = swm_now_us();
+}
+
+static int resolve_srv(swm_client *c, zend_string *host, swm_error *err)
+{
+    zval hosts, recs, *rec, *pair;
+    zend_long ttl;
+    zend_string *suffix = opt_str(c, "srvallowedhostssuffix");
+    int ntxt = 0;
+    c->srv_host = srv_normalize(ZSTR_VAL(host), ZSTR_LEN(host));
+    if (!c->srv_host || !srv_labels_ok(c->srv_host)) {
+        if (suffix) zend_string_release(suffix);
+        swm_error_set(err, SWM_ERR_ARG, 0, "Invalid URI: the mongodb+srv host name is invalid");
+        return FAILURE;
+    }
+    if (suffix && Z_TYPE(c->srv_validator) != IS_UNDEF) {
+        zend_string_release(suffix);
+        swm_error_set(err, SWM_ERR_ARG, 0, "srvAllowedHostsSuffix and the \"srvHostValidator\" driver option are mutually exclusive");
+        return FAILURE;
+    }
+    if (suffix) {
+        c->srv_suffix = srv_allowed_suffix(suffix, err);
+        zend_string_release(suffix);
+        if (!c->srv_suffix) return FAILURE;
+    } else if (Z_TYPE(c->srv_validator) == IS_UNDEF) {
+        /* three or more labels: the domain name is all but the first one; one or two: the whole host name (a
+         * returned host then has at least one more label) */
+        const char *dot = memchr(ZSTR_VAL(c->srv_host), '.', ZSTR_LEN(c->srv_host));
+        zend_bool three = dot && memchr(dot + 1, '.', ZSTR_VAL(c->srv_host) + ZSTR_LEN(c->srv_host) - dot - 1);
+        c->srv_suffix = three ? zend_string_init(dot, ZSTR_VAL(c->srv_host) + ZSTR_LEN(c->srv_host) - dot, 0)
+                              : zend_strpprintf(0, ".%s", ZSTR_VAL(c->srv_host));
+    }
+    if (srv_lookup(c, 1, &hosts, &ttl, err) == FAILURE) { zval_ptr_dtor(&hosts); return FAILURE; }
+
+    /* TXT record: default authSource / replicaSet / loadBalanced; the URI and the driver options win */
+    if (dns_query("TXT", c->srv_host, &recs) == SUCCESS) {
+        ZEND_HASH_FOREACH_VAL(Z_ARRVAL(recs), rec) {
+            zval *txt = hfind(rec, "txt"), *entries = hfind(rec, "entries"), saved;
+            smart_str t = {0};
+            const char *p, *e;
+            if (entries && Z_TYPE_P(entries) == IS_ARRAY) {
+                zval *part;
+                ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(entries), part) if (Z_TYPE_P(part) == IS_STRING) smart_str_append(&t, Z_STR_P(part)); ZEND_HASH_FOREACH_END();
+            } else if (txt && Z_TYPE_P(txt) == IS_STRING) {
+                smart_str_append(&t, Z_STR_P(txt));
+            } else {
+                continue;
+            }
+            smart_str_0(&t);
+            if (++ntxt > 1) {
+                smart_str_free(&t);
+                swm_error_set(err, SWM_ERR_ARG, 0, "Invalid TXT record for \"%s\": more than one TXT record", ZSTR_VAL(c->srv_host));
+                goto txt_fail;
+            }
+            p = t.s ? ZSTR_VAL(t.s) : "";
+            e = p + (t.s ? ZSTR_LEN(t.s) : 0);
+            /* only authSource, replicaSet and loadBalanced, each as key=value */
+            for (const char *q = p; q < e;) {
+                const char *amp = q, *eq;
+                while (amp < e && *amp != '&') amp++;
+                eq = memchr(q, '=', amp - q);
+                if (!eq || eq == q || eq + 1 == amp
+                    || !((eq - q == 10 && !strncasecmp(q, "authSource", 10)) || (eq - q == 10 && !strncasecmp(q, "replicaSet", 10))
+                         || (eq - q == 12 && !strncasecmp(q, "loadBalanced", 12)))) {
+                    smart_str_free(&t);
+                    swm_error_set(err, SWM_ERR_ARG, 0, "Invalid TXT record for \"%s\": only authSource, replicaSet and loadBalanced may be set, as key=value", ZSTR_VAL(c->srv_host));
+                    goto txt_fail;
+                }
+                if (eq - q == 12) {
+                    const char *v = eq + 1;
+                    size_t vl = amp - v;
+                    if (!((vl == 4 && !strncasecmp(v, "true", 4)) || (vl == 5 && !strncasecmp(v, "false", 5)))) {
+                        smart_str_free(&t);
+                        swm_error_set(err, SWM_ERR_ARG, 0, "Invalid TXT record for \"%s\": loadBalanced must be true or false", ZSTR_VAL(c->srv_host));
+                        goto txt_fail;
+                    }
+                }
+                q = amp + 1;
+            }
+            ZVAL_COPY(&saved, &c->options);
+            SEPARATE_ARRAY(&c->options);
+            (void) parse_query(c, p, e - p);
+            zend_hash_merge(Z_ARRVAL(c->options), Z_ARRVAL(saved), zval_add_ref, 1);
+            zval_ptr_dtor(&saved);
+            smart_str_free(&t);
+        } ZEND_HASH_FOREACH_END();
+        zval_ptr_dtor(&recs);
+    }
+
+    /* srvMaxHosts: checked after the TXT record */
+    {
         zend_long maxh = opt_long(c, "srvmaxhosts", 0);
+        zval list;
+        int added = 0;
         if (maxh > 0 && opt(c, "replicaset")) {
+            zval_ptr_dtor(&hosts);
             swm_error_set(err, SWM_ERR_ARG, 0, "srvMaxHosts cannot be combined with replicaSet");
             return FAILURE;
         }
-        if (maxh > 0 && c->nservers > maxh) {
-            for (int i = c->nservers - 1; i > 0; i--) {
-                int j = (int) php_mt_rand_range(0, i);
-                swm_server *t = c->servers[i];
-                c->servers[i] = c->servers[j];
-                c->servers[j] = t;
-            }
-            while (c->nservers > maxh) server_release(c->servers[--c->nservers]);
+        if (maxh > 0 && opt_bool(c, "loadbalanced", 0)) {
+            zval_ptr_dtor(&hosts);
+            swm_error_set(err, SWM_ERR_ARG, 0, "srvMaxHosts cannot be combined with loadBalanced=true");
+            return FAILURE;
         }
-    }
-    /* TXT record may carry authSource / replicaSet / loadBalanced */
-    ZVAL_STR_COPY(&args[0], host);
-    ZVAL_LONG(&args[1], dns_const("DNS_TXT"));
-    if (swm_call_function("dns_get_record", &ret, 2, args) == SUCCESS && Z_TYPE(ret) == IS_ARRAY) {
-        ZEND_HASH_FOREACH_VAL(Z_ARRVAL(ret), rec) {
-            zval *txt = hfind(rec, "txt");
-            if (txt && Z_TYPE_P(txt) == IS_STRING) {
-                zval saved;
-                ZVAL_COPY(&saved, &c->options);
-                SEPARATE_ARRAY(&c->options);
-                (void) parse_query(c, Z_STRVAL_P(txt), Z_STRLEN_P(txt));
-                /* explicit URI options win over TXT options */
-                zend_hash_merge(Z_ARRVAL(c->options), Z_ARRVAL(saved), zval_add_ref, 1);
-                zval_ptr_dtor(&saved);
-            }
+        array_init(&list);
+        ZEND_HASH_FOREACH_VAL(Z_ARRVAL(hosts), pair) { Z_ADDREF_P(pair); add_next_index_zval(&list, pair); } ZEND_HASH_FOREACH_END();
+        if (maxh > 0 && zend_hash_num_elements(Z_ARRVAL(list)) > (uint32_t) maxh) shuffle_list(&list);
+        ZEND_HASH_FOREACH_VAL(Z_ARRVAL(list), pair) {
+            if (maxh > 0 && added >= maxh) break;
+            add_server(c, Z_STR_P(zend_hash_index_find(Z_ARRVAL_P(pair), 0)), (int) Z_LVAL_P(zend_hash_index_find(Z_ARRVAL_P(pair), 1)), 0);
+            added++;
         } ZEND_HASH_FOREACH_END();
+        zval_ptr_dtor(&list);
     }
-    zval_ptr_dtor(&args[0]);
-    zval_ptr_dtor(&ret);
+    zval_ptr_dtor(&hosts);
+    srv_set_interval(c, ttl);
     if (!opt(c, "tls") && !opt(c, "ssl")) {
-        zval t;
-        ZVAL_TRUE(&t);
-        zend_hash_str_update(Z_ARRVAL(c->options), ZEND_STRL("tls"), &t);
+        zval tv;
+        ZVAL_TRUE(&tv);
+        zend_hash_str_update(Z_ARRVAL(c->options), ZEND_STRL("tls"), &tv);
     }
     return SUCCESS;
+txt_fail:
+    zval_ptr_dtor(&recs);
+    zval_ptr_dtor(&hosts);
+    return FAILURE;
+}
+
+/* SRV polling for mongos discovery: before a scan of a Sharded or Unknown topology once rescanSRVIntervalMS has
+ * passed. Unverified hosts are left out; a failed lookup changes nothing and retries after heartbeatFrequencyMS. */
+static void srv_rescan(swm_client *c)
+{
+    zval hosts, add, *pair;
+    zend_long ttl, maxh = opt_long(c, "srvmaxhosts", 0);
+    swm_error err;
+    int have = 0;
+    if (!c->srv_host || c->load_balanced || c->direct || (c->topo != TOPO_SHARDED && c->topo != TOPO_UNKNOWN)) return;
+    if (swm_now_us() - c->srv_last < c->srv_interval) return;
+    swm_error_init(&err);
+    if (srv_lookup(c, 0, &hosts, &ttl, &err) == FAILURE) {
+        zval_ptr_dtor(&hosts);
+        swm_error_clear(&err);
+        c->srv_interval = c->heartbeat;
+        c->srv_last = swm_now_us();
+        return;
+    }
+    /* hosts gone from DNS leave; the others stay as they are */
+    for (int i = 0; i < c->nservers; i++) {
+        swm_server *s = c->servers[i];
+        zend_string *key;
+        if (s->removed) continue;
+        key = zend_strpprintf(0, "%s:%d", ZSTR_VAL(s->host), s->port);
+        if (zend_hash_exists(Z_ARRVAL(hosts), key)) { zend_hash_del(Z_ARRVAL(hosts), key); have++; }
+        else remove_server(s);
+        zend_string_release(key);
+    }
+    array_init(&add);
+    ZEND_HASH_FOREACH_VAL(Z_ARRVAL(hosts), pair) { Z_ADDREF_P(pair); add_next_index_zval(&add, pair); } ZEND_HASH_FOREACH_END();
+    if (maxh > 0) shuffle_list(&add);
+    ZEND_HASH_FOREACH_VAL(Z_ARRVAL(add), pair) {
+        if (maxh > 0 && have >= maxh) break;
+        add_server(c, Z_STR_P(zend_hash_index_find(Z_ARRVAL_P(pair), 0)), (int) Z_LVAL_P(zend_hash_index_find(Z_ARRVAL_P(pair), 1)), 0);
+        have++;
+    } ZEND_HASH_FOREACH_END();
+    zval_ptr_dtor(&add);
+    zval_ptr_dtor(&hosts);
+    srv_set_interval(c, ttl);
 }
 
 static int parse_read_pref(zval *v, readpref *rp, swm_error *err);
@@ -786,6 +1218,10 @@ static int interpret_options(swm_client *c, zend_bool srv, swm_error *err)
     zend_long l;
     zval *v;
 
+    if (!srv && (opt(c, "srvservicename") || opt(c, "srvmaxhosts") || opt(c, "srvallowedhostssuffix"))) {
+        swm_error_set(err, SWM_ERR_ARG, 0, "srvServiceName, srvMaxHosts and srvAllowedHostsSuffix require a mongodb+srv URI");
+        return FAILURE;
+    }
     c->connect_timeout = opt_long(c, "connecttimeoutms", 10000) * 1000;
     c->socket_timeout = opt_long(c, "sockettimeoutms", 0) * 1000;
     c->sst = opt_long(c, "serverselectiontimeoutms", 30000) * 1000;
@@ -3675,6 +4111,7 @@ static void topology_scan(swm_client *c)
     }
     c->scanning = 1;
     swm_client_addref(c);
+    srv_rescan(c);
     for (round = 0; round < 3 && !c->closed; round++) {
         int n = c->nservers, k = 0;
         swm_server **snap = emalloc(sizeof(swm_server *) * (n + 1));
@@ -5136,6 +5573,23 @@ swm_client *swm_client_create(zend_string *uri, zval *uri_options, zval *driver_
             if (Z_TYPE_P(p) == IS_TRUE || Z_TYPE_P(p) == IS_FALSE) c->api_deprecation = Z_TYPE_P(p) == IS_TRUE;
         }
     }
+    ZVAL_UNDEF(&c->srv_validator);
+    if (driver_options && Z_TYPE_P(driver_options) == IS_ARRAY) {
+        zval *cb = hfind(driver_options, "srvHostValidator");
+        if (cb && Z_TYPE_P(cb) != IS_NULL) {
+            if (!zend_is_callable(cb, 0, NULL)) {
+                swm_error_set(err, SWM_ERR_ARG, 0, "Expected \"srvHostValidator\" driver option to be callable");
+                swm_client_release(c);
+                return NULL;
+            }
+            if (!(ZSTR_LEN(uri) >= 14 && !strncmp(ZSTR_VAL(uri), "mongodb+srv://", 14))) {
+                swm_error_set(err, SWM_ERR_ARG, 0, "The \"srvHostValidator\" driver option requires a mongodb+srv URI");
+                swm_client_release(c);
+                return NULL;
+            }
+            ZVAL_COPY(&c->srv_validator, cb);
+        }
+    }
     if (parse_uri(c, uri, uri_options, err) == FAILURE) {
         swm_client_release(c);
         return NULL;
@@ -5329,6 +5783,9 @@ void swm_client_release(swm_client *c)
     REL(c->oidc_token); REL(c->aws_key); REL(c->aws_secret); REL(c->aws_token); REL(c->persist_key);
     zval_ptr_dtor(&c->auth_props);
     zval_ptr_dtor(&c->oidc_callback);
+    zval_ptr_dtor(&c->srv_validator);
+    if (c->srv_host) zend_string_release(c->srv_host);
+    if (c->srv_suffix) zend_string_release(c->srv_suffix);
     zval_ptr_dtor(&c->max_election_id);
 #undef REL
     zval_ptr_dtor(&c->options);
@@ -5374,6 +5831,7 @@ void swm_client_rinit(void)
 void swm_client_close_all(void)
 {
     g_shutting_down = 1;
+    swm_dns_stub(NULL, 0);
     for (int i = 0; i < g_nclients; i++) persist_park(g_clients[i]);
     for (int i = 0; i < g_nclients; i++) swm_client_close(g_clients[i]);
     if (Z_TYPE(g_global_subs) == IS_ARRAY) zval_ptr_dtor(&g_global_subs);
