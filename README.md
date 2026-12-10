@@ -760,6 +760,7 @@ GitHub Actions runs every suite on Linux x86_64 for each push, across PHP 8.1–
 ## Limitations
 
 - `tlsCRLFile` is not supported.
+- Server monitoring polls: a server is checked with `hello` when a check is due (`heartbeatFrequencyMS`) or after an error, never over the streaming protocol. A new primary after a planned step-down is therefore found by the first operation that reaches the old one, or by the next due check, not pushed by the server.
 - ZTS (thread-safe) PHP builds are not supported.
 - libkrb5 opens its own sockets, which no runtime can hook. So the Kerberos ticket exchange (only when a new connection is opened) briefly blocks the worker.
 - Under AMPHP and ReactPHP host names are resolved with the system resolver (`getaddrinfo`), which blocks briefly when a new connection is opened, as in PHP's own stream functions.

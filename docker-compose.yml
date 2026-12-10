@@ -26,6 +26,9 @@ services:
 
   mongo-auth:
     image: mongo:7
+    # the image's init step sometimes fails to stop its temporary mongod; the data is already written, so a restart
+    # skips init and comes up normally
+    restart: on-failure:3
     environment:
       MONGO_INITDB_ROOT_USERNAME: root
       MONGO_INITDB_ROOT_PASSWORD: secret
@@ -86,6 +89,7 @@ services:
     build: { context: ./docker, dockerfile: krb-mongo/Dockerfile }
     hostname: krb-mongo
     depends_on: [kdc]
+    restart: on-failure:3 # same init flake as mongo-auth
     environment:
       MONGODB_INITDB_ROOT_USERNAME: root
       MONGODB_INITDB_ROOT_PASSWORD: secret

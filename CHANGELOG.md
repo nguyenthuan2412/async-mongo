@@ -205,6 +205,10 @@ total time spent retrying is still what you want.
 - The Docker health checks of the test servers stop once the servers are up. Each check ran `mongosh`, whose commands
   (an `aggregate` among them) used up the fail points of the tests running at that moment: the cause of the rare
   failures of fail point tests in CI.
+- The test containers whose image runs an init step (`mongo-auth`, `krb-mongo`) restart when that step fails to stop
+  its temporary `mongod`, a sporadic failure of the official image that aborted whole CI jobs.
+- Not run: `rediscover-quickly-after-step-down` expects the streaming server monitoring protocol, which this driver does
+  not implement (see Limitations in the README).
 
 ## 1.0.0
 

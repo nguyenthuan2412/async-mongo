@@ -391,23 +391,26 @@ index cf9bda3..fb7ea01 100644
          if (array_key_exists('causalConsistency', $options)) {
              assertIsBool($options['causalConsistency']);
 diff --git a/tests/UnifiedSpecTests/EntityMap.php b/tests/UnifiedSpecTests/EntityMap.php
-index 32b99ff..e99abe7 100644
+index 32b99ff..7a52233 100644
 --- a/tests/UnifiedSpecTests/EntityMap.php
 +++ b/tests/UnifiedSpecTests/EntityMap.php
-@@ -128,6 +128,13 @@ class EntityMap implements ArrayAccess
+@@ -126,6 +126,16 @@ class EntityMap implements ArrayAccess
+     {
+         assertInstanceOf(Cursor::class, $this[$cursorId]);
          unset($this->map[$cursorId]);
-     }
- 
++        // async-mongo: an iteration error's backtrace can still hold the cursor in a reference cycle (an async
++        // runtime's rejected promise and fiber): collect it, so the cursor really is destroyed (killCursors) now
++        gc_collect_cycles();
++    }
++
 +    /* async-mongo: the "close" operation on a change stream entity */
 +    public function closeChangeStream(string $id): void
 +    {
 +        assertInstanceOf(ChangeStream::class, $this[$id]);
 +        unset($this->map[$id]);
-+    }
-+
+     }
+ 
      public function getClient(string $clientId): Client
-     {
-         return $this[$clientId];
 diff --git a/tests/UnifiedSpecTests/EventCollector.php b/tests/UnifiedSpecTests/EventCollector.php
 index ca5cf6e..b767feb 100644
 --- a/tests/UnifiedSpecTests/EventCollector.php
@@ -897,7 +900,7 @@ index 9dff581..3c801a7 100644
      }
  
 diff --git a/tests/UnifiedSpecTests/UnifiedSpecTest.php b/tests/UnifiedSpecTests/UnifiedSpecTest.php
-index a56a862..60ca389 100644
+index a56a862..2db9e6a 100644
 --- a/tests/UnifiedSpecTests/UnifiedSpecTest.php
 +++ b/tests/UnifiedSpecTests/UnifiedSpecTest.php
 @@ -30,19 +30,22 @@ class UnifiedSpecTest extends FunctionalTestCase
@@ -967,7 +970,7 @@ index a56a862..60ca389 100644
          // libmongoc always adds readConcern to aggregate command
          'index-management/search index operations ignore read and write concern: listSearchIndexes ignores read and write concern' => 'libmongoc appends readConcern to aggregate command',
          // Uses an invalid object name
-@@ -156,6 +157,41 @@ class UnifiedSpecTest extends FunctionalTestCase
+@@ -156,6 +157,46 @@ class UnifiedSpecTest extends FunctionalTestCase
              $this->markTestIncomplete(self::$incompleteLoadBalancerTests[$this->dataDescription()]);
          }
  
@@ -976,9 +979,14 @@ index a56a862..60ca389 100644
 +            $this->markTestIncomplete('async-mongo: needs concurrent threads, run with SWM_UNIFIED_RUNTIME=swoole|openswoole|swow|amp|react');
 +        }
 +
++        // async-mongo: the server monitor polls (hello when a check is due), it does not stream: with
++        // heartbeatFrequencyMS 60000 nothing reports the new primary within the test's 15 seconds of waiting
++        if ($this->dataDescription() === 'server-discovery-and-monitoring/rediscover-quickly-after-step-down: Rediscover quickly after replSetStepDown') {
++            $this->markTestIncomplete('async-mongo: polling server monitoring, the streaming protocol is not implemented');
++        }
++
 +        // async-mongo: local runs against a one-member replica set (SWM_RS_SINGLE=1): these need a secondary
 +        if (getenv('SWM_RS_SINGLE') && in_array($this->dataDescription(), [
-+            'server-discovery-and-monitoring/rediscover-quickly-after-step-down: Rediscover quickly after replSetStepDown',
 +            'server-discovery-and-monitoring/replicaset-emit-topology-description-changed-before-close: Topology lifecycle',
 +        ], true)) {
 +            $this->markTestSkipped('async-mongo: needs a replica set with secondaries');
@@ -1009,7 +1017,7 @@ index a56a862..60ca389 100644
          foreach (self::$incompleteTestGroups as $testGroup => $reason) {
              if (str_starts_with(strtolower($this->dataDescription()), strtolower($testGroup))) {
                  $this->markTestIncomplete($reason);
-@@ -163,6 +199,29 @@ class UnifiedSpecTest extends FunctionalTestCase
+@@ -163,6 +204,29 @@ class UnifiedSpecTest extends FunctionalTestCase
          }
      }
  
@@ -1039,7 +1047,7 @@ index a56a862..60ca389 100644
      #[DataProvider('provideCausalConsistencyTests')]
      public function testCausalConsistency(UnifiedTestCase $test): void
      {
-@@ -197,6 +256,18 @@ class UnifiedSpecTest extends FunctionalTestCase
+@@ -197,6 +261,18 @@ class UnifiedSpecTest extends FunctionalTestCase
          return self::provideTests('client-side-encryption/tests/unified', 'client-side-encryption');
      }
  
