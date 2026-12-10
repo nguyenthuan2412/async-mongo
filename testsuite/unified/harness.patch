@@ -169,6 +169,31 @@ index aa057fb..1404263 100644
              return;
          }
  
+diff --git a/tests/UnifiedSpecTests/ExpectedError.php b/tests/UnifiedSpecTests/ExpectedError.php
+index 0927014..1d96377 100644
+--- a/tests/UnifiedSpecTests/ExpectedError.php
++++ b/tests/UnifiedSpecTests/ExpectedError.php
+@@ -163,7 +163,7 @@ final class ExpectedError
+             return;
+         }
+ 
+-        assertNotNull($e);
++        assertNotNull($e, 'The operation did not fail' . SwmDiag::dump());
+ 
+         if (isset($this->isClientError)) {
+             $this->assertIsClientError($e);
+diff --git a/tests/UnifiedSpecTests/ManagesFailPointsTrait.php b/tests/UnifiedSpecTests/ManagesFailPointsTrait.php
+index 2680e89..7c95615 100644
+--- a/tests/UnifiedSpecTests/ManagesFailPointsTrait.php
++++ b/tests/UnifiedSpecTests/ManagesFailPointsTrait.php
+@@ -23,6 +23,7 @@ trait ManagesFailPointsTrait
+ 
+         $operation = new DatabaseCommand('admin', $failPoint);
+         $operation->execute($server);
++        SwmDiag::failPoint($failPoint, $server);
+ 
+         if ($failPoint->mode !== 'off') {
+             $this->failPointsAndServers[] = [$failPoint->configureFailPoint, $server];
 diff --git a/tests/UnifiedSpecTests/Operation.php b/tests/UnifiedSpecTests/Operation.php
 index 8f9c645..45a2a81 100644
 --- a/tests/UnifiedSpecTests/Operation.php

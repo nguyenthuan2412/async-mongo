@@ -173,6 +173,7 @@ final class SwmThread
     /** Runs one test inside the scheduler of SWM_UNIFIED_RUNTIME; exceptions are carried out and rethrown. */
     public static function runTest(callable $fn): void
     {
+        SwmDiag::reset();
         $error = null;
         $wrapped = function () use ($fn, &$error) {
             try {
