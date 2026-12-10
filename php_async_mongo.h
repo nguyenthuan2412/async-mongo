@@ -251,6 +251,9 @@ typedef struct {
     zval current; /* decoded current document */
     zend_long key;
     zend_long batch_size;
+    zend_long limit;     /* find's positive limit (0 = none): getMore asks for no more than what is left of it */
+    zend_long getmore_max_time; /* Command option maxTimeMS: maxTimeMS of the getMores (run cursor command) */
+    zend_long received;  /* documents received so far */
     zend_long max_await;
     zend_bool tailable;
     zend_bool advanced;
@@ -343,6 +346,7 @@ void swm_client_remove_subscriber(swm_client *c, zval *sub);
 void swm_client_task(zend_long id, zend_string *address, zend_long kind);
 int swm_client_pool_stats(swm_client *c, zend_string *address, zval *out);
 void swm_client_pool_test(swm_client *c, zend_string *op, zval *arg, zval *ret, swm_error *err);
+void swm_client_sdam_test(swm_client *c, zend_string *op, zval *arg, zval *ret, swm_error *err);
 void swm_conn_unpin(swm_client *c, void *conn, zend_bool close);
 zend_bool swm_client_load_balanced(swm_client *c);
 int64_t swm_client_timeout_us(swm_client *c); /* client timeoutMS in us, 0 = none */
@@ -407,6 +411,7 @@ const char *swm_rt_name(int kind);
 int swm_rt_parse(const char *name, size_t len);
 int swm_rt_current(void);
 zend_bool swm_rt_polling(int kind);
+zend_bool swm_rt_can_suspend(void);
 int swm_rt_spawn(const char *fn, uint32_t argc, zval *argv);
 int swm_rt_wait(int kind, php_stream *stream, zend_bool write, int64_t timeout_us);
 /* Wake-up handles for the current runtime: a binary semaphore. new: FAILURE when the runtime cannot park (blocking

@@ -181,6 +181,14 @@ zend_bool swm_rt_polling(int kind)
     return kind == SWM_RT_REVOLT || kind == SWM_RT_REACT;
 }
 
+/* A task of the runtime may wait here. Not on a Fiber based runtime where PHP forbids switching Fibers, e.g. in a
+ * destructor called by the cycle collector before PHP 8.4: a wait would fall back to a blocking poll that holds the
+ * whole event loop, so whatever it waits for (a pooled connection another task holds) never comes. */
+zend_bool swm_rt_can_suspend(void)
+{
+    return !(zend_fiber_switch_blocked() && swm_rt_polling(swm_rt_current()));
+}
+
 /* Connect (and TLS handshake) through the event loop with a non blocking socket. Not when Swow is loaded: Swow
  * implements the socket streams itself and cannot drive a non blocking handshake from a Fiber, so the connection
  * is made the usual (Swow hooked) way and only the reads and writes go through the loop. */
@@ -210,8 +218,11 @@ static const char loop_glue[] =
     "    }\n"
     "    public static function revoltSleep(int $us): void {\n"
     "        $s = \\Revolt\\EventLoop::getSuspension();\n"
-    "        \\Revolt\\EventLoop::delay($us / 1e6, fn () => $s->resume());\n"
-    "        $s->suspend();\n"
+    "        $done = false;\n"
+    "        /* if the suspension fails or ends another way, the timer must not resume it later */\n"
+    "        $t = \\Revolt\\EventLoop::delay($us / 1e6, function () use (&$done, $s) { if (!$done) { $done = true; $s->resume(); } });\n"
+    "        try { $s->suspend(); }\n"
+    "        finally { $done = true; \\Revolt\\EventLoop::cancel($t); }\n"
     "    }\n"
     "    public static function revoltSpawn(callable $fn, mixed ...$args): void {\n"
     "        /* its own Fiber, like Amp\\\\async(): the task suspends on its own, not on the loop's callback fiber */\n"

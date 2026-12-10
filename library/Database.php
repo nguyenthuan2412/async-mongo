@@ -111,6 +111,30 @@ class Database
         return (new DatabaseCommand($this->databaseName, $command, $options))->execute($server);
     }
 
+    /**
+     * Runs a command that returns a cursor (e.g. find, aggregate, listCollections, checkMetadataConsistency) and returns
+     * that cursor, iterated with getMore. Options: readPreference, session, timeoutMS, timeoutMode, typeMap, and for
+     * the getMore commands batchSize, maxTimeMS, comment, cursorType ("tailable" or "tailableAwait").
+     */
+    public function runCursorCommand(array|object $command, array $options = []): CursorInterface
+    {
+        $options = $this->withTimeout($options);
+        if (!isset($options['typeMap'])) $options['typeMap'] = $this->typeMap;
+        $server = Functions::selectServer($this->manager, $options);
+        return (new \AsyncMongo\Operation\RunCursorCommand($this->databaseName, $command, $options))->execute($server);
+    }
+
+    /** The collections of this database as Collection objects (listCollections) */
+    public function listCollectionObjects(array $options = []): \Iterator
+    {
+        $infos = $this->listCollections($options);
+        $opts = ['typeMap' => $this->typeMap, 'readConcern' => $this->readConcern, 'readPreference' => $this->readPreference,
+            'writeConcern' => $this->writeConcern];
+        return (function () use ($infos, $opts) {
+            foreach ($infos as $info) yield $this->selectCollection($info->getName(), $opts);
+        })();
+    }
+
     public function createCollection(string $collectionName, array $options = []): array|object
     {
         $options = $this->withTimeout($options);

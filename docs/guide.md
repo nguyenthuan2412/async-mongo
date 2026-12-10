@@ -149,6 +149,9 @@ foreach ($client->listDatabaseNames() as $name) echo $name, PHP_EOL;
 $db->renameCollection('logs', 'logs_old');
 $db->dropCollection('logs_old');
 $db->command(['ping' => 1])->toArray();           // any database command
+
+// a command that returns a cursor, iterated with getMore (the options apply to the getMores)
+foreach ($db->runCursorCommand(['find' => 'items', 'batchSize' => 100], ['batchSize' => 500]) as $doc) { /* ... */ }
 ```
 
 `withOptions()` returns a copy with other defaults. Nothing changes on the original object:
@@ -343,6 +346,7 @@ $items->createIndexes([
 foreach ($items->listIndexes() as $index) {
     echo $index->getName(), ' ', json_encode($index->getKey()), PHP_EOL;
 }
+$names = iterator_to_array($items->listIndexNames());   // ['_id_', 'sku_1', ...]
 $items->dropIndex('sku_1');
 ```
 
@@ -448,6 +452,9 @@ try {
 **Other kinds of session**:
 - **Causal consistency** (the default for explicit sessions): a read in the session sees the session's earlier writes, even on a secondary.
 - **Snapshot reads**: `$client->startSession(['snapshot' => true])` reads every query from the same point in time.
+  `$session->getSnapshotTime()` returns that point in time (after the first read), and another session can read at
+  the same time with `$client->startSession(['snapshot' => true, 'snapshotTime' => $time])`. Snapshot reads need
+  MongoDB 5.0.
 
 One session belongs to one coroutine at a time. Do not use the same session from two coroutines concurrently.
 

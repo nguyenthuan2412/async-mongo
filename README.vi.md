@@ -72,11 +72,12 @@ socket sang non-blocking và chờ qua event loop.
 
 | | |
 |---|---|
-| PHP | 8.1 trở lên, bản NTS (không hỗ trợ ZTS). CI chạy PHP 8.3 |
+| PHP | 8.1 trở lên, bản NTS (không hỗ trợ ZTS). CI chạy PHP 8.1 đến 8.5 |
 | Hệ điều hành | Linux, macOS (x86_64 và arm64) |
+| MongoDB | 4.4 trở lên: replica set, sharded cluster, server đơn, load balancer (5.0+). CI chạy unified spec test với MongoDB 4.4, 5.0, 6.0, 7.0 và 8.0 |
 | Runtime async (không bắt buộc) | Swoole 5.1 / 6.x, OpenSwoole 22+, Swow 1.x / 2.x, AMPHP v3 (`amphp/amp`) hoặc ReactPHP (`react/async` 4). Muốn dùng TLS với Swoole / OpenSwoole thì extension phải được build kèm OpenSSL: `pecl install -D 'enable-openssl="yes"' swoole` |
 | zlib | bắt buộc |
-| Tuỳ chọn | `ext-intl` (SASLprep cho mật khẩu có ký tự ngoài ASCII), `ext-zstd` (nén zstd), MIT Kerberos (GSSAPI), libmongocrypt ≥ 1.8 (CSFLE / Queryable Encryption) |
+| Tuỳ chọn | `ext-intl` (SASLprep cho mật khẩu có ký tự ngoài ASCII), `ext-zstd` (nén zstd), MIT Kerberos (GSSAPI), libmongocrypt ≥ 1.8 (CSFLE / Queryable Encryption; cần 1.13+ cho retry KMS, `keyExpirationMS`, `$lookup` và `bulkWrite` của client có mã hoá) |
 
 ## Cài đặt
 
@@ -134,7 +135,7 @@ Tuỳ chọn khi build (đều không bắt buộc; `auto` tự bật tính năn
 | Tuỳ chọn | Cần | Bật tính năng |
 |---|---|---|
 | `--with-async-mongo-gssapi[=DIR]` | MIT Kerberos (`libkrb5-dev`, `brew install krb5`) | `authMechanism=GSSAPI` |
-| `--with-async-mongo-mongocrypt[=DIR]` | libmongocrypt ≥ 1.8 (tìm qua pkg-config hoặc truyền prefix) | `ClientEncryption`, `autoEncryption` |
+| `--with-async-mongo-mongocrypt[=DIR]` | libmongocrypt ≥ 1.8, nên dùng 1.13+ (tìm qua pkg-config hoặc truyền prefix) | `ClientEncryption`, `autoEncryption` |
 
 ```sh
 ./build.sh --with-async-mongo-gssapi --with-async-mongo-mongocrypt=/opt/libmongocrypt
@@ -318,6 +319,7 @@ Nếu cài cả AMPHP lẫn ReactPHP mà bạn dùng ReactPHP, hãy đặt `ini_
 **Library (PHP nhúng sẵn, API của mongodb/mongodb)**
 - `Client`, `Database`, `Collection`: CRUD, bulkWrite, aggregate, countDocuments, distinct, findOneAndX, index và search index, explain, watch.
 - `ChangeStream` tự nối lại khi lỗi, `GridFS\Bucket` kèm stream wrapper `gridfs://`, và `ClientBulkWrite`.
+- Ngoài API của mongodb/mongodb: `Database::runCursorCommand()` (chạy mọi command trả về cursor, duyệt tiếp bằng `getMore`; `batchSize`, `maxTimeMS`, `comment` và `cursorType` áp cho các lần getMore), `Collection::listIndexNames()`, `Database::listCollectionObjects()`, `Client::listDatabaseObjects()`, và `Session::getSnapshotTime()` cùng tuỳ chọn session `snapshotTime` (đọc snapshot tại một cluster time cho trước).
 - `Operation\*` và `Model\*`.
 
 **Kết nối**
@@ -326,7 +328,7 @@ Nếu cài cả AMPHP lẫn ReactPHP mà bạn dùng ReactPHP, hãy đặt `ini_
 - Read preference có tags, `maxStalenessSeconds` và cửa sổ độ trễ.
 - Retryable read/write, tự thử lại có giãn cách khi server quá tải (Client Backpressure: `maxAdaptiveRetries`, `enableOverloadRetargeting`), causal consistency, snapshot session, `timeoutMS` (CSOT), Stable API, ghi không chờ phản hồi bằng `moreToCome`.
 - Nén zlib, zstd, snappy; TLS; SOCKS5 proxy.
-- Theo dõi topology bằng coroutine chạy nền, nên request không bao giờ phải chờ heartbeat.
+- Theo dõi topology bằng coroutine chạy nền, nên request không bao giờ phải chờ heartbeat. Việc dò topology tuân theo đặc tả SDAM (nhận ra primary cũ qua `setVersion` / `electionId`, `topologyVersion`, kiểm tra wire version).
 - [Connection pool](#connection-pool) cho từng server theo đặc tả CMAP: `maxPoolSize`, `minPoolSize`, `maxConnecting`, `maxIdleTimeMS`, `waitQueueTimeoutMS`, hàng đợi công bằng và event của pool.
 - [Giữ connection qua các request](#php-fpm-và-các-web-server-khác) với php-fpm, Apache và `php -S`.
 
@@ -396,6 +398,20 @@ process giữa các request, xem [PHP-FPM và các web server khác](#php-fpm-v�
 
 Nếu bạn dùng `timeoutMS` thì nó giới hạn toàn bộ thao tác, tính cả thời gian chờ connection. Khi đã đặt `timeoutMS`
 thì nó được dùng thay cho `waitQueueTimeoutMS`.
+
+`timeoutMS` (client-side operations timeout) có thể đặt trong URI, làm tuỳ chọn của `Database`, `Collection` hoặc
+`GridFS\Bucket`, làm `defaultTimeoutMS` của session, và cho từng thao tác; giá trị ở gần nhất được dùng, `0` là không
+giới hạn. Read/write retryable được thử lại cho đến khi hết hạn, và các tuỳ chọn cũ `maxTimeMS`, `wTimeoutMS`,
+`socketTimeoutMS` bị bỏ qua khi đã đặt nó. Với cursor, `timeoutMode` chọn phạm vi áp dụng: `cursorLifetime` (mặc định:
+cả cursor lẫn mọi lần `getMore`) hoặc `iteration` (từng batch, mặc định của tailable cursor và change stream).
+`withTransaction()` chạy trong một `timeoutMS` duy nhất. Thao tác GridFS không nhận `timeoutMS` riêng từng lần gọi: mỗi
+command của nó dùng giá trị của bucket.
+
+```php
+$users = $client->selectCollection('app', 'users', ['timeoutMS' => 2000]);
+$users->findOne(['_id' => $id]);                                  // trong 2 s, tính cả các lần retry
+$cursor = $users->find([], ['timeoutMS' => 500, 'timeoutMode' => 'iteration']);   // 500 ms mỗi batch
+```
 
 ```php
 $client = new AsyncMongo\Client(
@@ -716,8 +732,10 @@ Lệnh trên dựng đủ môi trường test:
 | `testsuite/bson_corpus.php` | Bộ [BSON corpus](https://github.com/mongodb/specifications/tree/master/source/bson-corpus) chính thức (hơn 3.800 phép kiểm tra) |
 | `testsuite/cmap.php` | Bộ [test chính thức của connection pool](https://github.com/mongodb/specifications/tree/master/source/connection-monitoring-and-pooling/tests/cmap-format) (đủ 33 bài, kể cả bài dùng failPoint) |
 | `testsuite/persistence.php` | Giữ connection qua các request: server `php -S`, dùng lại connection, `disableClientPersistence`, `close()` |
+| `testsuite/sdam.php` | Bộ [test server discovery and monitoring](https://github.com/mongodb/specifications/tree/master/source/server-discovery-and-monitoring/tests) chính thức (đủ 186 bài của `rs`, `single`, `sharded`, `errors`, `load-balanced` và `monitoring`): dò replica set, primary cũ (`setVersion` / `electionId`), `topologyVersion`, lỗi từ ứng dụng, tương thích wire version |
 | `testsuite/uri_spec.php` | Bộ [test connection string](https://github.com/mongodb/specifications/tree/master/source/connection-string) chính thức, gồm cả phần chống lộ mật khẩu |
-| `testsuite/runtimes.php` | Cùng các kịch bản chạy dưới Swoole, OpenSwoole, Swow, AMPHP, ReactPHP và chế độ blocking: query chạy chồng nhau, timer vẫn chạy đều, timeout, dùng chung pool, cursor, TLS |
+| `testsuite/runtimes.php` | Cùng các kịch bản chạy dưới Swoole, OpenSwoole, Swow, AMPHP, ReactPHP và chế độ blocking: query chạy chồng nhau, timer vẫn chạy đều, timeout, dùng chung pool, cursor, cursor bị bộ thu gom vòng tham chiếu giải phóng, TLS |
+| `testsuite/soak.php` | 32 task chạy xen kẽ nhiều thao tác (ghi, cursor bỏ dở giữa chừng, aggregate, transaction, lỗi trùng khoá, thao tác vượt `timeoutMS`) trong một khoảng thời gian dưới một runtime; bộ nhớ, socket đang mở và cursor trên server không được tăng, pool không vượt `maxPoolSize`. CI chạy 15 s cho mỗi runtime |
 | `testsuite/fuzz_bson.php` | Fuzzer đột biến dữ liệu cho bộ decode BSON và Extended JSON |
 | `testsuite/leak.php`, `compression.php` | Rò rỉ bộ nhớ và cursor, nén dữ liệu |
 
@@ -725,7 +743,7 @@ Bộ [unified spec test](https://github.com/mongodb/specifications) chính thứ
 
 Harness được mở rộng bằng [`testsuite/unified/harness.patch`](testsuite/unified/harness.patch) với những phần ext-mongodb không chạy được vì không có connection pool: event CMAP và SDAM, `waitForEvent`, `assertEventCount`, `assertNumberConnectionsCheckedOut`, thread và các thao tác trên topology. Nhờ đó chạy thêm được hai thư mục test server-discovery-and-monitoring và client-backpressure, cùng các test về pool, retry handshake và backpressure mà harness gốc bỏ qua.
 
-CI chạy 2.259 test trên replica set 3 node, **mỗi runtime một lượt**: blocking, Swoole, OpenSwoole, Swow, AMPHP và ReactPHP. Mỗi test chạy bên trong scheduler của runtime đó, và thread của harness là coroutine hoặc fiber của chính runtime đó. Tất cả đều pass. Test bị skip cần cluster sharded, load-balanced hoặc phiên bản server khác. Test incomplete do chính harness đánh dấu (tính năng của ext-mongodb mà async-mongo không làm lại, như log message có cấu trúc), hoặc cần monitor chạy nền, thứ async-mongo không có: server được kiểm tra khi một thao tác chọn nó.
+CI chạy 2.780 test **mỗi runtime một lượt** (blocking, Swoole, OpenSwoole, Swow, AMPHP và ReactPHP) trên replica set 3 node, sharded cluster có hai mongos và sharded cluster sau load balancer, thêm một lượt trên replica set MongoDB 4.4, 5.0, 6.0 và 7.0. Trong đó có thư mục client-side operations timeout (`timeoutMS`) và, với crypt_shared, các test mã hoá phía client. Mỗi test chạy bên trong scheduler của runtime đó, và thread của harness là coroutine hoặc fiber của chính runtime đó. Tất cả đều pass. Test bị skip cần topology hoặc phiên bản server khác, hoặc dịch vụ CI không có (ví dụ KMS trên cloud). Test incomplete do chính harness đánh dấu (tính năng của ext-mongodb mà async-mongo không làm lại, như log message có cấu trúc), hoặc cần giao thức giám sát server dạng streaming (xem phần Hạn chế).
 
 ```sh
 MONGODB_URI='mongodb://127.0.0.1:27017/?replicaSet=rs0' tools/run-unified.sh                 # tất cả các nhóm, blocking
@@ -741,11 +759,12 @@ ASYNC_RUNTIME=swow docker compose up --build --exit-code-from tests --abort-on-c
 SANITIZE=asan docker compose up --build --exit-code-from tests --abort-on-container-exit tests
 ```
 
-Mỗi lần push, GitHub Actions chạy toàn bộ các bộ test trên Linux x86_64 với PHP 8.1–8.5, Swoole 5.1 và 6.2, MongoDB 6, 7 và 8, thêm một lượt chạy dưới ASan/UBSan. Các job riêng chạy bộ test runtime dưới OpenSwoole và Swow; job nào cũng chạy thêm dưới AMPHP, ReactPHP và chế độ blocking.
+Mỗi lần push, GitHub Actions chạy toàn bộ các bộ test trên Linux x86_64 với PHP 8.1–8.5, Swoole 5.1 và 6.2, MongoDB 6, 7 và 8, thêm một lượt chạy dưới ASan/UBSan. Unified spec test còn chạy trên replica set MongoDB 4.4, 5.0, 6.0 và 7.0. Các job riêng chạy bộ test runtime dưới OpenSwoole và Swow; job nào cũng chạy thêm dưới AMPHP, ReactPHP và chế độ blocking.
 
 ## Hạn chế
 
 - Chưa hỗ trợ `tlsCRLFile`.
+- Server được giám sát bằng polling: kiểm tra bằng `hello` khi đến hạn (`heartbeatFrequencyMS`) hoặc sau khi có lỗi, không dùng giao thức streaming. Vì vậy primary mới sau một lần step down có kế hoạch sẽ được phát hiện bởi thao tác đầu tiên gặp primary cũ hoặc bởi lần kiểm tra kế tiếp, chứ server không tự báo.
 - Không hỗ trợ PHP bản ZTS (thread-safe).
 - libkrb5 tự mở socket riêng, không runtime nào hook được. Vì vậy bước xin ticket Kerberos (chỉ khi mở connection mới) sẽ chặn worker một chút.
 - Với AMPHP và ReactPHP, tên host được phân giải bằng resolver của hệ thống (`getaddrinfo`), nên chặn một chút khi mở connection mới, giống các hàm stream của PHP.

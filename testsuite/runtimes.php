@@ -16,90 +16,7 @@ use AsyncMongo\Client;
 use AsyncMongo\Driver\Exception\ConnectionTimeoutException;
 
 $name = $argv[1] ?? 'blocking';
-if (in_array($name, ['amp', 'react'], true)) {
-    $vendor = getenv('SWM_VENDOR') ?: '';
-    if (!is_file($vendor)) { echo "$name: set SWM_VENDOR to a composer autoload.php with amphp/amp or react/async\n"; exit(1); }
-    require $vendor;
-} elseif ($name === 'blocking' && is_file((string) getenv('SWM_VENDOR'))) {
-    require getenv('SWM_VENDOR'); // blocking code with an event loop library installed, loaded, not running
-    class_exists('Revolt\\EventLoop');
-}
-
-interface Rt
-{
-    /** runs fns concurrently, returns their results in order */
-    public function parallel(array $fns): array;
-    public function sleep(float $s): void;
-    public function main(callable $fn): void;
-    public function expected(): string;
-}
-
-$rt = match ($name) {
-    'swoole', 'openswoole' => new class ($name) implements Rt {
-        private string $ns;
-        public function __construct(private string $n) { $this->ns = $n === 'openswoole' ? 'OpenSwoole' : 'Swoole'; }
-        public function parallel(array $fns): array
-        {
-            $co = "$this->ns\\Coroutine";
-            $ch = new ("$this->ns\\Coroutine\\Channel")(count($fns));
-            foreach ($fns as $i => $fn) {
-                $co::create(function () use ($fn, $i, $ch) {
-                    try { $ch->push([$i, $fn(), null]); } catch (Throwable $e) { $ch->push([$i, null, $e]); }
-                });
-            }
-            $out = [];
-            for ($k = count($fns); $k > 0; $k--) {
-                [$i, $r, $e] = $ch->pop();
-                if ($e) throw $e;
-                $out[$i] = $r;
-            }
-            ksort($out);
-            return $out;
-        }
-        public function sleep(float $s): void { $this->ns === "OpenSwoole" ? OpenSwoole\Coroutine::usleep((int) ($s * 1e6)) : ("$this->ns\\Coroutine")::sleep($s); }
-        public function main(callable $fn): void
-        {
-            if ($this->n === 'openswoole') { OpenSwoole\Runtime::enableCoroutine(OpenSwoole\Runtime::HOOK_ALL); OpenSwoole\Coroutine::run($fn); }
-            else { Swoole\Runtime::enableCoroutine(SWOOLE_HOOK_ALL); Swoole\Coroutine\run($fn); }
-        }
-        public function expected(): string { return $this->n; }
-    },
-    'swow' => new class implements Rt {
-        public function parallel(array $fns): array
-        {
-            $out = [];
-            $wg = new Swow\Sync\WaitGroup();
-            foreach ($fns as $i => $fn) {
-                $wg->add();
-                Swow\Coroutine::run(function () use ($fn, $i, &$out, $wg) { try { $out[$i] = $fn(); } finally { $wg->done(); } });
-            }
-            $wg->wait();
-            ksort($out);
-            return $out;
-        }
-        public function sleep(float $s): void { usleep((int) ($s * 1e6)); }
-        public function main(callable $fn): void { $fn(); }
-        public function expected(): string { return 'swow'; }
-    },
-    'amp' => new class implements Rt {
-        public function parallel(array $fns): array { $r = Amp\Future\await(array_map(fn ($f) => Amp\async($f), $fns)); ksort($r); return $r; }
-        public function sleep(float $s): void { Amp\delay($s); }
-        public function main(callable $fn): void { Amp\async($fn)->await(); }
-        public function expected(): string { return 'revolt'; }
-    },
-    'react' => new class implements Rt {
-        public function parallel(array $fns): array { return React\Async\await(React\Promise\all(array_map(fn ($f) => React\Async\async($f)(), $fns))); }
-        public function sleep(float $s): void { React\Async\delay($s); }
-        public function main(callable $fn): void { React\Async\await(React\Async\async($fn)()); }
-        public function expected(): string { return 'react'; }
-    },
-    default => new class implements Rt {
-        public function parallel(array $fns): array { return array_map(fn ($f) => $f(), $fns); }
-        public function sleep(float $s): void { usleep((int) ($s * 1e6)); }
-        public function main(callable $fn): void { $fn(); }
-        public function expected(): string { return 'blocking'; }
-    },
-};
+require __DIR__ . '/rt.php'; // $rt: the runtime named $name
 
 $pass = $fail = 0;
 final class TimingFailure extends RuntimeException {}
@@ -122,7 +39,10 @@ function ok_timing(bool $c, string $m): void { if (!$c) throw new TimingFailure(
 
 $uri = getenv('SWM_RS_URI') ?: 'mongodb://127.0.0.1:27119/?replicaSet=rs0';
 $sep = str_contains($uri, '?') ? '&' : '?';
-$concurrent = $name !== 'blocking';
+// plain code under Swow runs in Swow's main coroutine: the driver uses Swow there unless an event loop library is
+// loaded (then it is that loop's code), so "blocking" is only blocking without Swow
+$concurrent = $name !== 'blocking'
+    || (extension_loaded('swow') && !class_exists('Revolt\\EventLoop', false) && !class_exists('React\\EventLoop\\Loop', false));
 
 echo "runtime: $name\n";
 $rt->main(function () use ($rt, $uri, $sep, $concurrent) {
@@ -250,6 +170,30 @@ $rt->main(function () use ($rt, $uri, $sep, $concurrent) {
             fn () => iterator_count($coll->find([], ['batchSize' => 101])),
         ]);
         ok($r === [500, 500, 500], json_encode($r));
+    });
+
+    t('cursors freed by the cycle collector while other tasks wait for the pool', function () use ($rt, $uri, $sep, $coll) {
+        // before PHP 8.4 a destructor run by gc_collect_cycles() cannot switch Fibers: the cursor's killCursors
+        // must not wait there for a pooled connection (it would hold the event loop, the pool would never refill)
+        $c = (new Client($uri . $sep . 'maxPoolSize=2&waitQueueTimeoutMS=5000'))->selectCollection('swm_rt', 'gc');
+        $c->drop();
+        $c->insertMany(array_map(fn ($i) => ['i' => $i], range(1, 50)));
+        $t = microtime(true);
+        $r = $rt->parallel(array_map(fn ($w) => function () use ($c) {
+            for ($n = 0; $n < 5; $n++) {
+                $cycle = new stdClass();
+                $cycle->self = $cycle;
+                $cycle->cursor = $c->find([], ['batchSize' => 5]);
+                foreach ($cycle->cursor as $i => $d) if ($i >= 8) break;
+                unset($cycle);
+                gc_collect_cycles();
+                $c->countDocuments([]);
+            }
+            return true;
+        }, range(1, 4)));
+        $el = microtime(true) - $t;
+        ok($r === array_fill(0, 4, true), json_encode($r));
+        ok($el < 4.0, sprintf('took %.2fs: tasks waited for the pool', $el));
     });
 
     $tls = getenv('SWM_TLS_HOST');

@@ -91,6 +91,38 @@ jobs:
         if: always()
         run: docker compose down -v
 
+  unified-versions:
+    # the same unified tests against the older servers still supported (the tests' runOnRequirements pick what each
+    # version can run), on the three-node replica set under Swoole. mongos 4.4 has no load balancer port, so the
+    # sharded and load-balanced topologies run on MongoDB 8 only (above)
+    name: Official unified spec tests · MongoDB ${{ matrix.mongo }} · replicaset · swoole
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        mongo: ['4.4', '5.0', '6.0', '7.0']
+    env:
+      PHP_VERSION: '8.3'
+      SWOOLE_VERSION: '6.2.7'
+      ASYNC_RUNTIME: swoole
+      MONGO_IMAGE: mongo:${{ matrix.mongo }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start MongoDB ${{ matrix.mongo }} (replicaset)
+        run: docker compose up -d --wait rs3a rs3b rs3c mongocryptd
+      - name: mongo-php-library unified tests
+        run: >
+          docker compose run --rm --no-deps
+          -e MONGODB_URI='mongodb://rs3a:27017/?replicaSet=rs3'
+          -e SWM_UNIFIED_RUNTIME=swoole
+          -e CRYPT_SHARED_LIB_PATH=/opt/crypt/mongo_crypt_v1.so
+          -e PHP_ARGS='-d async_mongo.runtime=auto'
+          tests sh tools/run-unified.sh
+      - name: Tear down
+        if: always()
+        run: docker compose down -v
+
   install:
     name: Install with PECL and PIE (clean php:8.3-cli)
     runs-on: ubuntu-latest

@@ -160,6 +160,7 @@ struct _swm_server {
     zval tags;
     zval hosts;
     zval hello;
+    zval tv;              /* topologyVersion of the description (from hello or a state change error), UNDEF: none */
     int64_t last_write_ms; /* lastWrite.lastWriteDate, for maxStalenessSeconds */
     swm_conn **idle;
     int idle_count;
@@ -197,6 +198,9 @@ struct _swm_client {
 
     zval options;
     zend_string *set_name;
+    zend_bool has_max_set_version; /* SDAM: the highest setVersion / electionId seen from a primary */
+    zend_long max_set_version;
+    zval max_election_id;          /* ObjectId, UNDEF: none */
     zend_bool direct;
     zend_bool load_balanced;
     zend_string *username;
@@ -569,6 +573,7 @@ static void server_release(swm_server *s)
     zval_ptr_dtor(&s->tags);
     zval_ptr_dtor(&s->hosts);
     zval_ptr_dtor(&s->hello);
+    zval_ptr_dtor(&s->tv);
     if (s->svc_gens) { zend_hash_destroy(s->svc_gens); FREE_HASHTABLE(s->svc_gens); }
     efree(s);
 }
@@ -1097,7 +1102,7 @@ static int parse_uri(swm_client *c, zend_string *uri, zval *uri_options, swm_err
     }
     if (interpret_options(c, srv, err) == FAILURE) return FAILURE;
     /* SDAM: the initial topology type (Single for directConnection, ReplicaSetNoPrimary with a replica set name) */
-    c->topo = c->direct ? TOPO_SINGLE : (c->set_name && !c->load_balanced ? TOPO_RS_NO_PRIMARY : TOPO_UNKNOWN);
+    c->topo = c->load_balanced ? TOPO_LOAD_BALANCED : c->direct ? TOPO_SINGLE : c->set_name ? TOPO_RS_NO_PRIMARY : TOPO_UNKNOWN;
     return SUCCESS;
 #undef URI_ERR
 }
@@ -2981,6 +2986,8 @@ static zend_string *topology_signature(swm_client *c)
 static void server_set_unknown(swm_client *c, swm_server *s, const char *msg, int clear_pool)
 {
     s->type = SRV_UNKNOWN;
+    zval_ptr_dtor(&s->tv);
+    ZVAL_UNDEF(&s->tv);
     if (s->error) zend_string_release(s->error);
     s->error = msg ? zend_string_init(msg, strlen(msg), 0) : NULL;
     s->last_update = swm_now_us();
@@ -3069,15 +3076,19 @@ static int64_t server_min_rtt(swm_server *s)
     return m;
 }
 
-static void server_update(swm_client *c, swm_server *s, zval *reply, int64_t rtt)
+static int tv_compare(zval *a, zval *b);
+
+/* applies a hello reply to the server's description; 0: ignored, an older topologyVersion than the one known */
+static int server_update(swm_client *c, swm_server *s, zval *reply, int64_t rtt)
 {
     zval *v;
+    if ((v = hfind(reply, "topologyVersion")) && tv_compare(v, &s->tv) == -1) return 0;
     if (!reply_ok(reply)) {
         zval *m = hfind(reply, "errmsg");
         char buf[512];
         snprintf(buf, sizeof(buf), "hello command failed: %s", m && Z_TYPE_P(m) == IS_STRING ? Z_STRVAL_P(m) : "unknown error");
         server_set_unknown(c, s, buf, 1);
-        return;
+        return 1;
     }
     if ((v = hfind(reply, "msg")) && Z_TYPE_P(v) == IS_STRING && strcmp(Z_STRVAL_P(v), "isdbgrid") == 0) {
         s->type = SRV_MONGOS;
@@ -3087,6 +3098,7 @@ static void server_update(swm_client *c, swm_server *s, zval *reply, int64_t rtt
         zval *w = hfind(reply, "isWritablePrimary");
         if (!w) w = hfind(reply, "ismaster");
         if (w && zend_is_true(w)) s->type = SRV_RS_PRIMARY;
+        else if ((w = hfind(reply, "hidden")) && zend_is_true(w)) s->type = SRV_RS_OTHER; /* hidden: not selectable */
         else if ((w = hfind(reply, "secondary")) && zend_is_true(w)) s->type = SRV_RS_SECONDARY;
         else if ((w = hfind(reply, "arbiterOnly")) && zend_is_true(w)) s->type = SRV_RS_ARBITER;
         else s->type = SRV_RS_OTHER;
@@ -3106,6 +3118,9 @@ static void server_update(swm_client *c, swm_server *s, zval *reply, int64_t rtt
     if ((v = hfind(reply, "tags")) && Z_TYPE_P(v) == IS_ARRAY) ZVAL_COPY(&s->tags, v); else array_init(&s->tags);
     zval_ptr_dtor(&s->hello);
     ZVAL_COPY(&s->hello, reply);
+    zval_ptr_dtor(&s->tv);
+    ZVAL_UNDEF(&s->tv);
+    if ((v = hfind(reply, "topologyVersion")) && Z_TYPE_P(v) == IS_ARRAY) ZVAL_COPY(&s->tv, v);
     {
         zval *lw = hfind(reply, "lastWrite"), *d;
         s->last_write_ms = 0;
@@ -3124,6 +3139,7 @@ static void server_update(swm_client *c, swm_server *s, zval *reply, int64_t rtt
     if (c->direct || s->type == SRV_STANDALONE || s->type == SRV_MONGOS || s->type == SRV_RS_PRIMARY || s->type == SRV_RS_SECONDARY) {
         pool_ready(c, s);
     }
+    return 1;
 }
 
 static void server_check(swm_client *c, swm_server *s)
@@ -3212,34 +3228,307 @@ static void remove_server(swm_server *s)
     s->removed = 1;
 }
 
-static void discover(swm_client *c, swm_server *s)
+/* ---- SDAM: the topology state machine of the server discovery and monitoring spec, run after every server check */
+
+/* topologyVersion order: -2 not comparable (a missing one, or another process), else -1 / 0 / 1 */
+static int tv_compare(zval *a, zval *b)
+{
+    zval *pa, *pb;
+    zend_bool ok;
+    int64_t ca, cb;
+    if (!a || !b || Z_TYPE_P(a) != IS_ARRAY || Z_TYPE_P(b) != IS_ARRAY) return -2;
+    pa = hfind(a, "processId");
+    pb = hfind(b, "processId");
+    if (!pa || !pb || Z_TYPE_P(pa) != IS_OBJECT || Z_TYPE_P(pb) != IS_OBJECT || Z_OBJCE_P(pa) != swm_ce_ObjectId
+        || Z_OBJCE_P(pb) != swm_ce_ObjectId) return -2;
+    if (!zend_string_equals_ci(Z_STR_P(OBJ_PROP_NUM(Z_OBJ_P(pa), 0)), Z_STR_P(OBJ_PROP_NUM(Z_OBJ_P(pb), 0)))) return -2;
+    if (!hfind(a, "counter") || !hfind(b, "counter")) return -2;
+    ca = swm_zval_to_int64(hfind(a, "counter"), &ok);
+    cb = swm_zval_to_int64(hfind(b, "counter"), &ok);
+    return ca < cb ? -1 : ca > cb ? 1 : 0;
+}
+
+/* an ObjectId's hex string, or NULL */
+static zend_string *oid_hex(zval *v)
+{
+    if (!v || Z_TYPE_P(v) != IS_OBJECT || Z_OBJCE_P(v) != swm_ce_ObjectId) return NULL;
+    v = OBJ_PROP_NUM(Z_OBJ_P(v), 0);
+    return Z_TYPE_P(v) == IS_STRING ? Z_STR_P(v) : NULL;
+}
+
+/* null sorts first */
+static int oid_compare(zval *a, zval *b)
+{
+    zend_string *x = oid_hex(a), *y = oid_hex(b);
+    int r;
+    if (!x || !y) return x ? 1 : y ? -1 : 0;
+    r = strcasecmp(ZSTR_VAL(x), ZSTR_VAL(y));
+    return r < 0 ? -1 : r > 0;
+}
+
+static zend_bool sdam_has_primary(swm_client *c)
+{
+    for (int i = 0; i < c->nservers; i++) if (!c->servers[i]->removed && c->servers[i]->type == SRV_RS_PRIMARY) return 1;
+    return 0;
+}
+
+static void sdam_check_if_has_primary(swm_client *c)
+{
+    if (c->topo == TOPO_RS_WITH_PRIMARY || c->topo == TOPO_RS_NO_PRIMARY) {
+        c->topo = sdam_has_primary(c) ? TOPO_RS_WITH_PRIMARY : TOPO_RS_NO_PRIMARY;
+    }
+}
+
+/* the server's "me" differs from the address it was reached at */
+static zend_bool sdam_me_mismatch(swm_server *s)
+{
+    zval *me = Z_TYPE(s->hello) == IS_ARRAY ? hfind(&s->hello, "me") : NULL;
+    return me && Z_TYPE_P(me) == IS_STRING && !zend_string_equals_ci(Z_STR_P(me), s->address);
+}
+
+static zend_bool sdam_set_name_mismatch(swm_client *c, swm_server *s)
+{
+    return !s->set_name || !c->set_name || !zend_string_equals(c->set_name, s->set_name);
+}
+
+static void sdam_add_hosts(swm_client *c, swm_server *s)
 {
     zval *h;
-    if (c->direct) return;
-    if (is_rs_member(s) && s->type != SRV_RS_GHOST) {
-        if (c->set_name && (!s->set_name || !zend_string_equals(c->set_name, s->set_name))) {
-            remove_server(s);
+    if (Z_TYPE(s->hosts) != IS_ARRAY) return;
+    ZEND_HASH_FOREACH_VAL(Z_ARRVAL(s->hosts), h) {
+        add_server_address(c, Z_STRVAL_P(h), Z_STRLEN_P(h));
+    } ZEND_HASH_FOREACH_END();
+}
+
+/* replaces a server's description by an Unknown one, with its own ServerDescriptionChanged event */
+static void sdam_reset_server(swm_client *c, swm_server *s, const char *msg)
+{
+    zend_bool sdam = has_sdam(c);
+    zval prev;
+    zend_string *prev_sig = NULL;
+    if (sdam) { prev_sig = server_signature_str(s); server_desc(s, &prev); }
+    server_set_unknown(c, s, msg, 0);
+    if (sdam) {
+        zend_string *sig = server_signature_str(s);
+        if (!zend_string_equals(sig, prev_sig)) {
+            zval ev, now;
+            server_desc(s, &now);
+            swm_new_sdam_event(&ev, 0, s->host, s->port, &c->topology_id, &now, &prev, 0, NULL, NULL);
+            notify_sdam(c, "serverchanged", &ev);
+            zval_ptr_dtor(&ev);
+            zval_ptr_dtor(&now);
+        }
+        zend_string_release(sig);
+        zend_string_release(prev_sig);
+        zval_ptr_dtor(&prev);
+    }
+}
+
+static void sdam_rs_without_primary(swm_client *c, swm_server *s)
+{
+    if (!c->set_name) c->set_name = zend_string_copy(s->set_name);
+    else if (sdam_set_name_mismatch(c, s)) { remove_server(s); return; }
+    sdam_add_hosts(c, s);
+    /* (the "primary" a member names only makes that server a PossiblePrimary in the spec, a hint for the order of
+     * checks this driver does not use: every server is checked in each scan) */
+    if (sdam_me_mismatch(s)) remove_server(s);
+}
+
+static void sdam_rs_with_primary_from_member(swm_client *c, swm_server *s)
+{
+    if (sdam_set_name_mismatch(c, s) || sdam_me_mismatch(s)) remove_server(s);
+    sdam_check_if_has_primary(c);
+}
+
+static void sdam_rs_from_primary(swm_client *c, swm_server *s)
+{
+    zval *eid, *svz;
+    zend_long sv;
+    zend_bool has_sv;
+    if (!c->set_name) c->set_name = zend_string_copy(s->set_name);
+    else if (sdam_set_name_mismatch(c, s)) { remove_server(s); sdam_check_if_has_primary(c); return; }
+    eid = hfind(&s->hello, "electionId");
+    if (eid && !oid_hex(eid)) eid = NULL;
+    svz = hfind(&s->hello, "setVersion");
+    has_sv = svz && (Z_TYPE_P(svz) == IS_LONG || Z_TYPE_P(svz) == IS_DOUBLE || Z_TYPE_P(svz) == IS_OBJECT);
+    if (has_sv) { zend_bool ok; sv = (zend_long) swm_zval_to_int64(svz, &ok); } else sv = 0;
+    if (s->max_wire >= 17) {
+        /* MongoDB 6.0+: (electionId, setVersion), electionId first; null sorts first */
+        int cmp = oid_compare(eid, Z_TYPE(c->max_election_id) == IS_UNDEF ? NULL : &c->max_election_id);
+        if (cmp == 0) cmp = !has_sv ? (c->has_max_set_version ? -1 : 0)
+                          : !c->has_max_set_version ? 1 : sv < c->max_set_version ? -1 : sv > c->max_set_version;
+        if (cmp < 0) {
+            sdam_reset_server(c, s, "stale primary: an older electionId / setVersion than the topology's");
+            sdam_check_if_has_primary(c);
             return;
         }
-        if (!c->set_name && s->set_name) c->set_name = zend_string_copy(s->set_name);
-        ZEND_HASH_FOREACH_VAL(Z_ARRVAL(s->hosts), h) {
-            add_server_address(c, Z_STRVAL_P(h), Z_STRLEN_P(h));
-        } ZEND_HASH_FOREACH_END();
-        if (s->type == SRV_RS_PRIMARY) {
-            for (int i = 0; i < c->nservers; i++) {
-                swm_server *o = c->servers[i];
-                zend_bool listed = 0;
-                if (o == s || o->removed) continue;
-                ZEND_HASH_FOREACH_VAL(Z_ARRVAL(s->hosts), h) {
-                    if (zend_string_equals_ci(Z_STR_P(h), o->address)) { listed = 1; break; }
-                } ZEND_HASH_FOREACH_END();
-                if (!listed) remove_server(o);
-                else if (o->type == SRV_RS_PRIMARY) server_mark_unknown(c, o, "stale primary", 0);
+        zval_ptr_dtor(&c->max_election_id);
+        if (eid) ZVAL_COPY(&c->max_election_id, eid); else ZVAL_UNDEF(&c->max_election_id);
+        c->has_max_set_version = has_sv;
+        c->max_set_version = sv;
+    } else {
+        if (has_sv && eid) {
+            if (c->has_max_set_version && Z_TYPE(c->max_election_id) != IS_UNDEF
+                && (c->max_set_version > sv || (c->max_set_version == sv && oid_compare(&c->max_election_id, eid) > 0))) {
+                sdam_reset_server(c, s, "stale primary: an older setVersion / electionId than the topology's");
+                sdam_check_if_has_primary(c);
+                return;
             }
+            zval_ptr_dtor(&c->max_election_id);
+            ZVAL_COPY(&c->max_election_id, eid);
         }
-    } else if (s->type == SRV_STANDALONE && (c->set_name || c->nservers > 1)) {
-        remove_server(s);
+        if (has_sv && (!c->has_max_set_version || sv > c->max_set_version)) {
+            c->has_max_set_version = 1;
+            c->max_set_version = sv;
+        }
     }
+    /* there is one primary: any other one is stale */
+    for (int i = 0; i < c->nservers; i++) {
+        swm_server *o = c->servers[i];
+        if (o != s && !o->removed && o->type == SRV_RS_PRIMARY) sdam_reset_server(c, o, "stale primary: another member is primary");
+    }
+    sdam_add_hosts(c, s);
+    /* the primary's member list is authoritative: the servers it does not list go */
+    for (int i = 0; i < c->nservers; i++) {
+        swm_server *o = c->servers[i];
+        zend_bool listed = 0;
+        zval *h;
+        if (o->removed) continue;
+        ZEND_HASH_FOREACH_VAL(Z_ARRVAL(s->hosts), h) {
+            if (zend_string_equals_ci(Z_STR_P(h), o->address)) { listed = 1; break; }
+        } ZEND_HASH_FOREACH_END();
+        if (!listed) remove_server(o);
+    }
+    sdam_check_if_has_primary(c);
+}
+
+/* what a new description of s (from a check, or an error) means for the topology */
+static void discover(swm_client *c, swm_server *s)
+{
+    if (c->load_balanced || s->removed) return;
+    if (c->direct) {
+        c->topo = TOPO_SINGLE;
+        /* Single with replicaSet: a server of another set (or none) is not usable */
+        if (c->set_name && s->type != SRV_UNKNOWN && (!s->set_name || !zend_string_equals(c->set_name, s->set_name))) {
+            sdam_reset_server(c, s, "the server's replica set name differs from replicaSet");
+        }
+        return;
+    }
+    switch (c->topo) {
+        case TOPO_UNKNOWN:
+            if (s->type == SRV_STANDALONE) {
+                /* a single seed that is a standalone server: Single, otherwise it is not part of the deployment */
+                if (c->nseeds == 1 && c->nservers == 1) c->topo = TOPO_SINGLE; else remove_server(s);
+            } else if (s->type == SRV_MONGOS) {
+                c->topo = TOPO_SHARDED;
+            } else if (s->type == SRV_RS_PRIMARY) {
+                c->topo = TOPO_RS_WITH_PRIMARY;
+                sdam_rs_from_primary(c, s);
+            } else if (s->type == SRV_RS_SECONDARY || s->type == SRV_RS_ARBITER || s->type == SRV_RS_OTHER) {
+                c->topo = TOPO_RS_NO_PRIMARY;
+                sdam_rs_without_primary(c, s);
+            }
+            break;
+        case TOPO_SHARDED:
+            if (s->type != SRV_UNKNOWN && s->type != SRV_MONGOS) remove_server(s);
+            break;
+        case TOPO_RS_NO_PRIMARY:
+            if (s->type == SRV_STANDALONE || s->type == SRV_MONGOS) {
+                remove_server(s);
+            } else if (s->type == SRV_RS_PRIMARY) {
+                c->topo = TOPO_RS_WITH_PRIMARY;
+                sdam_rs_from_primary(c, s);
+            } else if (s->type == SRV_RS_SECONDARY || s->type == SRV_RS_ARBITER || s->type == SRV_RS_OTHER) {
+                sdam_rs_without_primary(c, s);
+            }
+            break;
+        case TOPO_RS_WITH_PRIMARY:
+            if (s->type == SRV_STANDALONE || s->type == SRV_MONGOS) {
+                remove_server(s);
+                sdam_check_if_has_primary(c);
+            } else if (s->type == SRV_RS_PRIMARY) {
+                sdam_rs_from_primary(c, s);
+            } else if (s->type == SRV_RS_SECONDARY || s->type == SRV_RS_ARBITER || s->type == SRV_RS_OTHER) {
+                sdam_rs_with_primary_from_member(c, s);
+            } else {
+                sdam_check_if_has_primary(c);
+            }
+            break;
+        default:
+            break;
+    }
+}
+
+/* SDAM "Error handling": an error on an application connection (not the monitor's). conn_gen: generation of the
+ * connection it came from; before_hs: during that connection's handshake; max_wire: the server's wire version. */
+static void sdam_app_error(swm_client *c, swm_server *s, uint64_t conn_gen, swm_error *err, zend_bool before_hs, zend_long max_wire)
+{
+    const char *msg = err->msg ? ZSTR_VAL(err->msg) : "error";
+    zend_bool network = err->kind == SWM_ERR_NETWORK || (err->kind == SWM_ERR_TIMEOUT && !(err->flags & SWM_ERRF_POOL));
+    zend_bool state_change = 0;
+    zval *tv = NULL;
+    if (c->load_balanced || s->removed || conn_gen < s->generation || (err->flags & SWM_ERRF_POOL_CLEARED)) return;
+    if (network) {
+        /* an operation timeout after the handshake says nothing about the server */
+        if (err->kind == SWM_ERR_TIMEOUT && !before_hs) return;
+        /* backpressure: an overloaded server is not marked unknown, and its pool not cleared */
+        if (swm_error_has_label(err, "SystemOverloadedError")) return;
+        server_mark_unknown(c, s, msg, 1);
+        return;
+    }
+    if (err->kind == SWM_ERR_SERVER) {
+        /* the code decides; without one, the legacy messages */
+        if (err->code) state_change = code_in(err->code, state_change_codes);
+        else state_change = strstr(msg, "not master") || strstr(msg, "node is recovering");
+    }
+    if (!state_change) {
+        /* any other error before the handshake completed (authentication among them) */
+        if (before_hs) server_mark_unknown(c, s, msg, 1);
+        return;
+    }
+    if (Z_TYPE(err->reply) == IS_ARRAY) {
+        tv = hfind(&err->reply, "topologyVersion");
+        if (!tv) {
+            zval *wce = hfind(&err->reply, "writeConcernError");
+            if (wce && Z_TYPE_P(wce) == IS_ARRAY) tv = hfind(wce, "topologyVersion");
+        }
+        if (tv && Z_TYPE_P(tv) != IS_ARRAY) tv = NULL;
+    }
+    /* stale: the server's description is already as new as the error */
+    if (tv && tv_compare(tv, &s->tv) != -2 && tv_compare(tv, &s->tv) <= 0) return;
+    if (tv) Z_TRY_ADDREF_P(tv);
+    /* the pool is cleared when the server shuts down, or before MongoDB 4.2 (which closed the connections) */
+    server_mark_unknown(c, s, msg, err->code == 91 || err->code == 11600 || max_wire <= 7);
+    if (tv) {
+        zval_ptr_dtor(&s->tv);
+        ZVAL_COPY_VALUE(&s->tv, tv);
+    }
+}
+
+/* SDAM "Checking wire protocol compatibility": the wire versions this driver speaks */
+#define SWM_MIN_WIRE 8   /* MongoDB 4.2 */
+#define SWM_MAX_WIRE 30
+
+/* 1 if every known server speaks a wire version of this driver, else 0 with the reason in buf */
+static int topology_compatible(swm_client *c, char *buf, size_t n)
+{
+    for (int i = 0; i < c->nservers; i++) {
+        swm_server *s = c->servers[i];
+        zend_long minw;
+        if (s->removed || s->type == SRV_UNKNOWN || s->type == SRV_LOAD_BALANCER || Z_TYPE(s->hello) != IS_ARRAY) continue;
+        minw = zv_long(hfind(&s->hello, "minWireVersion"), 0);
+        if (minw > SWM_MAX_WIRE) {
+            if (buf) snprintf(buf, n, "Server at %s requires wire version %ld, but this version of async-mongo only supports up to %d",
+                              ZSTR_VAL(s->address), (long) minw, SWM_MAX_WIRE);
+            return 0;
+        }
+        if (s->max_wire < SWM_MIN_WIRE) {
+            if (buf) snprintf(buf, n, "Server at %s reports wire version %ld, but this version of async-mongo requires at least %d (MongoDB 4.2)",
+                              ZSTR_VAL(s->address), (long) s->max_wire, SWM_MIN_WIRE);
+            return 0;
+        }
+    }
+    return 1;
 }
 
 static void update_topology_type(swm_client *c)
@@ -3275,12 +3564,10 @@ static void update_topology_type(swm_client *c)
         }
     }
     if (st >= 0) c->session_timeout = st;
+    (void) mongos; (void) rs; (void) primary; (void) standalone; (void) alive;
+    /* the type itself follows the SDAM state machine (discover()); a primary may have gone */
     if (c->direct) c->topo = TOPO_SINGLE;
-    else if (mongos) c->topo = TOPO_SHARDED;
-    else if (rs || c->set_name) c->topo = primary ? TOPO_RS_WITH_PRIMARY : TOPO_RS_NO_PRIMARY;
-    else if (standalone && c->nservers == 1) c->topo = TOPO_SINGLE;
-    else if (!alive) { /* keep previous type, servers are just unreachable */ }
-    else c->topo = TOPO_UNKNOWN;
+    sdam_check_if_has_primary(c);
 }
 
 static swm_client *client_by_id(zend_long id);
@@ -3313,6 +3600,53 @@ static void server_check_discover(swm_client *c, swm_server *s)
     topology_publish(c);
 }
 
+/* SDAM monitoring, once: TopologyOpening, the first TopologyDescriptionChanged (from an "Unknown" description with
+ * no servers to the initial one), then ServerOpening for the seeds */
+static void topology_open(swm_client *c)
+{
+    if (!c->topology_opened && has_sdam(c)) {
+        zval ev;
+        swm_new_sdam_event(&ev, 7, NULL, 0, &c->topology_id, NULL, NULL, 0, NULL, NULL);
+        notify_sdam(c, "topologyopening", &ev);
+        zval_ptr_dtor(&ev);
+        c->topology_opened = 1;
+        topology_publish(c);
+        for (int i = 0; i < c->nservers; i++) emit_server_event(c, 1, "serveropening", c->servers[i]);
+    }
+    c->topology_opened = 1;
+}
+
+/* load balanced mode: no monitoring, the single seed is the load balancer (a ServerDescriptionChanged from Unknown) */
+static void lb_init_servers(swm_client *c)
+{
+    for (int i = 0; i < c->nservers; i++) {
+        swm_server *s = c->servers[i];
+        /* nothing is known before the first handshake: load balanced mode needs MongoDB 5.0+ and supports sessions
+         * (load balancer specification); the handshake replaces these values */
+        if (s->session_timeout < 0) s->session_timeout = 30;
+        if (s->max_wire < 13) s->max_wire = 13;
+        if (s->type != SRV_LOAD_BALANCER) {
+            zend_bool sdam = has_sdam(c);
+            zval prev;
+            if (sdam) server_desc(s, &prev);
+            s->type = SRV_LOAD_BALANCER;
+            s->last_update = swm_now_us();
+            if (s->error) { zend_string_release(s->error); s->error = NULL; }
+            if (sdam) {
+                zval ev, now;
+                server_desc(s, &now);
+                swm_new_sdam_event(&ev, 0, s->host, s->port, &c->topology_id, &now, &prev, 0, NULL, NULL);
+                notify_sdam(c, "serverchanged", &ev);
+                zval_ptr_dtor(&ev);
+                zval_ptr_dtor(&now);
+                zval_ptr_dtor(&prev);
+            }
+        }
+        pool_ready(c, s); /* no monitoring: the pool is ready from the start */
+    }
+    c->topo = TOPO_LOAD_BALANCED;
+}
+
 static void topology_scan(swm_client *c)
 {
     int round;
@@ -3321,33 +3655,9 @@ static void topology_scan(swm_client *c)
         while (c->scanning && swm_now_us() < deadline) swm_sleep_us(2000);
         return;
     }
-    if (!c->topology_opened && has_sdam(c)) {
-        /* SDAM monitoring: TopologyOpening first, ServerOpening for the seeds, then the first
-         * TopologyDescriptionChanged, from an "unknown" description with no servers to the initial one */
-        zval ev;
-        swm_new_sdam_event(&ev, 7, NULL, 0, &c->topology_id, NULL, NULL, 0, NULL, NULL);
-        notify_sdam(c, "topologyopening", &ev);
-        zval_ptr_dtor(&ev);
-        for (int i = 0; i < c->nservers; i++) emit_server_event(c, 1, "serveropening", c->servers[i]);
-        c->topology_opened = 1;
-        topology_publish(c);   /* from an empty "Unknown" description to the initial one */
-    }
-    c->topology_opened = 1;
+    topology_open(c);
     if (c->load_balanced) {
-        /* load balanced mode: no monitoring, the single seed is the load balancer */
-        for (int i = 0; i < c->nservers; i++) {
-            /* no monitoring, so nothing is known before the first handshake: load balanced mode needs MongoDB 5.0+
-             * and supports sessions (load balancer specification); the handshake replaces these values */
-            if (c->servers[i]->session_timeout < 0) c->servers[i]->session_timeout = 30;
-            if (c->servers[i]->max_wire < 13) c->servers[i]->max_wire = 13;
-            if (c->servers[i]->type != SRV_LOAD_BALANCER) {
-                c->servers[i]->type = SRV_LOAD_BALANCER;
-                c->servers[i]->last_update = swm_now_us();
-                if (c->servers[i]->error) { zend_string_release(c->servers[i]->error); c->servers[i]->error = NULL; }
-            }
-            pool_ready(c, c->servers[i]); /* load balancer: no monitoring, the pool is ready from the start */
-        }
-        c->topo = TOPO_LOAD_BALANCED;
+        lb_init_servers(c);
         c->last_scan = swm_now_us();
         topology_publish(c);
         return;
@@ -3588,6 +3898,14 @@ static swm_server *select_server(swm_client *c, readpref *rp, zend_bool write, z
                 } else {
                     s = pick(c, rp, write);
                 }
+            }
+        }
+        if (c->last_scan && !c->load_balanced) {
+            /* SDAM: a server speaking no wire version of this driver makes the whole topology unusable */
+            char why[256];
+            if (!topology_compatible(c, why, sizeof(why))) {
+                swm_error_set(err, SWM_ERR_SELECTION, 0, "%s", why);
+                return NULL;
             }
         }
         if (s) {
@@ -3844,16 +4162,9 @@ static void check_fork(swm_client *c)
  * pool's own interruption, or the topology is load balanced. */
 static void pool_handshake_error(swm_client *c, swm_server *s, uint64_t generation, swm_error *err)
 {
-    const char *msg = err->msg ? ZSTR_VAL(err->msg) : "connection handshake failed";
     err->flags |= SWM_ERRF_HANDSHAKE;
-    if (err->flags & SWM_ERRF_POOL_CLEARED) return;
-    if (c->load_balanced || s->removed || generation != s->generation) return;
     if (swm_error_has_label(err, "SystemOverloadedError")) return;
-    if (err->kind == SWM_ERR_SERVER && code_in(err->code, state_change_codes)) {
-        server_mark_unknown(c, s, msg, err->code == 91 || err->code == 11600 ? 1 : 0);
-    } else {
-        server_mark_unknown(c, s, msg, 1);
-    }
+    sdam_app_error(c, s, generation, err, 1, s->max_wire);
 }
 
 /* Creates and establishes a connection ("pending" until then). populate: a background minPoolSize connection, made
@@ -4143,6 +4454,146 @@ static void pool_test_error(zval *ret, swm_error *e)
     array_init(ret);
     add_assoc_string(ret, "type", (char *) type);
     add_assoc_str(ret, "message", e->msg ? zend_string_copy(e->msg) : ZSTR_EMPTY_ALLOC());
+}
+
+/* ---- SDAM spec test runner hook (Manager::__swmSdam): feeds hello replies and application errors to the topology
+ * without any I/O, and reports its state (server-discovery-and-monitoring tests: rs, single, sharded, errors) */
+static void sdam_test_state(swm_client *c, zval *ret)
+{
+    zval servers;
+    zend_long lst = -1;
+    zend_bool lst_null = 0, any_data = 0;
+    array_init(ret);
+    array_init(&servers);
+    update_topology_type(c);
+    for (int i = 0; i < c->nservers; i++) {
+        swm_server *s = c->servers[i];
+        zval d, pool, *v;
+        if (s->removed) continue;
+        array_init(&d);
+        add_assoc_string(&d, "type", (char *) srv_type_names[s->type]);
+        if (s->set_name && s->type != SRV_UNKNOWN) add_assoc_str(&d, "setName", zend_string_copy(s->set_name)); else add_assoc_null(&d, "setName");
+        if (s->type != SRV_UNKNOWN && (v = hfind(&s->hello, "setVersion"))) { Z_TRY_ADDREF_P(v); add_assoc_zval(&d, "setVersion", v); } else add_assoc_null(&d, "setVersion");
+        if (s->type != SRV_UNKNOWN && (v = hfind(&s->hello, "electionId"))) { Z_TRY_ADDREF_P(v); add_assoc_zval(&d, "electionId", v); } else add_assoc_null(&d, "electionId");
+        if (Z_TYPE(s->tv) == IS_ARRAY) { Z_ADDREF(s->tv); add_assoc_zval(&d, "topologyVersion", &s->tv); } else add_assoc_null(&d, "topologyVersion");
+        if (s->type != SRV_UNKNOWN) {
+            /* as reported by the server (load balanced mode assumes sessions before any handshake) */
+            if ((v = hfind(&s->hello, "logicalSessionTimeoutMinutes")) && Z_TYPE_P(v) == IS_LONG) add_assoc_long(&d, "logicalSessionTimeoutMinutes", Z_LVAL_P(v));
+            else add_assoc_null(&d, "logicalSessionTimeoutMinutes");
+            add_assoc_long(&d, "maxWireVersion", s->max_wire);
+        }
+        add_assoc_bool(&d, "pool_ready", s->pool_state == POOL_READY);
+        array_init(&pool);
+        add_assoc_long(&pool, "generation", (zend_long) s->generation);
+        add_assoc_zval(&d, "pool", &pool);
+        add_assoc_zval(&servers, ZSTR_VAL(s->address), &d);
+        /* logicalSessionTimeoutMinutes of the topology: the smallest of the data bearing servers, null if one has none */
+        if (s->type == SRV_STANDALONE || s->type == SRV_MONGOS || s->type == SRV_RS_PRIMARY || s->type == SRV_RS_SECONDARY) {
+            any_data = 1;
+            if (s->session_timeout < 0) lst_null = 1;
+            else if (lst < 0 || s->session_timeout < lst) lst = s->session_timeout;
+        }
+    }
+    add_assoc_string(ret, "topologyType", (char *) topo_names[c->topo]);
+    if (c->set_name) add_assoc_str(ret, "setName", zend_string_copy(c->set_name)); else add_assoc_null(ret, "setName");
+    if (c->has_max_set_version) add_assoc_long(ret, "maxSetVersion", c->max_set_version); else add_assoc_null(ret, "maxSetVersion");
+    if (Z_TYPE(c->max_election_id) != IS_UNDEF) { Z_ADDREF(c->max_election_id); add_assoc_zval(ret, "maxElectionId", &c->max_election_id); }
+    else add_assoc_null(ret, "maxElectionId");
+    if (any_data && !lst_null && lst >= 0) add_assoc_long(ret, "logicalSessionTimeoutMinutes", lst); else add_assoc_null(ret, "logicalSessionTimeoutMinutes");
+    add_assoc_bool(ret, "compatible", topology_compatible(c, NULL, 0));
+    add_assoc_zval(ret, "servers", &servers);
+}
+
+void swm_client_sdam_test(swm_client *c, zend_string *op, zval *arg, zval *ret, swm_error *err)
+{
+    ZVAL_NULL(ret);
+    if (zend_string_equals_literal(op, "open")) {
+        /* what the first server selection does before any check: the opening events, the load balancer */
+        topology_open(c);
+        if (c->load_balanced) { lb_init_servers(c); topology_publish(c); }
+        return;
+    }
+    topology_open(c);
+    if (zend_string_equals_literal(op, "state")) {
+        sdam_test_state(c, ret);
+        return;
+    }
+    if (!arg || Z_TYPE_P(arg) != IS_ARRAY) { swm_error_set(err, SWM_ERR_ARG, 0, "array expected"); return; }
+    if (zend_string_equals_literal(op, "response")) {
+        /* [address, hello]: an empty hello is a network error */
+        zval *a = zend_hash_index_find(Z_ARRVAL_P(arg), 0), *h = zend_hash_index_find(Z_ARRVAL_P(arg), 1);
+        swm_server *s;
+        if (!a || Z_TYPE_P(a) != IS_STRING || !h || Z_TYPE_P(h) != IS_ARRAY) { swm_error_set(err, SWM_ERR_ARG, 0, "[address, hello] expected"); return; }
+        s = find_server(c, Z_STR_P(a));
+        if (!s) return; /* not (or no longer) part of the topology */
+        server_addref(s);
+        {
+            /* as server_check(): a ServerDescriptionChanged when the description differs */
+            zend_bool sdam = has_sdam(c), applied = 1;
+            zend_string *prev_sig = sdam ? server_signature_str(s) : NULL;
+            zval prev;
+            if (sdam) server_desc(s, &prev);
+            if (zend_hash_num_elements(Z_ARRVAL_P(h)) == 0) server_set_unknown(c, s, "network error", 1);
+            else applied = server_update(c, s, h, 1000);
+            if (sdam) {
+                zend_string *sig = server_signature_str(s);
+                if (!zend_string_equals(sig, prev_sig)) {
+                    zval ev, now;
+                    server_desc(s, &now);
+                    swm_new_sdam_event(&ev, 0, s->host, s->port, &c->topology_id, &now, &prev, 0, NULL, NULL);
+                    notify_sdam(c, "serverchanged", &ev);
+                    zval_ptr_dtor(&ev);
+                    zval_ptr_dtor(&now);
+                }
+                zend_string_release(sig);
+                zend_string_release(prev_sig);
+                zval_ptr_dtor(&prev);
+            }
+            if (applied) discover(c, s);
+        }
+        update_topology_type(c);
+        topology_publish(c);
+        server_release(s);
+        return;
+    }
+    if (zend_string_equals_literal(op, "appError")) {
+        /* {address, generation?, maxWireVersion, when, type: command | network | timeout, response?} */
+        zval *a = hfind(arg, "address"), *g = hfind(arg, "generation"), *w = hfind(arg, "when"), *t = hfind(arg, "type");
+        zval *r = hfind(arg, "response");
+        swm_server *s = a && Z_TYPE_P(a) == IS_STRING ? find_server(c, Z_STR_P(a)) : NULL;
+        swm_error e;
+        if (!s) return;
+        swm_error_init(&e);
+        if (t && Z_TYPE_P(t) == IS_STRING && zend_string_equals_literal(Z_STR_P(t), "network")) {
+            swm_error_set(&e, SWM_ERR_NETWORK, 0, "network error");
+        } else if (t && Z_TYPE_P(t) == IS_STRING && zend_string_equals_literal(Z_STR_P(t), "timeout")) {
+            swm_error_set(&e, SWM_ERR_TIMEOUT, 0, "network timeout");
+        } else {
+            zval *code = r ? hfind(r, "code") : NULL, *msg = r ? hfind(r, "errmsg") : NULL;
+            if (r && reply_ok(r) && hfind(r, "writeConcernError")) {
+                zval *wce = hfind(r, "writeConcernError");
+                code = hfind(wce, "code");
+                msg = hfind(wce, "errmsg");
+            }
+            swm_error_set(&e, SWM_ERR_SERVER, zv_long(code, 0), "%s", msg && Z_TYPE_P(msg) == IS_STRING ? Z_STRVAL_P(msg) : "");
+            if (r) ZVAL_COPY(&e.reply, r);
+        }
+        server_addref(s);
+        if (w && Z_TYPE_P(w) == IS_STRING && zend_string_equals_literal(Z_STR_P(w), "beforeHandshakeCompletes")) {
+            /* as conn_open(): network errors while connecting get the backpressure labels */
+            add_backpressure_labels(&e);
+            pool_handshake_error(c, s, g ? (uint64_t) zv_long(g, 0) : s->generation, &e);
+        } else {
+            sdam_app_error(c, s, g ? (uint64_t) zv_long(g, 0) : s->generation, &e, 0, zv_long(hfind(arg, "maxWireVersion"), s->max_wire));
+        }
+        discover(c, s);
+        update_topology_type(c);
+        topology_publish(c);
+        server_release(s);
+        swm_error_clear(&e);
+        return;
+    }
+    swm_error_set(err, SWM_ERR_ARG, 0, "unknown operation %s", ZSTR_VAL(op));
 }
 
 void swm_client_pool_test(swm_client *c, zend_string *op, zval *arg, zval *ret, swm_error *err)
@@ -4712,10 +5163,10 @@ swm_client *swm_client_create(zend_string *uri, zval *uri_options, zval *driver_
 void swm_client_addref(swm_client *c) { c->refcount++; }
 
 
-/* Commands may be sent now (not closed, not in module shutdown) */
+/* Commands may be sent now (not closed, not in module shutdown, the task may wait for the reply) */
 zend_bool swm_client_can_io(swm_client *c)
 {
-    return !c->closed && !g_shutting_down;
+    return !c->closed && !g_shutting_down && swm_rt_can_suspend();
 }
 
 
@@ -4851,6 +5302,7 @@ void swm_client_release(swm_client *c)
     REL(c->oidc_token); REL(c->aws_key); REL(c->aws_secret); REL(c->aws_token); REL(c->persist_key);
     zval_ptr_dtor(&c->auth_props);
     zval_ptr_dtor(&c->oidc_callback);
+    zval_ptr_dtor(&c->max_election_id);
 #undef REL
     zval_ptr_dtor(&c->options);
     zval_ptr_dtor(&c->read_pref);
@@ -5503,6 +5955,11 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
             pool_checkin(c, s, conn);
             conn = NULL;
             swm_error_set(err, SWM_ERR_SERVER, 50, "Operation exceeded the timeoutMS limit: the remaining time is below the server's round trip time");
+        } else if (conn && sess && sess->snapshot && s->max_wire < 13) {
+            /* sessions spec: snapshot reads need MongoDB 5.0, a client error before anything is sent */
+            if (!pinned_use) pool_checkin(c, s, conn);
+            conn = NULL;
+            swm_error_set(err, SWM_ERR_PROTOCOL, 0, "Snapshot reads require MongoDB 5.0 or later");
         }
         if (!conn) {
             rc = FAILURE;
@@ -5611,6 +6068,16 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
                 zval *wce = hfind(reply, "writeConcernError");
                 zval *lbl = hfind(reply, "errorLabels");
                 zend_bool wce_retry = 0;
+                if (wce && Z_TYPE_P(wce) == IS_ARRAY && !c->load_balanced && code_in(zv_long(hfind(wce, "code"), 0), state_change_codes)) {
+                    /* SDAM: a write concern error can be a state change error as well */
+                    swm_error we;
+                    zval *m = hfind(wce, "errmsg");
+                    swm_error_init(&we);
+                    swm_error_set(&we, SWM_ERR_SERVER, zv_long(hfind(wce, "code"), 0), "%s", m && Z_TYPE_P(m) == IS_STRING ? Z_STRVAL_P(m) : "write concern error");
+                    ZVAL_COPY(&we.reply, reply);
+                    sdam_app_error(c, s, s->generation, &we, 0, s->max_wire);
+                    swm_error_clear(&we);
+                }
                 if (wce && retryable && write && attempts == 0) {
                     zend_long code = zv_long(hfind(wce, "code"), 0);
                     zval *v;
@@ -5678,16 +6145,13 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
         (void) labels_src;
         if (network) {
             /* SDAM: a network timeout while running an operation does not mark the server unknown */
-            if (!c->load_balanced && !sdam_skip && !swm_error_has_label(err, "SystemOverloadedError")
-                && !(err->kind == SWM_ERR_TIMEOUT && conn)) {
-                server_mark_unknown(c, s, err->msg ? ZSTR_VAL(err->msg) : "network error", 1);
-            }
+            if (!sdam_skip) sdam_app_error(c, s, s->generation, err, 0, s->max_wire);
             if (sess) sess->ss.dirty = 1;
             if (iss) iss->dirty = 1;
             if (in_txn && !o->txn_control) swm_error_add_label(err, "TransientTransactionError");
             if (retryable && write) swm_error_add_label(err, "RetryableWriteError");
-        } else if (!c->load_balanced && !sdam_skip && err->kind == SWM_ERR_SERVER && code_in(err->code, state_change_codes)) {
-            server_mark_unknown(c, s, err->msg ? ZSTR_VAL(err->msg) : "state change", err->code == 91 || err->code == 11600);
+        } else if (!c->load_balanced && !sdam_skip && err->kind == SWM_ERR_SERVER) {
+            sdam_app_error(c, s, s->generation, err, 0, s->max_wire); /* state change errors (code, or legacy message) */
         } else if (c->load_balanced && checkin_later && !conn_stale(s, checkin_later) && err->kind == SWM_ERR_SERVER
                    && code_in(err->code, state_change_codes)) {
             /* load balancer spec: a state change error (ok: 0 reply) clears its serviceId's pool, before the check in */
@@ -5726,6 +6190,9 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
             if (!overload_seen && normal && (deadline || op_timeout < 0)) allowed = INT_MAX;
             if (!(normal || overload_retry) || attempts + 1 > allowed) { server_release(s); goto fail; }
             if (deadline && swm_now_us() >= deadline) { server_release(s); goto fail; }
+            /* CSOT: timeoutMS expired (our deadline, whose timer may fire a little early, or the server's maxTimeMS):
+             * never retried */
+            if (err->kind == SWM_ERR_SERVER && err->code == 50) { server_release(s); goto fail; }
             if (overload) {
                 int64_t base = 100000, cap, backoff;   /* us */
                 zval *bb = Z_TYPE(err->reply) == IS_ARRAY ? hfind(&err->reply, "baseBackoffMS") : NULL;

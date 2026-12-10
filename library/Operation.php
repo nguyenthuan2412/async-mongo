@@ -929,6 +929,43 @@ final class DatabaseCommand extends AbstractOperation implements Executable
     }
 }
 
+/**
+ * Runs a command that returns a cursor, and iterates it with getMore (run command spec, "runCursorCommand"). The
+ * options batchSize, maxTimeMS and comment apply to the getMore commands, not to the command itself;
+ * cursorType: "tailable" or "tailableAwait".
+ */
+final class RunCursorCommand extends AbstractOperation implements Executable
+{
+    public function __construct(private string $databaseName, private array|object $command, array $options = [])
+    {
+        self::checkCommon($options);
+        self::checkType($options, 'batchSize', 'int');
+        self::checkType($options, 'maxTimeMS', 'int');
+        if (isset($options['cursorType']) && !in_array($options['cursorType'], ['tailable', 'tailableAwait', 'nonTailable'], true)) {
+            throw new InvalidArgumentException('Expected "cursorType" option to be "tailable", "tailableAwait" or "nonTailable"');
+        }
+        $this->options = $options;
+    }
+
+    public function execute(Server $server): CursorInterface
+    {
+        $cursorOptions = ['requireCursor' => true];
+        foreach (['batchSize', 'maxTimeMS', 'comment'] as $k) {
+            if (isset($this->options[$k])) $cursorOptions[$k] = $this->options[$k];
+        }
+        $type = $this->options['cursorType'] ?? 'nonTailable';
+        if ($type !== 'nonTailable') $cursorOptions['tailable'] = true;
+        if ($type === 'tailableAwait' && isset($this->options['maxTimeMS'])) {
+            $cursorOptions['maxAwaitTimeMS'] = $this->options['maxTimeMS'];
+            unset($cursorOptions['maxTimeMS']);
+        }
+        $cursor = $server->executeCommand($this->databaseName, new Command($this->command, $cursorOptions),
+            $this->executeOptions(['readPreference', 'session']));
+        if (isset($this->options['typeMap'])) $cursor->setTypeMap($this->options['typeMap']);
+        return $cursor;
+    }
+}
+
 final class CreateCollection extends AbstractOperation implements Executable
 {
     public const USE_POWER_OF_2_SIZES = 1;

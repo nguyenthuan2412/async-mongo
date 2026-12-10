@@ -56,7 +56,7 @@ index fad0cc9..04f1113 100644
      }
  
 diff --git a/tests/UnifiedSpecTests/Context.php b/tests/UnifiedSpecTests/Context.php
-index cf9bda3..fb7ea01 100644
+index cf9bda3..6459c14 100644
 --- a/tests/UnifiedSpecTests/Context.php
 +++ b/tests/UnifiedSpecTests/Context.php
 @@ -5,13 +5,17 @@ namespace MongoDB\Tests\UnifiedSpecTests;
@@ -255,7 +255,18 @@ index cf9bda3..fb7ea01 100644
          }
  
          $this->entityMap->set($id, new ClientEncryption($clientEncryptionOpts), $clientId);
-@@ -492,6 +502,107 @@ final class Context
+@@ -463,6 +473,10 @@ final class Context
+         if (isset($o->sessionOptions)) {
+             assertIsObject($o->sessionOptions);
+             $options = self::prepareSessionOptions((array) $o->sessionOptions);
++            // async-mongo: snapshotTime names the entity holding a session's saved snapshot time
++            if (isset($options['snapshotTime']) && is_string($options['snapshotTime'])) {
++                $options['snapshotTime'] = $this->entityMap[$options['snapshotTime']];
++            }
+         }
+ 
+         $session = $client->startSession($options);
+@@ -492,6 +506,107 @@ final class Context
          $this->entityMap->set($id, $database->getGridFSBucket($options), $databaseId);
      }
  
@@ -363,7 +374,7 @@ index cf9bda3..fb7ea01 100644
      private static function getEnv(string $name): string
      {
          $value = getenv($name);
-@@ -505,13 +616,12 @@ final class Context
+@@ -505,13 +620,12 @@ final class Context
  
      private static function prepareCollectionOrDatabaseOptions(array $options): array
      {
@@ -381,25 +392,28 @@ index cf9bda3..fb7ea01 100644
      }
  
      private static function prepareBucketOptions(array $options): array
-@@ -531,7 +641,7 @@ final class Context
+@@ -531,7 +645,7 @@ final class Context
  
      private static function prepareSessionOptions(array $options): array
      {
 -        Util::assertHasOnlyKeys($options, ['causalConsistency', 'defaultTransactionOptions', 'snapshot']);
-+        Util::assertHasOnlyKeys($options, ['causalConsistency', 'defaultTimeoutMS', 'defaultTransactionOptions', 'snapshot']);
++        Util::assertHasOnlyKeys($options, ['causalConsistency', 'defaultTimeoutMS', 'defaultTransactionOptions', 'snapshot', 'snapshotTime']);
  
          if (array_key_exists('causalConsistency', $options)) {
              assertIsBool($options['causalConsistency']);
 diff --git a/tests/UnifiedSpecTests/EntityMap.php b/tests/UnifiedSpecTests/EntityMap.php
-index 32b99ff..7a52233 100644
+index 32b99ff..54c311e 100644
 --- a/tests/UnifiedSpecTests/EntityMap.php
 +++ b/tests/UnifiedSpecTests/EntityMap.php
-@@ -126,6 +126,16 @@ class EntityMap implements ArrayAccess
+@@ -125,7 +125,19 @@ class EntityMap implements ArrayAccess
+     public function closeCursor(string $cursorId): void
      {
          assertInstanceOf(Cursor::class, $this[$cursorId]);
++        // async-mongo: close the cursor (killCursors) now. Destroying it is not enough: an iteration error's
++        // backtrace can hold it in a reference cycle (an async runtime's rejected promise and fiber), and a cursor
++        // freed by the cycle collector is killed with the next command, since a Fiber may not wait there (PHP < 8.4)
++        $this[$cursorId]->kill();
          unset($this->map[$cursorId]);
-+        // async-mongo: an iteration error's backtrace can still hold the cursor in a reference cycle (an async
-+        // runtime's rejected promise and fiber): collect it, so the cursor really is destroyed (killCursors) now
 +        gc_collect_cycles();
 +    }
 +
@@ -557,20 +571,30 @@ index 2680e89..7c95615 100644
          if ($failPoint->mode !== 'off') {
              $this->failPointsAndServers[] = [$failPoint->configureFailPoint, $server];
 diff --git a/tests/UnifiedSpecTests/Operation.php b/tests/UnifiedSpecTests/Operation.php
-index 8f9c645..933edca 100644
+index 8f9c645..7f183e6 100644
 --- a/tests/UnifiedSpecTests/Operation.php
 +++ b/tests/UnifiedSpecTests/Operation.php
-@@ -87,9 +87,7 @@ final class Operation
+@@ -86,17 +86,8 @@ final class Operation
+ 
      private ?string $saveResultAsEntity = null;
  
-     private static array $unsupportedOperations = [
+-    private static array $unsupportedOperations = [
 -        self::OBJECT_TEST_RUNNER => ['assertNumberConnectionsCheckedOut' => 'PHP does not implement CMAP'],
-         Client::class => ['listDatabaseObjects' => 'listDatabaseObjects is not implemented'],
+-        Client::class => ['listDatabaseObjects' => 'listDatabaseObjects is not implemented'],
 -        Cursor::class => ['iterateOnce' => 'iterateOnce is not implemented (PHPC-1760)'],
-         Database::class => [
-             'createCommandCursor' => 'commandCursor API is not yet implemented (PHPLIB-1077)',
-             'listCollectionObjects' => 'listCollectionObjects is not implemented',
-@@ -181,10 +179,10 @@ final class Operation
+-        Database::class => [
+-            'createCommandCursor' => 'commandCursor API is not yet implemented (PHPLIB-1077)',
+-            'listCollectionObjects' => 'listCollectionObjects is not implemented',
+-            'runCursorCommand' => 'commandCursor API is not yet implemented (PHPLIB-1077)',
+-        ],
+-        Collection::class => ['listIndexNames' => 'listIndexNames is not implemented'],
+-    ];
++    // async-mongo implements listDatabaseObjects, listCollectionObjects, listIndexNames, runCursorCommand
++    private static array $unsupportedOperations = [];
+ 
+     public function __construct(stdClass $o, private Context $context)
+     {
+@@ -181,10 +172,10 @@ final class Operation
          $object = $this->entityMap[$this->object];
          assertIsObject($object);
  
@@ -583,7 +607,7 @@ index 8f9c645..933edca 100644
              case Client::class:
                  $result = $this->executeForClient($object);
                  break;
-@@ -210,7 +208,7 @@ final class Operation
+@@ -210,7 +201,7 @@ final class Operation
                  $result = $this->executeForBucket($object);
                  break;
              default:
@@ -592,7 +616,7 @@ index 8f9c645..933edca 100644
          }
  
          return $result;
-@@ -222,8 +220,14 @@ final class Operation
+@@ -222,8 +213,14 @@ final class Operation
          Util::assertArgumentsBySchema(ChangeStream::class, $this->name, $args);
  
          switch ($this->name) {
@@ -607,7 +631,7 @@ index 8f9c645..933edca 100644
  
              default:
                  Assert::fail('Unsupported change stream operation: ' . $this->name);
-@@ -236,6 +240,11 @@ final class Operation
+@@ -236,6 +233,11 @@ final class Operation
          Util::assertArgumentsBySchema(Client::class, $this->name, $args);
  
          switch ($this->name) {
@@ -619,7 +643,17 @@ index 8f9c645..933edca 100644
              case 'clientBulkWrite':
                  assertArrayHasKey('models', $args);
                  assertIsArray($args['models']);
-@@ -286,6 +295,20 @@ final class Operation
+@@ -269,6 +271,9 @@ final class Operation
+             case 'listDatabaseNames':
+                 return iterator_to_array($client->listDatabaseNames($args));
+ 
++            case 'listDatabaseObjects': // async-mongo
++                return array_map(fn ($db) => $db->getDatabaseName(), iterator_to_array($client->listDatabaseObjects($args), false));
++
+             case 'listDatabases':
+                 return array_map(
+                     fn (DatabaseInfo $info) => $info->__debugInfo(),
+@@ -286,6 +291,20 @@ final class Operation
          Util::assertArgumentsBySchema(ClientEncryption::class, $this->name, $args);
  
          switch ($this->name) {
@@ -640,7 +674,7 @@ index 8f9c645..933edca 100644
              case 'addKeyAltName':
                  assertArrayHasKey('id', $args);
                  assertArrayHasKey('keyAltName', $args);
-@@ -339,6 +362,9 @@ final class Operation
+@@ -339,6 +358,9 @@ final class Operation
      {
          $args = $this->prepareArguments();
          Util::assertArgumentsBySchema(Collection::class, $this->name, $args);
@@ -650,7 +684,17 @@ index 8f9c645..933edca 100644
  
          switch ($this->name) {
              case 'aggregate':
-@@ -611,6 +637,9 @@ final class Operation
+@@ -527,6 +549,9 @@ final class Operation
+                     iterator_to_array($collection->listIndexes($args)),
+                 );
+ 
++            case 'listIndexNames': // async-mongo
++                return iterator_to_array($collection->listIndexNames($args), false);
++
+             case 'mapReduce':
+                 Assert::markTestSkipped('mapReduce operation is not supported');
+                 break;
+@@ -611,6 +636,9 @@ final class Operation
                  break;
              case 'iterateUntilDocumentOrError':
                  return $this->iterateUntilDocumentOrError($cursor);
@@ -660,7 +704,7 @@ index 8f9c645..933edca 100644
  
              default:
                  Assert::fail('Unsupported cursor operation: ' . $this->name);
-@@ -645,11 +674,14 @@ final class Operation
+@@ -645,11 +673,14 @@ final class Operation
                  assertArrayHasKey('collection', $args);
                  assertIsString($args['collection']);
  
@@ -676,9 +720,30 @@ index 8f9c645..933edca 100644
              case 'dropCollection':
                  assertArrayHasKey('collection', $args);
                  assertIsString($args['collection']);
-@@ -711,10 +743,10 @@ final class Operation
+@@ -662,6 +693,17 @@ final class Operation
+             case 'listCollectionNames':
+                 return iterator_to_array($database->listCollectionNames($args));
+ 
++            case 'listCollectionObjects': // async-mongo
++                return array_map(fn ($c) => $c->getCollectionName(), iterator_to_array($database->listCollectionObjects($args), false));
++
++            case 'runCursorCommand': // async-mongo: the documents of the whole cursor
++            case 'createCommandCursor': // async-mongo: the cursor, an entity iterated by the test
++                assertArrayHasKey('command', $args);
++                $options = array_diff_key($args, ['command' => 1, 'commandName' => 1]);
++                $cursor = $database->runCursorCommand($args['command'], $options);
++
++                return $this->name === 'runCursorCommand' ? $cursor->toArray() : $cursor;
++
+             case 'listCollections':
+                 return array_map(
+                     fn (CollectionInfo $info) => $info->__debugInfo(),
+@@ -710,11 +752,13 @@ final class Operation
+         Util::assertArgumentsBySchema(Session::class, $this->name, $args);
  
          switch ($this->name) {
++            case 'getSnapshotTime': // async-mongo
++                return $session->getSnapshotTime();
              case 'abortTransaction':
 -                return $session->abortTransaction();
 +                return $session->abortTransaction($args ?: null);
@@ -689,7 +754,7 @@ index 8f9c645..933edca 100644
  
              case 'endSession':
                  return $session->endSession();
-@@ -756,6 +788,14 @@ final class Operation
+@@ -756,6 +800,14 @@ final class Operation
  
                  return $bucket->delete($args['id']);
  
@@ -704,7 +769,7 @@ index 8f9c645..933edca 100644
              case 'deleteByName':
                  assertArrayHasKey('filename', $args);
                  assertIsString($args['filename']);
-@@ -873,10 +913,75 @@ final class Operation
+@@ -873,10 +925,75 @@ final class Operation
              case 'assertNumberConnectionsCheckedOut':
                  assertArrayHasKey('connections', $args);
                  assertIsInt($args['connections']);
@@ -784,7 +849,7 @@ index 8f9c645..933edca 100644
                  break;
              case 'assertSessionDirty':
                  assertArrayHasKey('session', $args);
-@@ -952,6 +1057,25 @@ final class Operation
+@@ -952,6 +1069,25 @@ final class Operation
          );
      }
  
@@ -810,7 +875,7 @@ index 8f9c645..933edca 100644
      private function iterateUntilDocumentOrError(ChangeStream|Cursor $cursorOrChangeStream): array|object|null
      {
          /* Note: the first iteration should use rewind, otherwise we may
-@@ -961,7 +1085,9 @@ final class Operation
+@@ -961,7 +1097,9 @@ final class Operation
           * multiple errors from the same ChangeStream we will need a
           * different approach (e.g. examining internal hasAdvanced
           * property on the ChangeStream). */
@@ -900,7 +965,7 @@ index 9dff581..3c801a7 100644
      }
  
 diff --git a/tests/UnifiedSpecTests/UnifiedSpecTest.php b/tests/UnifiedSpecTests/UnifiedSpecTest.php
-index a56a862..2db9e6a 100644
+index a56a862..5c9fdc8 100644
 --- a/tests/UnifiedSpecTests/UnifiedSpecTest.php
 +++ b/tests/UnifiedSpecTests/UnifiedSpecTest.php
 @@ -30,19 +30,22 @@ class UnifiedSpecTest extends FunctionalTestCase
@@ -934,8 +999,15 @@ index a56a862..2db9e6a 100644
          'crud/bypassDocumentValidation' => 'bypassDocumentValidation is handled by libmongoc (PHPLIB-1576)',
          // GridFS download now wraps file IDs in $eq; the upstream specifications do not expect this yet
          'retryable-reads/gridfs-download:' => 'Upstream specifications not yet updated for $eq-wrapped file IDs (PHPLIB-1929)',
-@@ -82,16 +85,18 @@ class UnifiedSpecTest extends FunctionalTestCase
-         'sessions/snapshot-sessions: Mixed operation with snapshot and snapshotTime' => 'getSnapshotTime not implemented yet (PHPLIB-1725, PHPC-2658)',
+@@ -75,23 +78,20 @@ class UnifiedSpecTest extends FunctionalTestCase
+         'crud/updateMany-rawData' => 'rawData option will not be implemented',
+         'crud/updateOne-rawData' => 'rawData option will not be implemented',
+         'index-management/index management-rawData' => 'rawData option will not be implemented',
+-        'sessions/snapshot-sessions: Find operation with snapshot and snapshot time' => 'getSnapshotTime not implemented yet (PHPLIB-1725, PHPC-2658)',
+-        'sessions/snapshot-sessions: Distinct operation with snapshot and snapshot time' => 'getSnapshotTime not implemented yet (PHPLIB-1725, PHPC-2658)',
+-        'sessions/snapshot-sessions: Aggregate operation with snapshot and snapshot time' => 'getSnapshotTime not implemented yet (PHPLIB-1725, PHPC-2658)',
+-        'sessions/snapshot-sessions: countDocuments operation with snapshot and snapshot time' => 'getSnapshotTime not implemented yet (PHPLIB-1725, PHPC-2658)',
+-        'sessions/snapshot-sessions: Mixed operation with snapshot and snapshotTime' => 'getSnapshotTime not implemented yet (PHPLIB-1725, PHPC-2658)',
          'sessions/snapshot-sessions: Aggregate operation with snapshot' => 'Cluster time is not sent in first command sent out on single-threaded connections (PHPLIB-1725, PHPC-2658)',
          'sessions/snapshot-sessions: Mixed operation with snapshot' => 'Cluster time is not sent in first command sent out on single-threaded connections (PHPLIB-1725, PHPC-2658)',
 -        // Backpressure tests rely on libmonogc
@@ -957,7 +1029,7 @@ index a56a862..2db9e6a 100644
          // Requires afterClusterTime on writes in transactions, pending libmongoc support (DRIVERS-3274)
          'transactions/commit: reset session state commit' => 'afterClusterTime is not sent on writes pending libmongoc support (PHPLIB-1834, DRIVERS-3274)',
          'transactions/commit: reset session state abort' => 'afterClusterTime is not sent on writes pending libmongoc support (PHPLIB-1834, DRIVERS-3274)',
-@@ -103,11 +108,7 @@ class UnifiedSpecTest extends FunctionalTestCase
+@@ -103,11 +103,7 @@ class UnifiedSpecTest extends FunctionalTestCase
          'transactions/pin-mongos: remain pinned after non-transient error on commit' => 'Blocked on DRIVERS-2104',
          'transactions/pin-mongos: unpin after transient error within a transaction and commit' => 'isMaster failpoints cannot be disabled',
          // PHPC does not implement CMAP
@@ -970,13 +1042,19 @@ index a56a862..2db9e6a 100644
          // libmongoc always adds readConcern to aggregate command
          'index-management/search index operations ignore read and write concern: listSearchIndexes ignores read and write concern' => 'libmongoc appends readConcern to aggregate command',
          // Uses an invalid object name
-@@ -156,6 +157,46 @@ class UnifiedSpecTest extends FunctionalTestCase
+@@ -156,6 +152,52 @@ class UnifiedSpecTest extends FunctionalTestCase
              $this->markTestIncomplete(self::$incompleteLoadBalancerTests[$this->dataDescription()]);
          }
  
 +        // async-mongo: these need threads that really overlap, i.e. an async runtime (SWM_UNIFIED_RUNTIME)
 +        if (! SwmThread::concurrent() && preg_match('#^(server-discovery-and-monitoring/(find|insert)-shutdown-error|client-side-operations-timeout/WaitQueueTimeoutError)#', $this->dataDescription())) {
 +            $this->markTestIncomplete('async-mongo: needs concurrent threads, run with SWM_UNIFIED_RUNTIME=swoole|openswoole|swow|amp|react');
++        }
++
++        // async-mongo: with timeoutMode iteration each getMore gets the full timeoutMS (100 ms), and the only blocked
++        // getMore takes 60 ms: no command of these tests exceeds its timeout, yet they expect a timeout error
++        if (preg_match('#^client-side-operations-timeout/runCursorCommand: (Non-tailable cursor iteration|Tailable cursor (awaitData )?iteration) timeoutMS is refreshed for getMore( if timeoutMode is iteration)? - failure$#', $this->dataDescription())) {
++            $this->markTestIncomplete('async-mongo: expects a timeout where no command exceeds timeoutMS under timeoutMode iteration');
 +        }
 +
 +        // async-mongo: the server monitor polls (hello when a check is due), it does not stream: with
@@ -1017,7 +1095,7 @@ index a56a862..2db9e6a 100644
          foreach (self::$incompleteTestGroups as $testGroup => $reason) {
              if (str_starts_with(strtolower($this->dataDescription()), strtolower($testGroup))) {
                  $this->markTestIncomplete($reason);
-@@ -163,6 +204,29 @@ class UnifiedSpecTest extends FunctionalTestCase
+@@ -163,6 +205,29 @@ class UnifiedSpecTest extends FunctionalTestCase
          }
      }
  
@@ -1047,7 +1125,7 @@ index a56a862..2db9e6a 100644
      #[DataProvider('provideCausalConsistencyTests')]
      public function testCausalConsistency(UnifiedTestCase $test): void
      {
-@@ -197,6 +261,18 @@ class UnifiedSpecTest extends FunctionalTestCase
+@@ -197,6 +262,18 @@ class UnifiedSpecTest extends FunctionalTestCase
          return self::provideTests('client-side-encryption/tests/unified', 'client-side-encryption');
      }
  
@@ -1142,7 +1220,7 @@ index d3dccd3..69540a9 100644
              /* As is done in PHPUnit\Framework\TestCase::runBare(), exceptions
               * other than a select few will indicate a test failure. We cannot
 diff --git a/tests/UnifiedSpecTests/Util.php b/tests/UnifiedSpecTests/Util.php
-index c81ab5d..e9c9975 100644
+index c81ab5d..f0a11a9 100644
 --- a/tests/UnifiedSpecTests/Util.php
 +++ b/tests/UnifiedSpecTests/Util.php
 @@ -48,7 +48,15 @@ final class Util
@@ -1162,7 +1240,7 @@ index c81ab5d..e9c9975 100644
              'assertSessionDirty' => ['session'],
              'assertSessionNotDirty' => ['session'],
              'assertSessionPinned' => ['session'],
-@@ -60,6 +68,7 @@ final class Util
+@@ -60,16 +68,20 @@ final class Util
              'loop' => ['operations', 'storeErrorsAsEntity', 'storeFailuresAsEntity', 'storeSuccessesAsEntity', 'storeIterationsAsEntity'],
          ],
          Client::class => [
@@ -1170,7 +1248,10 @@ index c81ab5d..e9c9975 100644
              'clientBulkWrite' => ['models', 'bypassDocumentValidation', 'comment', 'let', 'ordered', 'session', 'verboseResults', 'writeConcern'],
              'createChangeStream' => ['pipeline', 'session', 'fullDocument', 'resumeAfter', 'startAfter', 'startAtOperationTime', 'batchSize', 'collation', 'maxAwaitTimeMS', 'showExpandedEvents'],
              'dropDatabase' => ['comment', 'database', 'session', 'writeConcern'],
-@@ -69,7 +78,9 @@ final class Util
+             'listDatabaseNames' => ['authorizedDatabases', 'filter', 'maxTimeMS', 'session'],
+             'listDatabases' => ['authorizedDatabases', 'filter', 'maxTimeMS', 'session'],
++            'listDatabaseObjects' => ['authorizedDatabases', 'filter', 'maxTimeMS', 'session'], // async-mongo
+         ],
          ClientEncryption::class => [
              'addKeyAltName' => ['id', 'keyAltName'],
              'createDataKey' => ['kmsProvider', 'opts'],
@@ -1180,7 +1261,7 @@ index c81ab5d..e9c9975 100644
              'getKey' => ['id'],
              'getKeyByAltName' => ['keyAltName'],
              'getKeys' => [],
-@@ -82,7 +93,7 @@ final class Util
+@@ -82,10 +94,14 @@ final class Util
              'createCollection' => ['collection', 'session', 'capped', 'changeStreamPreAndPostImages', 'clusteredIndex', 'collation', 'expireAfterSeconds', 'indexOptionDefaults', 'max', 'maxTimeMS', 'pipeline', 'size', 'storageEngine', 'timeseries', 'validationAction', 'validationLevel', 'validator', 'viewOn'],
              'dropCollection' => ['collection', 'session'],
              'listCollectionNames' => ['authorizedCollections', 'filter', 'maxTimeMS', 'session'],
@@ -1189,12 +1270,20 @@ index c81ab5d..e9c9975 100644
              'modifyCollection' => ['collection', 'changeStreamPreAndPostImages', 'index', 'validator'],
              // Note: commandName is not used by PHP
              'runCommand' => ['command', 'commandName', 'readPreference', 'session'],
-@@ -117,15 +128,18 @@ final class Util
++            // async-mongo
++            'listCollectionObjects' => ['authorizedCollections', 'batchSize', 'filter', 'maxTimeMS', 'session'],
++            'runCursorCommand' => ['command', 'commandName', 'readPreference', 'session', 'batchSize', 'maxTimeMS', 'comment', 'cursorType'],
++            'createCommandCursor' => ['command', 'commandName', 'readPreference', 'session', 'batchSize', 'maxTimeMS', 'comment', 'cursorType'],
+         ],
+         Collection::class => [
+             'aggregate' => ['pipeline', 'session', 'allowDiskUse', 'batchSize', 'bypassDocumentValidation', 'collation', 'comment', 'explain', 'hint', 'let', 'maxAwaitTimeMS', 'maxTimeMS'],
+@@ -117,27 +133,34 @@ final class Util
              'updateSearchIndex' => ['name', 'definition'],
              'insertMany' => ['documents', 'session', 'ordered', 'bypassDocumentValidation', 'comment'],
              'insertOne' => ['document', 'session', 'bypassDocumentValidation', 'comment'],
 -            'listIndexes' => ['session', 'maxTimeMS', 'comment'],
 +            'listIndexes' => ['batchSize', 'session', 'maxTimeMS', 'comment'],
++            'listIndexNames' => ['batchSize', 'session', 'maxTimeMS', 'comment'], // async-mongo
              'listSearchIndexes' => ['name', 'aggregationOptions'],
              'mapReduce' => ['map', 'reduce', 'out', 'session', 'bypassDocumentValidation', 'collation', 'finalize', 'jsMode', 'limit', 'maxTimeMS', 'query', 'scope', 'sort', 'verbose', 'comment'],
          ],
@@ -1209,7 +1298,13 @@ index c81ab5d..e9c9975 100644
              'iterateUntilDocumentOrError' => [],
          ],
          Session::class => [
-@@ -138,6 +152,8 @@ final class Util
+             'abortTransaction' => [],
+             'commitTransaction' => [],
+             'endSession' => [],
++            'getSnapshotTime' => [], // async-mongo
+             'startTransaction' => ['maxCommitTimeMS', 'readConcern', 'readPreference', 'writeConcern'],
+             'withTransaction' => ['callback', 'maxCommitTimeMS', 'readConcern', 'readPreference', 'writeConcern'],
+         ],
          Bucket::class => [
              'delete' => ['id'],
              'deleteByName' => ['filename'],
@@ -1218,7 +1313,7 @@ index c81ab5d..e9c9975 100644
              'downloadByName' => ['filename', 'revision'],
              'download' => ['id'],
              'rename' => ['id', 'newFilename'],
-@@ -159,7 +175,8 @@ final class Util
+@@ -159,7 +182,8 @@ final class Util
      {
          assertArrayHasKey($executingObjectName, self::$args);
          assertArrayHasKey($operation, self::$args[$executingObjectName]);

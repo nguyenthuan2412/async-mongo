@@ -133,6 +133,15 @@ class Client
         return (new ListDatabases($options))->execute(Functions::selectServer($this->manager, $options));
     }
 
+    /** The databases as Database objects (listDatabases) */
+    public function listDatabaseObjects(array $options = []): \Iterator
+    {
+        $infos = $this->listDatabases($options);
+        return (function () use ($infos) {
+            foreach ($infos as $info) yield $this->selectDatabase($info->getName());
+        })();
+    }
+
     public function selectCollection(string $databaseName, string $collectionName, array $options = []): Collection
     {
         $options += ['typeMap' => $this->typeMap];

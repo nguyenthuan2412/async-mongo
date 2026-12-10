@@ -72,8 +72,9 @@ connection handling and cursors. Sockets are PHP streams: coroutine runtimes hoo
 
 | | |
 |---|---|
-| PHP | 8.1 or newer, NTS (ZTS is not supported). CI runs PHP 8.3 |
+| PHP | 8.1 or newer, NTS (ZTS is not supported). CI runs PHP 8.1 to 8.5 |
 | OS | Linux, macOS (x86_64 and arm64) |
+| MongoDB | 4.4 or newer: replica sets, sharded clusters, standalone servers, load balancers (5.0+). CI runs the unified spec tests against MongoDB 4.4, 5.0, 6.0, 7.0 and 8.0 |
 | Async runtime (optional) | Swoole 5.1 / 6.x, OpenSwoole 22+, Swow 1.x / 2.x, AMPHP v3 (`amphp/amp`) or ReactPHP (`react/async` 4). For TLS under Swoole / OpenSwoole the extension must be built with OpenSSL: `pecl install -D 'enable-openssl="yes"' swoole` |
 | zlib | required |
 | Optional | `ext-intl` (SASLprep for non-ASCII passwords), `ext-zstd` (zstd compression), MIT Kerberos (GSSAPI), libmongocrypt ≥ 1.8 (CSFLE / Queryable Encryption; 1.13+ for KMS retries, `keyExpirationMS`, `$lookup` and encrypted client `bulkWrite`) |
@@ -318,6 +319,7 @@ Set it when both AMPHP and ReactPHP are installed and you use ReactPHP: `ini_set
 **Library (embedded PHP, mongodb/mongodb API)**
 - `Client`, `Database` and `Collection`: CRUD, bulkWrite, aggregate, countDocuments, distinct, findOneAndX, indexes and search indexes, explain, watch.
 - `ChangeStream` with automatic resume, `GridFS\Bucket` with the `gridfs://` stream wrapper, and `ClientBulkWrite`.
+- Beyond mongodb/mongodb's API: `Database::runCursorCommand()` (any cursor-returning command, iterated with `getMore`; `batchSize`, `maxTimeMS`, `comment` and `cursorType` for the getMores), `Collection::listIndexNames()`, `Database::listCollectionObjects()`, `Client::listDatabaseObjects()`, and `Session::getSnapshotTime()` with the `snapshotTime` session option (snapshot reads at a given cluster time).
 - `Operation\*` and `Model\*`.
 
 **Connectivity**
@@ -326,7 +328,7 @@ Set it when both AMPHP and ReactPHP are installed and you use ReactPHP: `ini_set
 - Read preferences with tags, `maxStalenessSeconds` and the latency window.
 - Retryable reads and writes, retries with backoff when the server is overloaded (Client Backpressure: `maxAdaptiveRetries`, `enableOverloadRetargeting`), causal consistency, snapshot sessions, `timeoutMS` (CSOT), Stable API and unacknowledged writes with `moreToCome`.
 - zlib, zstd and snappy compression, TLS, and SOCKS5 proxies.
-- Topology monitoring in background coroutines, so requests never wait for a heartbeat.
+- Topology monitoring in background coroutines, so requests never wait for a heartbeat. Discovery follows the SDAM specification (stale primaries by `setVersion` / `electionId`, `topologyVersion`, wire version checks).
 - A [connection pool](#connection-pool) per server following the CMAP spec: `maxPoolSize`, `minPoolSize`, `maxConnecting`, `maxIdleTimeMS`, `waitQueueTimeoutMS`, a fair wait queue and pool events.
 - [Connections kept across requests](#php-fpm-and-other-web-servers) under php-fpm, Apache and `php -S`.
 
@@ -730,8 +732,10 @@ This command starts a full test environment:
 | `testsuite/bson_corpus.php` | The official [BSON corpus](https://github.com/mongodb/specifications/tree/master/source/bson-corpus) (3,800+ checks) |
 | `testsuite/cmap.php` | The official [connection pool spec tests](https://github.com/mongodb/specifications/tree/master/source/connection-monitoring-and-pooling/tests/cmap-format) (all 33, failPoint tests included) |
 | `testsuite/persistence.php` | Connections kept across requests: a `php -S` server, reuse, `disableClientPersistence`, `close()` |
+| `testsuite/sdam.php` | The official [server discovery and monitoring tests](https://github.com/mongodb/specifications/tree/master/source/server-discovery-and-monitoring/tests) (all 186 of `rs`, `single`, `sharded`, `errors`, `load-balanced` and `monitoring`): replica set discovery, stale primaries (`setVersion` / `electionId`), `topologyVersion`, application errors, wire version compatibility |
 | `testsuite/uri_spec.php` | The official [connection string tests](https://github.com/mongodb/specifications/tree/master/source/connection-string), including credential disclosure |
-| `testsuite/runtimes.php` | The same scenarios under Swoole, OpenSwoole, Swow, AMPHP, ReactPHP and blocking mode: overlapping queries, a timer that keeps ticking, timeouts, pool sharing, cursors, TLS |
+| `testsuite/runtimes.php` | The same scenarios under Swoole, OpenSwoole, Swow, AMPHP, ReactPHP and blocking mode: overlapping queries, a timer that keeps ticking, timeouts, pool sharing, cursors, cursors freed by the cycle collector, TLS |
+| `testsuite/soak.php` | 32 tasks run a mix of operations (writes, cursors abandoned half way, aggregations, transactions, duplicate key errors, operations that exceed `timeoutMS`) for a while under one runtime; memory, open sockets and server cursors must not grow and the pool must stay within `maxPoolSize`. CI runs it for 15 s under every runtime |
 | `testsuite/fuzz_bson.php` | Mutation fuzzer for the BSON and Extended JSON decoders |
 | `testsuite/leak.php`, `compression.php` | Memory and cursor leaks, wire compression |
 
@@ -739,7 +743,7 @@ The official [unified spec tests](https://github.com/mongodb/specifications) als
 
 The harness is extended by [`testsuite/unified/harness.patch`](testsuite/unified/harness.patch) with what ext-mongodb cannot run because it has no connection pool: CMAP and SDAM events, `waitForEvent`, `assertEventCount`, `assertNumberConnectionsCheckedOut`, threads and topology operations. This adds the server-discovery-and-monitoring and client-backpressure test directories, and the pool, handshake-retry and backpressure tests the stock harness skips.
 
-CI runs the 2,259 tests against a three-node replica set **once per runtime**: blocking, Swoole, OpenSwoole, Swow, AMPHP and ReactPHP. Each test runs inside the runtime's scheduler, and the harness's threads are coroutines or fibers of that runtime. All of them pass. Skipped tests need a sharded or load-balanced cluster or another server version. Incomplete ones are marked by the harness itself (ext-mongodb features async-mongo does not reproduce, such as structured log messages), or need a background server monitor, which async-mongo does not run: servers are checked when an operation selects one.
+CI runs the 2,780 tests **once per runtime** (blocking, Swoole, OpenSwoole, Swow, AMPHP and ReactPHP) against a three-node replica set, a sharded cluster with two mongos and a sharded cluster behind a load balancer, and once more against a MongoDB 4.4, 5.0, 6.0 and 7.0 replica set. They include the client-side operations timeout (`timeoutMS`) directory and, with crypt_shared, the client-side encryption tests. Each test runs inside the runtime's scheduler, and the harness's threads are coroutines or fibers of that runtime. All of them pass. Skipped tests need another topology or server version, or services CI does not have (cloud KMS providers, for example). Incomplete ones are marked by the harness itself (ext-mongodb features async-mongo does not reproduce, such as structured log messages), or need the streaming server monitoring protocol (see Limitations).
 
 ```sh
 MONGODB_URI='mongodb://127.0.0.1:27017/?replicaSet=rs0' tools/run-unified.sh                 # all groups, blocking
@@ -755,7 +759,7 @@ ASYNC_RUNTIME=swow docker compose up --build --exit-code-from tests --abort-on-c
 SANITIZE=asan docker compose up --build --exit-code-from tests --abort-on-container-exit tests
 ```
 
-GitHub Actions runs every suite on Linux x86_64 for each push, across PHP 8.1–8.5, Swoole 5.1 and 6.2 and MongoDB 6, 7 and 8, plus one run under ASan/UBSan. Separate jobs run the runtime suite under OpenSwoole and Swow; every job also runs it under AMPHP, ReactPHP and blocking mode.
+GitHub Actions runs every suite on Linux x86_64 for each push, across PHP 8.1–8.5, Swoole 5.1 and 6.2 and MongoDB 6, 7 and 8, plus one run under ASan/UBSan. The unified spec tests also run against a MongoDB 4.4, 5.0, 6.0 and 7.0 replica set. Separate jobs run the runtime suite under OpenSwoole and Swow; every job also runs it under AMPHP, ReactPHP and blocking mode.
 
 ## Limitations
 

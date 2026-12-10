@@ -148,6 +148,9 @@ foreach ($client->listDatabaseNames() as $name) echo $name, PHP_EOL;
 $db->renameCollection('logs', 'logs_old');
 $db->dropCollection('logs_old');
 $db->command(['ping' => 1])->toArray();           // chạy bất kỳ lệnh database nào
+
+// lệnh trả về cursor, duyệt tiếp bằng getMore (các option áp dụng cho getMore)
+foreach ($db->runCursorCommand(['find' => 'items', 'batchSize' => 100], ['batchSize' => 500]) as $doc) { /* ... */ }
 ```
 
 `withOptions()` trả về một bản sao với cấu hình mặc định khác. Object gốc không bị thay đổi:
@@ -342,6 +345,7 @@ $items->createIndexes([
 foreach ($items->listIndexes() as $index) {
     echo $index->getName(), ' ', json_encode($index->getKey()), PHP_EOL;
 }
+$names = iterator_to_array($items->listIndexNames());   // ['_id_', 'sku_1', ...]
 $items->dropIndex('sku_1');
 ```
 
@@ -447,6 +451,8 @@ try {
 **Các kiểu session khác**:
 - **Causal consistency** (mặc định với session tạo thủ công): lệnh đọc trong session luôn thấy được các lệnh ghi trước đó của chính session, kể cả khi đọc từ secondary.
 - **Snapshot**: `$client->startSession(['snapshot' => true])` khiến mọi query đọc dữ liệu tại cùng một thời điểm.
+  `$session->getSnapshotTime()` trả về thời điểm đó (sau lần đọc đầu tiên), và một session khác có thể đọc tại cùng
+  thời điểm bằng `$client->startSession(['snapshot' => true, 'snapshotTime' => $time])`. Đọc snapshot cần MongoDB 5.0.
 
 Mỗi lúc, một session chỉ thuộc về một coroutine. Đừng dùng cùng một session ở hai coroutine song song.
 

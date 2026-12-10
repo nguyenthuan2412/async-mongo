@@ -32,6 +32,50 @@ passes all 33 cmap-format spec tests, which run in CI (`testsuite/cmap.php`, fai
     `ConnectionCheckedInEvent`);
   - `Server::getPoolStats()`.
 
+### Server discovery and monitoring
+
+The topology now follows the state machine of the SDAM specification. It passes all 178 tests of its `rs`, `single`,
+`sharded`, `errors` and `load-balanced` directories, which run in CI (`testsuite/sdam.php`). Hello replies and errors
+are fed to a topology without any I/O.
+
+- Stale primaries: the topology keeps the highest `setVersion` and `electionId` seen from a primary (electionId first
+  from MongoDB 6.0). A primary reporting older ones is ignored and marked unknown, so a member that was primary before
+  a network partition can no longer take writes from the driver. A new primary marks the previous one unknown.
+- `topologyVersion`: a hello reply or a state change error older than the server's current description is ignored.
+  A state change error stores its `topologyVersion` in the server description.
+- Replica set members whose `me` differs from the address they were reached at are removed, as are members of
+  another set. A member in `hidden` mode is `RSOther` (never selected).
+- A standalone server among several seeds, or a mongos in a replica set, is removed. In a sharded topology,
+  servers that are not mongos are removed. A replica set ghost leaves the topology type unknown.
+- `directConnection` with `replicaSet`: a server of another set is unknown.
+- Errors on application connections follow the specification's rules:
+  - Errors from a connection of an older pool generation are stale and ignored.
+  - A timeout after the handshake changes nothing.
+  - "Not writable primary" / "node is recovering" errors (by code, or by legacy message when there is no code) mark
+    the server unknown. The pool is cleared only on shutdown codes or before MongoDB 4.2.
+  - A `writeConcernError` with such a code counts as well.
+- Wire version compatibility: a server whose wire version this driver does not speak (older than MongoDB 4.2) makes
+  server selection fail at once, with the reason.
+- Fixed: a `timeoutMS` expiry while reading a reply was handled as a network error. It marked the server unknown
+  and cleared its pool, and the `killCursors` of a cursor closed after a `getMore` timeout never reached the server.
+
+### New API
+
+Beyond mongodb/mongodb's API, from the drivers' specifications. About 90 unified spec tests that used to be
+skipped now run:
+
+- `Database::runCursorCommand($command, $options)` runs any command that returns a cursor (find, aggregate,
+  checkMetadataConsistency, ...) and returns that cursor, iterated with `getMore` (run command spec):
+  - The options `batchSize`, `maxTimeMS` and `comment` apply to the getMores.
+  - `cursorType` is `tailable` or `tailableAwait`; `timeoutMS` and `timeoutMode` apply as usual.
+  - A reply that is not a cursor is an error.
+  - In the driver, `Command` accepts the getMore options `batchSize`, `maxTimeMS`, `comment`, `tailable` and
+    `requireCursor`.
+- `Collection::listIndexNames()`, `Database::listCollectionObjects()` (`Collection` objects) and
+  `Client::listDatabaseObjects()` (`Database` objects).
+- `Session::getSnapshotTime()`, and the `snapshotTime` option of `startSession()` (with `snapshot: true`): snapshot
+  reads at a given cluster time, for example the one of another snapshot session.
+
 ### Connections kept across requests (PHP-FPM, Apache, `php -S`)
 
 - When a client is released, its idle connections are parked as persistent streams, together with its monitoring
@@ -62,6 +106,18 @@ total time spent retrying is still what you want.
 
 ### Fixed
 
+- AMPHP and ReactPHP before PHP 8.4: a cursor left open and freed by the cycle collector (`gc_collect_cycles()`, or the
+  automatic collection) sent its `killCursors` from the destructor, where PHP does not allow a Fiber switch. The wait
+  for a pooled connection then held the whole event loop, and with every connection in use the other tasks timed out
+  waiting for the pool. Such a cursor is now killed with the client's next command.
+
+- With `timeoutMS`, an operation whose deadline expired while waiting for the reply is no longer retried. The
+  coroutine runtimes' timers can fire a little before the deadline, and a retryable read was then sent again.
+
+- A snapshot session on a server older than MongoDB 5.0 fails before the command is sent, with a client error
+  (*Snapshot reads require MongoDB 5.0 or later*), instead of the server's error.
+- A `find` cursor with a `limit` asks the server in `getMore` for no more than what is left of the limit (`batchSize`),
+  and stops once the limit is reached, like libmongoc.
 - **AMPHP / Revolt: no background task ever ran.** `Revolt\EventLoop::queue()` takes a `Closure` only and the driver
   gave it a callable string: the call failed silently, so `minPoolSize` was never filled and every server check ran
   in the request that found it due instead of in the background. A runtime test now checks that background tasks run.
@@ -207,6 +263,10 @@ total time spent retrying is still what you want.
   failures of fail point tests in CI.
 - The test containers whose image runs an init step (`mongo-auth`, `krb-mongo`) restart when that step fails to stop
   its temporary `mongod`, a sporadic failure of the official image that aborted whole CI jobs.
+- The unified spec tests also run against MongoDB 4.4, 5.0, 6.0 and 7.0 (a replica set, under Swoole). The test
+  servers' health checks work with the legacy `mongo` shell of the 4.4 image.
+- `testsuite/soak.php`: 32 tasks run a mix of operations under one runtime for a while, and memory, open sockets and
+  server cursors must not grow. CI runs it for 15 s under every runtime.
 - Not run: `rediscover-quickly-after-step-down` expects the streaming server monitoring protocol, which this driver does
   not implement (see Limitations in the README).
 

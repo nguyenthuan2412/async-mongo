@@ -949,6 +949,7 @@ static void cursor_take_batch(swm_cursor_obj *c, zend_string *raw, zval *reply, 
     } else {
         array_init(&c->batch);
     }
+    c->received += zend_hash_num_elements(Z_ARRVAL(c->batch));
     c->pos = 0;
     if ((v = hfind(cz, "id"))) {
         zend_bool ok;
@@ -1006,13 +1007,34 @@ static int cursor_getmore(swm_cursor_obj *c, swm_error *err)
     zend_string *raw = NULL;
     swm_exec_opts o;
     int rc;
+    if (c->limit > 0 && c->received >= c->limit) {
+        /* the limit is reached: the server's cursor is no longer needed */
+        if (c->server && swm_client_can_io(c->client)) cursor_kill_now(c);
+        c->id = 0;
+        cursor_release_implicit(c);
+        if (c->pinned_conn) {
+            swm_conn_unpin(c->client, c->pinned_conn, 0);
+            c->pinned_conn = NULL;
+        }
+        zval_ptr_dtor(&c->batch);
+        array_init(&c->batch);
+        c->pos = 0;
+        return SUCCESS;
+    }
     memset(&o, 0, sizeof(o));
     array_init(&cmd);
     swm_new_int64(&idz, c->id);
     add_assoc_zval(&cmd, "getMore", &idz);
     add_assoc_str(&cmd, "collection", zend_string_copy(c->coll));
-    if (c->batch_size > 0) add_assoc_long(&cmd, "batchSize", c->batch_size);
+    if (c->limit > 0) {
+        /* like libmongoc: never ask for more than what is left of the limit */
+        zend_long left = c->limit - c->received;
+        add_assoc_long(&cmd, "batchSize", c->batch_size > 0 && c->batch_size < left ? c->batch_size : left);
+    } else if (c->batch_size > 0) {
+        add_assoc_long(&cmd, "batchSize", c->batch_size);
+    }
     if (c->tailable && c->max_await > 0) add_assoc_long(&cmd, "maxTimeMS", c->max_await);
+    else if (c->getmore_max_time > 0) add_assoc_long(&cmd, "maxTimeMS", c->getmore_max_time);
     if (Z_TYPE(c->comment) != IS_UNDEF) { Z_TRY_ADDREF(c->comment); add_assoc_zval(&cmd, "comment", &c->comment); }
     o.server = c->server;
     o.timeout_us = c->timeout_us;
@@ -1357,7 +1379,10 @@ static void exec_command(swm_client *c, zend_string *prefer, zend_string *db, zv
     }
     if ((v = hfind(&cmd, "cursor")) && (v = hfind(v, "batchSize"))) batch = zval_get_long(v);
     if (copts && (v = hfind(copts, "maxAwaitTimeMS"))) max_await = zval_get_long(v);
-    tailable = max_await > 0 || ((v = hfind(&cmd, "tailable")) && zend_is_true(v)) || pipeline_is_changestream(&cmd);
+    /* cursor options of the getMores (run cursor command): batchSize, tailable */
+    if (copts && (v = hfind(copts, "batchSize")) && Z_TYPE_P(v) != IS_NULL) batch = zval_get_long(v);
+    tailable = max_await > 0 || ((v = hfind(&cmd, "tailable")) && zend_is_true(v)) || pipeline_is_changestream(&cmd)
+               || (copts && (v = hfind(copts, "tailable")) && zend_is_true(v));
     eff = effective_timeout(c, o.timeout_us);
     if (opt_timeout_mode(options, o.timeout_us, eff, tailable, max_await, &tmode, &err) == FAILURE) goto arg_fail;
     if (tmode == 2 && (v = hfind(&cmd, "pipeline")) && Z_TYPE_P(v) == IS_ARRAY && zend_hash_num_elements(Z_ARRVAL_P(v))) {
@@ -1398,9 +1423,32 @@ static void exec_command(swm_client *c, zend_string *prefer, zend_string *db, zv
         swm_error_throw(&err);
         return;
     }
+    if (copts && (v = hfind(copts, "requireCursor")) && zend_is_true(v)
+        && (!(v = hfind(&reply, "cursor")) || Z_TYPE_P(v) != IS_ARRAY || !hfind(v, "id"))) {
+        /* run cursor command: the reply must be a cursor */
+        if (o.implicit_kept) swm_session_pool_release(c, &o.implicit_out);
+        if (raw) zend_string_release(raw);
+        if (server) zend_string_release(server);
+        zval_ptr_dtor(&reply);
+        zval_ptr_dtor(&cmd);
+        zval_ptr_dtor(&primary);
+        swm_throw(swm_ce_UnexpectedValueException, "The command reply is not a cursor");
+        return;
+    }
     cursor_setup(return_value, c, server, raw, &reply, batch, max_await, tailable, hfind(&cmd, "comment"), sess, db);
     cursor_adopt_implicit(return_value, &o);
     swm_cursor_from(Z_OBJ_P(return_value))->timeout_us = o.timeout_us;
+    if (hfind(&cmd, "find") && (v = hfind(&cmd, "limit")) && Z_TYPE_P(v) == IS_LONG && !hfind(&cmd, "singleBatch")) {
+        swm_cursor_from(Z_OBJ_P(return_value))->limit = Z_LVAL_P(v);
+    }
+    if (copts) {
+        swm_cursor_obj *cur = swm_cursor_from(Z_OBJ_P(return_value));
+        if ((v = hfind(copts, "maxTimeMS")) && Z_TYPE_P(v) != IS_NULL) cur->getmore_max_time = zval_get_long(v);
+        if ((v = hfind(copts, "comment")) && Z_TYPE_P(v) != IS_NULL) {
+            zval_ptr_dtor(&cur->comment);
+            ZVAL_COPY(&cur->comment, v);
+        }
+    }
     if (tmode != 2 && !tailable && eff > 0) swm_cursor_from(Z_OBJ_P(return_value))->deadline = t_start + eff;
     if (o.pin_out) swm_cursor_from(Z_OBJ_P(return_value))->pinned_conn = *o.pin_out;
     if (raw) zend_string_release(raw);
@@ -1498,6 +1546,9 @@ static void exec_query(swm_client *c, zend_string *prefer, zend_string *ns, zval
     cursor_setup(return_value, c, server, raw, &reply, batch, max_await, tailable, hfind(&cmd, "comment"), sess, db);
     cursor_adopt_implicit(return_value, &o);
     swm_cursor_from(Z_OBJ_P(return_value))->timeout_us = o.timeout_us;
+    if ((v = hfind(&cmd, "limit")) && Z_TYPE_P(v) == IS_LONG && !hfind(&cmd, "singleBatch")) {
+        swm_cursor_from(Z_OBJ_P(return_value))->limit = Z_LVAL_P(v);
+    }
     if (tmode != 2 && !tailable && eff > 0) swm_cursor_from(Z_OBJ_P(return_value))->deadline = t_start + eff;
     if (o.pin_out) swm_cursor_from(Z_OBJ_P(return_value))->pinned_conn = *o.pin_out;
     if (raw) zend_string_release(raw);
@@ -2767,6 +2818,25 @@ PHP_METHOD(AsyncMongo_Driver_Manager, __swmPool)
     if (err.kind != SWM_ERR_NONE) { zval_ptr_dtor(return_value); ZVAL_NULL(return_value); swm_error_throw(&err); RETURN_THROWS(); }
 }
 
+/* @internal SDAM spec test runner: feeds hello replies ("response") and application errors ("appError") to the
+ * topology without I/O, and reports its state ("state") */
+PHP_METHOD(AsyncMongo_Driver_Manager, __swmSdam)
+{
+    swm_manager_obj *m = THIS_MANAGER();
+    zend_string *op;
+    zval *arg = NULL;
+    swm_error err;
+    ZEND_PARSE_PARAMETERS_START(1, 2)
+        Z_PARAM_STR(op)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_ZVAL(arg)
+    ZEND_PARSE_PARAMETERS_END();
+    if (!m->client) { swm_throw(swm_ce_LogicException, "Manager is closed"); RETURN_THROWS(); }
+    swm_error_init(&err);
+    swm_client_sdam_test(m->client, op, arg, return_value, &err);
+    if (err.kind != SWM_ERR_NONE) { zval_ptr_dtor(return_value); ZVAL_NULL(return_value); swm_error_throw(&err); RETURN_THROWS(); }
+}
+
 /* the connection string with credentials redacted, built from the parsed components */
 PHP_METHOD(AsyncMongo_Driver_Manager, __toString)
 {
@@ -3008,6 +3078,17 @@ PHP_METHOD(AsyncMongo_Driver_Manager, startSession)
         swm_throw(swm_ce_InvalidArgumentException, "Only one of \"causalConsistency\" and \"snapshot\" can be enabled");
         RETURN_THROWS();
     }
+    if ((v = hfind(options, "snapshotTime")) && Z_TYPE_P(v) != IS_NULL) {
+        zval *snap = hfind(options, "snapshot");
+        if (Z_TYPE_P(v) != IS_OBJECT || Z_OBJCE_P(v) != swm_ce_Timestamp) {
+            swm_throw(swm_ce_InvalidArgumentException, "Expected \"snapshotTime\" option to be %s, %s given", ZSTR_VAL(swm_ce_Timestamp->name), zend_zval_type_name(v));
+            RETURN_THROWS();
+        }
+        if (!snap || !zend_is_true(snap)) {
+            swm_throw(swm_ce_InvalidArgumentException, "\"snapshotTime\" option requires \"snapshot\" to be true");
+            RETURN_THROWS();
+        }
+    }
     if ((v = hfind(options, "defaultTimeoutMS")) && Z_TYPE_P(v) != IS_NULL && (Z_TYPE_P(v) != IS_LONG || Z_LVAL_P(v) < 0)) {
         swm_throw(swm_ce_InvalidArgumentException, "Expected \"defaultTimeoutMS\" option to be a non-negative integer");
         RETURN_THROWS();
@@ -3029,6 +3110,8 @@ PHP_METHOD(AsyncMongo_Driver_Manager, startSession)
     s->causal = 1;
     if ((v = hfind(options, "causalConsistency"))) s->causal = zend_is_true(v);
     if ((v = hfind(options, "snapshot")) && zend_is_true(v)) { s->snapshot = 1; s->causal = 0; }
+    /* snapshot reads at a given cluster time (sessions spec: snapshotTime) instead of the first read's */
+    if (s->snapshot && (v = hfind(options, "snapshotTime")) && Z_TYPE_P(v) == IS_OBJECT) ZVAL_COPY(&s->snapshot_time, v);
     if ((v = hfind(options, "defaultTimeoutMS")) && Z_TYPE_P(v) == IS_LONG) s->default_timeout_us = Z_LVAL_P(v) ? Z_LVAL_P(v) * 1000 : -1;
 }
 
@@ -3425,6 +3508,15 @@ PHP_METHOD(AsyncMongo_Driver_Session, isDirty)
     RETURN_BOOL(THIS_SESSION()->ss.dirty);
 }
 
+/* the cluster time of a snapshot session's reads (its snapshotTime option, or the first read's atClusterTime), or null */
+PHP_METHOD(AsyncMongo_Driver_Session, getSnapshotTime)
+{
+    swm_session_obj *s = THIS_SESSION();
+    ZEND_PARSE_PARAMETERS_NONE();
+    if (!s->snapshot || Z_TYPE(s->snapshot_time) == IS_UNDEF) RETURN_NULL();
+    RETURN_COPY(&s->snapshot_time);
+}
+
 PHP_METHOD(AsyncMongo_Driver_Session, getOperationTime)
 {
     swm_session_obj *s = THIS_SESSION();
@@ -3724,6 +3816,7 @@ static const zend_function_entry manager_methods[] = {
     ME(Manager, close, ai_void)
     PHP_ME(AsyncMongo_Driver_Manager, __swmTask, ai_swm_task, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(AsyncMongo_Driver_Manager, __swmPool, ai_swm_pool, ZEND_ACC_PUBLIC)
+    PHP_ME(AsyncMongo_Driver_Manager, __swmSdam, ai_swm_pool, ZEND_ACC_PUBLIC)
     PHP_ME(AsyncMongo_Driver_Manager, __swmParseUri, ai_swm_parse_uri, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_FE_END
 };
@@ -3866,6 +3959,7 @@ static const zend_function_entry session_methods[] = {
     ME_FINAL(Session, isInTransaction, ai_bool)
     ME_FINAL(Session, isDirty, ai_bool)
     ME_FINAL(Session, getOperationTime, ai_ts_null)
+    ME_FINAL(Session, getSnapshotTime, ai_ts_null)
     ME_FINAL(Session, getClusterTime, ai_object_null)
     ME_FINAL(Session, getServer, ai_server_null)
     ME_FINAL(Session, advanceOperationTime, ai_adv_op)

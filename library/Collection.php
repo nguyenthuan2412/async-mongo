@@ -310,6 +310,15 @@ class Collection
         return (new ListIndexes($this->databaseName, $this->collectionName, $options))->execute($this->primary($options));
     }
 
+    /** The names of this collection's indexes (listIndexes) */
+    public function listIndexNames(array $options = []): \Iterator
+    {
+        $infos = $this->listIndexes($options);
+        return (static function () use ($infos) {
+            foreach ($infos as $info) yield $info->getName();
+        })();
+    }
+
     public function listSearchIndexes(array $options = []): \Iterator
     {
         $options = $this->withTimeout($options);
