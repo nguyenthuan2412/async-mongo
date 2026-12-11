@@ -3007,6 +3007,41 @@ static int server_info(swm_server_obj *s, zval *info)
     return SUCCESS;
 }
 
+/* as ext-mongodb: var_dump(), (array) and comparisons see the server's description (two Server objects of different
+ * servers are not equal for PHPUnit's assertNotEquals, mongo-php-library's retryable writes prose test 4) */
+static HashTable *server_get_properties_for(zend_object *o, zend_prop_purpose purpose)
+{
+    swm_server_obj *s = (swm_server_obj *) ((char *) o - XtOffsetOf(swm_server_obj, std));
+    zval info, *v, *hello;
+    HashTable *ht;
+    zend_long type;
+    if (purpose != ZEND_PROP_PURPOSE_DEBUG && purpose != ZEND_PROP_PURPOSE_ARRAY_CAST && purpose != ZEND_PROP_PURPOSE_VAR_EXPORT) {
+        return zend_std_get_properties_for(o, purpose);
+    }
+    ALLOC_HASHTABLE(ht);
+    zend_hash_init(ht, 12, NULL, ZVAL_PTR_DTOR, 0);
+    if (!s->client || swm_client_server_info(s->client, s->address, &info) == FAILURE) return ht;
+    type = zval_get_long(hfind(&info, "type"));
+    hello = hfind(&info, "hello");
+#define PUT(k, z) zend_hash_str_update(ht, k, sizeof(k) - 1, z)
+    if ((v = hfind(&info, "host"))) { Z_TRY_ADDREF_P(v); PUT("host", v); }
+    if ((v = hfind(&info, "port"))) { Z_TRY_ADDREF_P(v); PUT("port", v); }
+    { zval z; ZVAL_LONG(&z, type); PUT("type", &z); }
+    { zval z; ZVAL_BOOL(&z, type == 4); PUT("is_primary", &z); }
+    { zval z; ZVAL_BOOL(&z, type == 5); PUT("is_secondary", &z); }
+    { zval z; ZVAL_BOOL(&z, type == 6); PUT("is_arbiter", &z); }
+    { zval z; v = hfind(hello, "hidden"); ZVAL_BOOL(&z, v && zend_is_true(v)); PUT("is_hidden", &z); }
+    { zval z; v = hfind(hello, "passive"); ZVAL_BOOL(&z, v && zend_is_true(v)); PUT("is_passive", &z); }
+    if ((v = hfind(&info, "tags")) && Z_TYPE_P(v) == IS_ARRAY && zend_hash_num_elements(Z_ARRVAL_P(v))) { Z_TRY_ADDREF_P(v); PUT("tags", v); }
+    if (hello && Z_TYPE_P(hello) == IS_ARRAY) { Z_TRY_ADDREF_P(hello); PUT("last_hello_response", hello); }
+    else { zval z; array_init(&z); PUT("last_hello_response", &z); }
+    if ((v = hfind(&info, "latency")) && zval_get_long(v) >= 0) { Z_TRY_ADDREF_P(v); PUT("round_trip_time", v); }
+    else { zval z; ZVAL_NULL(&z); PUT("round_trip_time", &z); }
+#undef PUT
+    zval_ptr_dtor(&info);
+    return ht;
+}
+
 #define SERVER_INFO_METHOD(name, body) \
 PHP_METHOD(AsyncMongo_Driver_Server, name) \
 { \
@@ -4246,6 +4281,7 @@ void swm_driver_minit(void)
     manager_handlers.get_gc = manager_get_gc;
     swm_ce_Server = reg_custom("AsyncMongo\\Driver\\Server", server_methods, server_create, &server_handlers,
                                XtOffsetOf(swm_server_obj, std), server_free);
+    server_handlers.get_properties_for = server_get_properties_for;
     swm_ce_Session = reg_custom("AsyncMongo\\Driver\\Session", session_methods, session_create, &session_handlers,
                                 XtOffsetOf(swm_session_obj, std), session_free);
     swm_ce_Cursor = reg_custom("AsyncMongo\\Driver\\Cursor", cursor_methods, cursor_create, &cursor_handlers,
