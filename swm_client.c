@@ -3909,20 +3909,21 @@ static void discover(swm_client *c, swm_server *s)
 
 /* SDAM "Error handling": an error on an application connection (not the monitor's). conn_gen: generation of the
  * connection it came from; before_hs: during that connection's handshake; max_wire: the server's wire version. */
-static void sdam_app_error(swm_client *c, swm_server *s, uint64_t conn_gen, swm_error *err, zend_bool before_hs, zend_long max_wire)
+/* 1: a state change error ignored as stale with the same topologyVersion as the server's (see below), else 0 */
+static int sdam_app_error(swm_client *c, swm_server *s, uint64_t conn_gen, swm_error *err, zend_bool before_hs, zend_long max_wire)
 {
     const char *msg = err->msg ? ZSTR_VAL(err->msg) : "error";
     zend_bool network = err->kind == SWM_ERR_NETWORK || (err->kind == SWM_ERR_TIMEOUT && !(err->flags & SWM_ERRF_POOL));
     zend_bool state_change = 0;
     zval *tv = NULL;
-    if (c->load_balanced || s->removed || conn_gen < s->generation || (err->flags & SWM_ERRF_POOL_CLEARED)) return;
+    if (c->load_balanced || s->removed || conn_gen < s->generation || (err->flags & SWM_ERRF_POOL_CLEARED)) return 0;
     if (network) {
         /* an operation timeout after the handshake says nothing about the server */
-        if (err->kind == SWM_ERR_TIMEOUT && !before_hs) return;
+        if (err->kind == SWM_ERR_TIMEOUT && !before_hs) return 0;
         /* backpressure: an overloaded server is not marked unknown, and its pool not cleared */
-        if (swm_error_has_label(err, "SystemOverloadedError")) return;
+        if (swm_error_has_label(err, "SystemOverloadedError")) return 0;
         server_mark_unknown(c, s, msg, 1);
-        return;
+        return 0;
     }
     if (err->kind == SWM_ERR_SERVER) {
         /* the code decides; without one, the legacy messages */
@@ -3932,7 +3933,7 @@ static void sdam_app_error(swm_client *c, swm_server *s, uint64_t conn_gen, swm_
     if (!state_change) {
         /* any other error before the handshake completed (authentication among them) */
         if (before_hs) server_mark_unknown(c, s, msg, 1);
-        return;
+        return 0;
     }
     if (Z_TYPE(err->reply) == IS_ARRAY) {
         tv = hfind(&err->reply, "topologyVersion");
@@ -3942,8 +3943,12 @@ static void sdam_app_error(swm_client *c, swm_server *s, uint64_t conn_gen, swm_
         }
         if (tv && Z_TYPE_P(tv) != IS_ARRAY) tv = NULL;
     }
-    /* stale: the server's description is already as new as the error */
-    if (tv && tv_compare(tv, &s->tv) != -2 && tv_compare(tv, &s->tv) <= 0) return;
+    /* stale: the server's description is already as new as the error. One as new (the same topologyVersion) still
+     * gets the server checked before a retry selects it: MongoDB 9.0 interrupts operations when it steps down
+     * (InterruptedDueToReplStateChange) before it increments its topologyVersion */
+    if (tv && tv_compare(tv, &s->tv) != -2 && tv_compare(tv, &s->tv) <= 0) {
+        return tv_compare(tv, &s->tv) == 0;
+    }
     if (tv) Z_TRY_ADDREF_P(tv);
     /* the pool is cleared when the server shuts down, or before MongoDB 4.2 (which closed the connections) */
     server_mark_unknown(c, s, msg, err->code == 91 || err->code == 11600 || max_wire <= 7);
@@ -3951,6 +3956,7 @@ static void sdam_app_error(swm_client *c, swm_server *s, uint64_t conn_gen, swm_
         zval_ptr_dtor(&s->tv);
         ZVAL_COPY_VALUE(&s->tv, tv);
     }
+    return 0;
 }
 
 /* SDAM "Checking wire protocol compatibility": the wire versions this driver speaks */
@@ -6207,6 +6213,9 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
     swm_server_session implicit, *iss = o->implicit_in; /* implicit session: own (have_implicit) or the cursor's */
     zend_bool have_implicit = 0, use_txn = 0, retryable, in_txn, write = o->write, label_based = 0, sensitive = 0;
     swm_error first_err;
+    /* the server whose state change error SDAM ignored as stale with the same topologyVersion: the next attempt checks
+     * the topology before it uses that server again. Compared, never dereferenced */
+    const swm_server *recheck_srv = NULL;
     zend_long ev_conn_id = 0;   /* connection the started event was published for */
     zval ev_service_id;
     zend_bool started_emitted = 0;
@@ -6327,6 +6336,27 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
             if (s && s->type != SRV_UNKNOWN) server_addref(s); else s = NULL;
         }
         if (!s) s = select_server(c, &rp, write || in_txn, pinned, deadline, err);
+        if (s && attempts > 0 && s == recheck_srv && !pinned && !c->load_balanced) {
+            /* the previous attempt failed with a state change error ignored as stale (see sdam_app_error): a check of
+             * the topology first (or the wait for the one in progress), so the retry goes to the new primary rather
+             * than to the one stepping down */
+            zval tv0;
+            int64_t until = swm_now_us() + 500000;   /* minHeartbeatFrequencyMS */
+            if (deadline && until > deadline) until = deadline;
+            ZVAL_COPY(&tv0, &s->tv);
+            recheck_srv = NULL;
+            for (;;) {
+                topology_scan(c);
+                /* the server stepped down, or told a newer topologyVersion: the description is current */
+                if (s->removed || s->type != SRV_RS_PRIMARY || tv_compare(&s->tv, &tv0) != 0 || c->closed) break;
+                if (swm_now_us() + 25000 >= until) break;
+                swm_sleep_us(25000);
+            }
+            zval_ptr_dtor(&tv0);
+            server_release(s);
+            s = select_server(c, &rp, write || in_txn, pinned, deadline, err);
+        }
+        recheck_srv = NULL;   /* for this attempt only: set again by its error, if any */
         if (!s) {
             if (in_txn && !o->txn_control) swm_error_add_label(err, "TransientTransactionError");
             if (o->txn_control && cmd_name && zend_string_equals_literal(cmd_name, "commitTransaction")) {
@@ -6597,7 +6627,7 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
                     swm_error_init(&we);
                     swm_error_set(&we, SWM_ERR_SERVER, zv_long(hfind(wce, "code"), 0), "%s", m && Z_TYPE_P(m) == IS_STRING ? Z_STRVAL_P(m) : "write concern error");
                     ZVAL_COPY(&we.reply, reply);
-                    sdam_app_error(c, s, s->generation, &we, 0, s->max_wire);
+                    if (sdam_app_error(c, s, s->generation, &we, 0, s->max_wire)) recheck_srv = s;
                     swm_error_clear(&we);
                 }
                 if (wce && retryable && write && attempts == 0) {
@@ -6673,7 +6703,8 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
             if (in_txn && !o->txn_control) swm_error_add_label(err, "TransientTransactionError");
             if (retryable && write) swm_error_add_label(err, "RetryableWriteError");
         } else if (!c->load_balanced && !sdam_skip && err->kind == SWM_ERR_SERVER) {
-            sdam_app_error(c, s, s->generation, err, 0, s->max_wire); /* state change errors (code, or legacy message) */
+            /* state change errors (code, or legacy message) */
+            if (sdam_app_error(c, s, s->generation, err, 0, s->max_wire)) recheck_srv = s;
         } else if (c->load_balanced && checkin_later && !conn_stale(s, checkin_later) && err->kind == SWM_ERR_SERVER
                    && code_in(err->code, state_change_codes)) {
             /* load balancer spec: a state change error (ok: 0 reply) clears its serviceId's pool, before the check in */
@@ -6739,17 +6770,27 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
             server_release(s);
         }
         attempts++;
-        /* keep the first error: if the retry cannot even select a server, that error is the one to report */
-        swm_error_clear(&first_err);
-        first_err = *err;
+        /* keep the previous error: if the retry cannot even select a server, that error is the one to report. An
+         * error labelled NoWritesPerformed does not replace one without it (retryable writes specification: the most
+         * recent error that is not NoWritesPerformed is reported, the first one if all of them are) */
+        if (first_err.kind == SWM_ERR_NONE || !swm_error_has_label(err, "NoWritesPerformed")) {
+            swm_error_clear(&first_err);
+            first_err = *err;
+        } else {
+            swm_error_clear(err);
+        }
         swm_error_init(err);
     }
 fail:
     zval_ptr_dtor(&ev_service_id);
     if (avoid) zend_string_release(avoid);
     if (first_err.kind != SWM_ERR_NONE) {
-        if (err->kind == SWM_ERR_SELECTION) { swm_error_clear(err); *err = first_err; }
-        else swm_error_clear(&first_err);
+        if (err->kind == SWM_ERR_SELECTION || (write && swm_error_has_label(err, "NoWritesPerformed"))) {
+            swm_error_clear(err);
+            *err = first_err;
+        } else {
+            swm_error_clear(&first_err);
+        }
     }
     if (sess && (in_txn || o->txn_control)) {
         if (Z_TYPE(err->reply) == IS_ARRAY) keep_recovery_token(sess, &err->reply);

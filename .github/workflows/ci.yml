@@ -96,6 +96,15 @@ jobs:
           -e CRYPT_SHARED_LIB_PATH=/opt/crypt/mongo_crypt_v1.so
           -e PHP_ARGS='-d async_mongo.runtime=auto'
           tests sh tools/run-unified.sh
+      - name: Retryable writes prose tests (return the original error, retry on another mongos)
+        run: >
+          docker compose run --rm --no-deps
+          -e MONGODB_URI='${{ matrix.uri }}'
+          -e SWM_UNIFIED_RUNTIME=${{ matrix.runtime }}
+          -e SWM_VENDOR=${{ matrix.vendor }}
+          -e SWM_UNIFIED_TEST=tests/SpecTests/RetryableWrites
+          -e PHP_ARGS='-d async_mongo.runtime=auto'
+          tests sh tools/run-unified.sh
       - name: Tear down
         if: always()
         run: docker compose down -v

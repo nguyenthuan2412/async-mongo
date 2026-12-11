@@ -1801,9 +1801,22 @@ static int bulk_run_batch(swm_client *c, zend_string *prefer, zend_string *db, z
     rc = swm_execute(c, db, &cmd, &o, &reply, NULL, &server, err);
     zval_ptr_dtor(&cmd);
     zval_ptr_dtor(&seqs);
-    if (rc == FAILURE) return FAILURE;
-    if (st->server) zend_string_release(st->server);
-    st->server = server;
+    if (rc == FAILURE) {
+        zval *okv;
+        /* a write concern error that was retried, the retry then failing with NoWritesPerformed: the error reported
+         * is the original reply (ok: 1, the write done), the batch's result with its writeConcernError, as when the
+         * write concern error is not retried (retryable writes specification, "Return Original Error") */
+        if (err->kind != SWM_ERR_SERVER || Z_TYPE(err->reply) != IS_ARRAY || !hfind(&err->reply, "writeConcernError")
+            || !(okv = hfind(&err->reply, "ok")) || !zend_is_true(okv)) {
+            return FAILURE;
+        }
+        ZVAL_COPY(&reply, &err->reply);
+        swm_error_clear(err);
+    }
+    if (server) {
+        if (st->server) zend_string_release(st->server);
+        st->server = server;
+    }
     {
         zend_long n = zval_get_long((v = hfind(&reply, "n")) ? v : &EG(uninitialized_zval));
         if (kind == BW_INSERT) {

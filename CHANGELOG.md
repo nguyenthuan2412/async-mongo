@@ -126,6 +126,17 @@ total time spent retrying is still what you want.
 
 ### Fixed
 
+- Retryable writes during a primary step down on MongoDB 9.0, found by `testsuite/failover.php`:
+  - when the retry fails with an error labelled `NoWritesPerformed`, the error reported is the previous one (the
+    most recent without that label), as the retryable writes specification requires. The retry's error was reported,
+    although the first attempt had written the document. When that original error is a write concern error, the
+    `BulkWriteException` carries the write's result and its `WriteConcernError`, as when it is not retried
+    (mongo-php-library's prose test 3, now run in CI with the other retryable writes prose tests);
+  - MongoDB 9.0 interrupts operations (`InterruptedDueToReplStateChange`) before it increments its
+    `topologyVersion`, so SDAM ignores the error as stale and the immediate retry went to the primary stepping down.
+    After such an error (one with the topologyVersion already known), the retry first checks the topology, for at
+    most `minHeartbeatFrequencyMS` (500 ms) until the server steps down or reports a newer topologyVersion. Step
+    downs under load no longer fail writes.
 - Compatibility with ext-mongodb, found by mongo-php-library's client-side encryption prose tests:
   - a bulk write that fails on authentication or encryption raises a `BulkWriteException`, with the original exception
     as its previous one, as it does for network errors;

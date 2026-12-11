@@ -44,7 +44,15 @@ Swoole\Coroutine\run(function () use ($uri, $rounds, &$failed) {
                     $coll->findOne(['k' => "$w-$i"]);
                     $reads++;
                 } catch (DriverException $e) {
-                    $errors[] = get_class($e) . ': ' . $e->getMessage();
+                    // the code, the labels and the write errors tell which retry rule did not apply
+                    $info = 'code ' . $e->getCode();
+                    if (method_exists($e, 'getErrorLabels') && $e->getErrorLabels()) $info .= ', labels ' . implode(',', $e->getErrorLabels());
+                    if ($e instanceof AsyncMongo\Driver\Exception\BulkWriteException) {
+                        foreach ($e->getWriteResult()->getWriteErrors() as $we) $info .= ', write error ' . $we->getCode();
+                        if ($wce = $e->getWriteResult()->getWriteConcernError()) $info .= ', write concern error ' . $wce->getCode();
+                    }
+                    if ($p = $e->getPrevious()) $info .= ', previous ' . get_class($p) . ' (' . $p->getCode() . ': ' . $p->getMessage() . ')';
+                    $errors[] = get_class($e) . ': ' . $e->getMessage() . " [$info]";
                 }
             }
             $wg->done();
