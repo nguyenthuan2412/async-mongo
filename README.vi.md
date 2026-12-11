@@ -72,7 +72,7 @@ socket sang non-blocking và chờ qua event loop.
 
 | | |
 |---|---|
-| PHP | 8.1 trở lên, bản NTS (không hỗ trợ ZTS). CI chạy PHP 8.1 đến 8.5 |
+| PHP | 8.1 trở lên, bản NTS (không hỗ trợ ZTS). CI chạy PHP 8.1 đến 8.6. Trên PHP 8.6, Swoole, OpenSwoole và Swow chưa có bản release, nên phần được test ở đó là chế độ blocking, AMPHP và ReactPHP. Image Docker chính thức `php:8.6` chỉ có bản ZTS: hãy tự build PHP NTS hoặc dùng gói của distro |
 | Hệ điều hành | Linux, macOS (x86_64 và arm64) |
 | MongoDB | 4.4 trở lên: replica set, sharded cluster, server đơn, load balancer (5.0+). CI chạy unified spec test với MongoDB 4.4, 5.0, 6.0, 7.0, 8.0 và 9.0 |
 | Runtime async (không bắt buộc) | Swoole 5.1 / 6.x, OpenSwoole 22+, Swow 1.x / 2.x, AMPHP v3 (`amphp/amp`) hoặc ReactPHP (`react/async` 4). Muốn dùng TLS với Swoole / OpenSwoole thì extension phải được build kèm OpenSSL: `pecl install -D 'enable-openssl="yes"' swoole` |
@@ -765,7 +765,7 @@ ASYNC_RUNTIME=swow docker compose up --build --exit-code-from tests --abort-on-c
 SANITIZE=asan docker compose up --build --exit-code-from tests --abort-on-container-exit tests
 ```
 
-Mỗi lần push, GitHub Actions chạy toàn bộ các bộ test trên Linux x86_64 và arm64 với PHP 8.1–8.5, Swoole 5.1 và 6.2, OpenSwoole 22 và 26, Swow 2, MongoDB 6, 7, 8 và 9, thêm một lượt chạy dưới ASan/UBSan; job nào cũng chạy thêm bộ test runtime và soak dưới AMPHP, ReactPHP và chế độ blocking. Unified spec test còn chạy trên replica set MongoDB 4.4, 5.0, 6.0, 7.0 và 9.0. Một workflow riêng chạy soak 1 giờ cho từng runtime.
+Mỗi lần push, GitHub Actions chạy toàn bộ các bộ test trên Linux x86_64 và arm64 với PHP 8.1–8.6 (8.6 chưa có runtime coroutine vì Swoole, OpenSwoole và Swow chưa có bản cho 8.6), Swoole 5.1 và 6.2, OpenSwoole 22 và 26, Swow 2, MongoDB 6, 7, 8 và 9, thêm một lượt chạy dưới ASan/UBSan; job nào cũng chạy thêm bộ test runtime và soak dưới AMPHP, ReactPHP và chế độ blocking. Unified spec test còn chạy trên replica set MongoDB 4.4, 5.0, 6.0, 7.0 và 9.0. Một workflow riêng chạy soak 1 giờ cho từng runtime.
 
 ## Hạn chế
 

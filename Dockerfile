@@ -16,17 +16,34 @@ ARG SWOW_VERSION=2.2.0
 ARG SANITIZE=
 ARG LIBMONGOCRYPT_VERSION=1.21.3
 ARG CRYPT_SHARED_VERSION=8.2.2
+# "nts": when the base image's PHP is thread safe (the official php:8.6 images are ZTS only), rebuild it non thread
+# safe from the source tarball the image ships, with the image's own configure options minus --enable-zts
+ARG PHP_THREAD_SAFETY=
 
+RUN if [ "$PHP_THREAD_SAFETY" = nts ] && php -r 'exit(PHP_ZTS ? 0 : 1);'; then \
+      opts="$(php-config --configure-options | sed -e 's/ --enable-zts//' -e 's/ PHP_UNAME=.*//')" \
+   && apt-get update \
+   && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $PHPIZE_DEPS libargon2-dev libcurl4-openssl-dev \
+        libonig-dev libreadline-dev libsodium-dev libsqlite3-dev libssl-dev libxml2-dev zlib1g-dev \
+   && docker-php-source extract && cd /usr/src/php \
+   && CFLAGS="$PHP_CFLAGS" CPPFLAGS="$PHP_CPPFLAGS" LDFLAGS="$PHP_LDFLAGS" PHP_UNAME='Linux - Docker' \
+        PHP_BUILD_PROVIDER=https://github.com/docker-library/php ./configure $opts \
+   && make -j"$(nproc)" && find /usr/local/lib/php/extensions -mindepth 1 -maxdepth 1 -exec rm -rf {} + \
+   && make install && cd / && docker-php-source delete && rm -rf /var/lib/apt/lists/* \
+   && php -r 'exit(PHP_ZTS ? 1 : 0);' && php -m >/dev/null; \
+    fi
+
+COPY docker/pecl-build /usr/local/bin/pecl-build
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $PHPIZE_DEPS zlib1g-dev libzstd-dev libicu-dev \
       libssl-dev libbrotli-dev libkrb5-dev krb5-user cmake git curl unzip ca-certificates pkg-config \
  && docker-php-ext-install intl \
- && pecl install zstd \
+ && pecl-build zstd \
  && docker-php-ext-enable zstd \
  && case "$ASYNC_RUNTIME" in \
-      swoole) pecl install -D 'enable-openssl="yes"' swoole-${SWOOLE_VERSION} && docker-php-ext-enable swoole ;; \
+      swoole) pecl-build swoole-${SWOOLE_VERSION} --enable-openssl && docker-php-ext-enable swoole ;; \
       openswoole) v=${OPENSWOOLE_VERSION}; php -r 'exit(PHP_VERSION_ID < 80300 ? 0 : 1);' && v=${OPENSWOOLE_LEGACY_VERSION}; \
-            pecl install -D 'enable-openssl="yes"' openswoole-$v && docker-php-ext-enable openswoole ;; \
+            pecl-build openswoole-$v --enable-openssl && docker-php-ext-enable openswoole ;; \
       swow) curl -fsSL https://github.com/swow/swow/archive/refs/tags/v${SWOW_VERSION}.tar.gz | tar xz -C /tmp \
             && cd /tmp/swow-${SWOW_VERSION}/ext && phpize && ./configure && make -j"$(nproc)" && make install \
             && docker-php-ext-enable swow && cd / && rm -rf /tmp/swow-* ;; \

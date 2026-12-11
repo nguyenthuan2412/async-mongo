@@ -3011,7 +3011,7 @@ static int server_info(swm_server_obj *s, zval *info)
  * servers are not equal for PHPUnit's assertNotEquals, mongo-php-library's retryable writes prose test 4) */
 static HashTable *server_get_properties_for(zend_object *o, zend_prop_purpose purpose)
 {
-    swm_server_obj *s = (swm_server_obj *) ((char *) o - XtOffsetOf(swm_server_obj, std));
+    swm_server_obj *s = (swm_server_obj *) ((char *) o - offsetof(swm_server_obj, std));
     zval info, *v, *hello;
     HashTable *ht;
     zend_long type;
@@ -4292,16 +4292,16 @@ void swm_driver_minit(void)
                                  "document", "error", "serverConnectionId", "serviceId", NULL};
 
     swm_ce_Manager = reg_custom("AsyncMongo\\Driver\\Manager", manager_methods, manager_create, &manager_handlers,
-                                XtOffsetOf(swm_manager_obj, std), manager_free);
+                                offsetof(swm_manager_obj, std), manager_free);
     manager_handlers.get_gc = manager_get_gc;
     swm_ce_Server = reg_custom("AsyncMongo\\Driver\\Server", server_methods, server_create, &server_handlers,
-                               XtOffsetOf(swm_server_obj, std), server_free);
+                               offsetof(swm_server_obj, std), server_free);
     server_handlers.get_properties_for = server_get_properties_for;
     server_handlers.compare = server_compare;
     swm_ce_Session = reg_custom("AsyncMongo\\Driver\\Session", session_methods, session_create, &session_handlers,
-                                XtOffsetOf(swm_session_obj, std), session_free);
+                                offsetof(swm_session_obj, std), session_free);
     swm_ce_Cursor = reg_custom("AsyncMongo\\Driver\\Cursor", cursor_methods, cursor_create, &cursor_handlers,
-                               XtOffsetOf(swm_cursor_obj, std), cursor_free);
+                               offsetof(swm_cursor_obj, std), cursor_free);
     cursor_handlers.dtor_obj = cursor_dtor;
     session_handlers.dtor_obj = session_dtor;
     INIT_CLASS_ENTRY(ce, "AsyncMongo\\Driver\\CursorInterface", cursor_iface_methods);

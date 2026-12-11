@@ -168,6 +168,7 @@ services:
         ASYNC_RUNTIME: ${ASYNC_RUNTIME:-swoole}
         SANITIZE: ${SANITIZE:-}
         CRYPT_SHARED_VERSION: ${CRYPT_SHARED_VERSION:-8.2.2}
+        PHP_THREAD_SAFETY: ${PHP_THREAD_SAFETY:-}
     network_mode: "service:mongocryptd"
     depends_on:
       mongo-rs: { condition: service_healthy }

@@ -726,7 +726,7 @@ typedef struct {
 
 static zend_object_handlers ce_handlers;
 
-static inline swm_ce_obj *ce_from(zend_object *o) { return (swm_ce_obj *) ((char *) o - XtOffsetOf(swm_ce_obj, std)); }
+static inline swm_ce_obj *ce_from(zend_object *o) { return (swm_ce_obj *) ((char *) o - offsetof(swm_ce_obj, std)); }
 
 static zend_object *ce_create(zend_class_entry *ce)
 {
@@ -1396,7 +1396,7 @@ void swm_crypt_minit(void)
     swm_ce_ClientEncryption->ce_flags |= ZEND_ACC_FINAL | ZEND_ACC_NOT_SERIALIZABLE;
     swm_ce_ClientEncryption->create_object = ce_create;
     memcpy(&ce_handlers, zend_get_std_object_handlers(), sizeof(zend_object_handlers));
-    ce_handlers.offset = XtOffsetOf(swm_ce_obj, std);
+    ce_handlers.offset = offsetof(swm_ce_obj, std);
     ce_handlers.free_obj = ce_free;
     ce_handlers.clone_obj = NULL;
 #define CC(n, v) zend_declare_class_constant_string(swm_ce_ClientEncryption, ZEND_STRL(n), v)

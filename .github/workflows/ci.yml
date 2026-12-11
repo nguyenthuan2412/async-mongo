@@ -21,6 +21,9 @@ jobs:
           - { php: '8.4', swoole: '6.2.7', mongo: '8' }
           - { php: '8.5', swoole: '6.2.7', mongo: '8' }
           - { php: '8.5', swoole: '6.2.7', mongo: '9' }
+          # PHP 8.6: no Swoole, OpenSwoole or Swow release builds on it yet, so blocking mode, AMPHP and ReactPHP only. The
+          # official php:8.6 images are ZTS only: the Dockerfile rebuilds PHP non thread safe
+          - { php: '8.6', swoole: '', mongo: '9', runtime: none, nts: true }
           # every suite (including the BSON fuzzer) with AddressSanitizer + UndefinedBehaviorSanitizer
           - { php: '8.3', swoole: '5.1.7', mongo: '7', sanitize: asan }
           # the other coroutine runtimes (every job also runs AMPHP, ReactPHP and blocking mode)
@@ -40,6 +43,7 @@ jobs:
       ASYNC_RUNTIME: ${{ matrix.runtime || 'swoole' }}
       MONGO_IMAGE: mongo:${{ matrix.mongo }}
       SANITIZE: ${{ matrix.sanitize }}
+      PHP_THREAD_SAFETY: ${{ matrix.nts && 'nts' || '' }}
       FUZZ_ITER: ${{ matrix.sanitize && '200000' || '20000' }}
     steps:
       - uses: actions/checkout@v4

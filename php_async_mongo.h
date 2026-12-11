@@ -287,16 +287,16 @@ typedef struct {
 } swm_server_obj;
 
 static inline swm_session_obj *swm_session_from(zend_object *o) {
-    return (swm_session_obj *) ((char *) o - XtOffsetOf(swm_session_obj, std));
+    return (swm_session_obj *) ((char *) o - offsetof(swm_session_obj, std));
 }
 static inline swm_cursor_obj *swm_cursor_from(zend_object *o) {
-    return (swm_cursor_obj *) ((char *) o - XtOffsetOf(swm_cursor_obj, std));
+    return (swm_cursor_obj *) ((char *) o - offsetof(swm_cursor_obj, std));
 }
 static inline swm_manager_obj *swm_manager_from(zend_object *o) {
-    return (swm_manager_obj *) ((char *) o - XtOffsetOf(swm_manager_obj, std));
+    return (swm_manager_obj *) ((char *) o - offsetof(swm_manager_obj, std));
 }
 static inline swm_server_obj *swm_server_from(zend_object *o) {
-    return (swm_server_obj *) ((char *) o - XtOffsetOf(swm_server_obj, std));
+    return (swm_server_obj *) ((char *) o - offsetof(swm_server_obj, std));
 }
 
 typedef struct {

@@ -72,7 +72,7 @@ connection handling and cursors. Sockets are PHP streams: coroutine runtimes hoo
 
 | | |
 |---|---|
-| PHP | 8.1 or newer, NTS (ZTS is not supported). CI runs PHP 8.1 to 8.5 |
+| PHP | 8.1 or newer, NTS (ZTS is not supported). CI runs PHP 8.1 to 8.6. On PHP 8.6 Swoole, OpenSwoole and Swow have no release yet, so blocking mode, AMPHP and ReactPHP are what is tested there. The official `php:8.6` Docker images are ZTS only: build PHP NTS, or use a distribution package |
 | OS | Linux, macOS (x86_64 and arm64) |
 | MongoDB | 4.4 or newer: replica sets, sharded clusters, standalone servers, load balancers (5.0+). CI runs the unified spec tests against MongoDB 4.4, 5.0, 6.0, 7.0, 8.0 and 9.0 |
 | Async runtime (optional) | Swoole 5.1 / 6.x, OpenSwoole 22+, Swow 1.x / 2.x, AMPHP v3 (`amphp/amp`) or ReactPHP (`react/async` 4). For TLS under Swoole / OpenSwoole the extension must be built with OpenSSL: `pecl install -D 'enable-openssl="yes"' swoole` |
@@ -765,7 +765,7 @@ ASYNC_RUNTIME=swow docker compose up --build --exit-code-from tests --abort-on-c
 SANITIZE=asan docker compose up --build --exit-code-from tests --abort-on-container-exit tests
 ```
 
-GitHub Actions runs every suite for each push on Linux x86_64 and arm64, across PHP 8.1–8.5, Swoole 5.1 and 6.2, OpenSwoole 22 and 26, Swow 2 and MongoDB 6, 7, 8 and 9, plus one run under ASan/UBSan; every job also runs the runtime and soak suites under AMPHP, ReactPHP and blocking mode. The unified spec tests also run against a MongoDB 4.4, 5.0, 6.0, 7.0 and 9.0 replica set. A separate workflow soaks every runtime for an hour.
+GitHub Actions runs every suite for each push on Linux x86_64 and arm64, across PHP 8.1–8.6 (8.6 without the coroutine runtimes, which have no 8.6 release yet), Swoole 5.1 and 6.2, OpenSwoole 22 and 26, Swow 2 and MongoDB 6, 7, 8 and 9, plus one run under ASan/UBSan; every job also runs the runtime and soak suites under AMPHP, ReactPHP and blocking mode. The unified spec tests also run against a MongoDB 4.4, 5.0, 6.0, 7.0 and 9.0 replica set. A separate workflow soaks every runtime for an hour.
 
 ## Limitations
 

@@ -1,0 +1,14 @@
+#!/bin/sh
+# pecl-build NAME[-VERSION] [CONFIGURE ARGS...]: build and install a PECL extension from its pecl.php.net tarball
+# (the php:8.6 images ship without pecl/PEAR)
+set -e
+pkg="$1"; shift
+dir="$(mktemp -d)"
+curl -fsSL "https://pecl.php.net/get/$pkg" | tar xz -C "$dir"
+cd "$dir"/*/
+phpize >/dev/null
+./configure "$@" >/dev/null
+make -j"$(nproc)" >/dev/null
+make install
+cd /
+rm -rf "$dir"

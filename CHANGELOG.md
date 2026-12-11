@@ -124,6 +124,16 @@ total time spent retrying is still what you want.
   lowest TTL has passed, at least 60 s apart. Hosts that disappear are removed and new ones added, within
   `srvMaxHosts`. A failed lookup changes nothing and is retried after `heartbeatFrequencyMS`.
 
+### PHP 8.6
+
+- Builds on PHP 8.6, which removed `XtOffsetOf()` (the extension now uses C's `offsetof()`).
+- CI runs every suite on PHP 8.6 in blocking mode and under AMPHP and ReactPHP. Swoole, OpenSwoole and Swow have no
+  release that builds on PHP 8.6 yet.
+- The official `php:8.6` Docker images are ZTS only, and ZTS is not supported yet. The test Dockerfile takes
+  `PHP_THREAD_SAFETY=nts` to rebuild PHP non thread safe from the image's own source.
+- The test images build PECL extensions from their tarballs (`docker/pecl-build`): the `php:8.6` images ship without
+  `pecl`.
+
 ### Fixed
 
 - Retryable writes during a primary step down on MongoDB 9.0, found by `testsuite/failover.php`:
