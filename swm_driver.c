@@ -3042,6 +3042,21 @@ static HashTable *server_get_properties_for(zend_object *o, zend_prop_purpose pu
     return ht;
 }
 
+/* as ext-mongodb: == compares which server it is (the same client and address), not the (absent) properties */
+static int server_compare(zval *a, zval *b)
+{
+    swm_server_obj *x, *y;
+    int r;
+    ZEND_COMPARE_OBJECTS_FALLBACK(a, b);
+    if (Z_OBJCE_P(a) != Z_OBJCE_P(b)) return ZEND_UNCOMPARABLE;
+    x = swm_server_from(Z_OBJ_P(a));
+    y = swm_server_from(Z_OBJ_P(b));
+    if (x->client != y->client) return x->client < y->client ? -1 : 1;
+    if (!x->address || !y->address) return x->address == y->address ? 0 : (x->address ? 1 : -1);
+    r = zend_binary_strcmp(ZSTR_VAL(x->address), ZSTR_LEN(x->address), ZSTR_VAL(y->address), ZSTR_LEN(y->address));
+    return r < 0 ? -1 : r > 0;
+}
+
 #define SERVER_INFO_METHOD(name, body) \
 PHP_METHOD(AsyncMongo_Driver_Server, name) \
 { \
@@ -4282,6 +4297,7 @@ void swm_driver_minit(void)
     swm_ce_Server = reg_custom("AsyncMongo\\Driver\\Server", server_methods, server_create, &server_handlers,
                                XtOffsetOf(swm_server_obj, std), server_free);
     server_handlers.get_properties_for = server_get_properties_for;
+    server_handlers.compare = server_compare;
     swm_ce_Session = reg_custom("AsyncMongo\\Driver\\Session", session_methods, session_create, &session_handlers,
                                 XtOffsetOf(swm_session_obj, std), session_free);
     swm_ce_Cursor = reg_custom("AsyncMongo\\Driver\\Cursor", cursor_methods, cursor_create, &cursor_handlers,

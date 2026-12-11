@@ -148,7 +148,7 @@ total time spent retrying is still what you want.
     `Int64` values in them keep their type. They were converted to arrays first, which turned a 32-bit-sized `Int64`
     into an `int` and broke Queryable Encryption range queries on `long` fields;
   - `var_dump()`, `(array)` and comparisons of a `Server` show its description (`host`, `port`, `type`, `is_primary`,
-    ..., `last_hello_response`, `round_trip_time`), as in ext-mongodb: two servers no longer compare equal
+    ..., `last_hello_response`, `round_trip_time`), as in ext-mongodb, and `==` tells whether two `Server` objects are the same server of the same client: two servers no longer compare equal
     (mongo-php-library's retryable writes prose test 4);
   - `Collection::listSearchIndexes()` returns a `CachingIterator` (countable, can be iterated more than once), as in
     mongo-php-library.
