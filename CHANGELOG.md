@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.0.0 (unreleased)
+## 2.0.0
 
 ### One connection per server, no connection pool
 
@@ -36,6 +36,13 @@ Applications that need operations to run at the same moment pool clients themsel
 - `testsuite/runtimes.php` checks the awaited heartbeats, that programs and server workers end promptly while servers
   are monitored, and that an idle server worker keeps streaming. The unified SDAM tests for `serverMonitoringMode`
   and rediscovery now run under every coroutine runtime and AMPHP.
+
+### Fixed
+
+- `Session::withTransaction()` with `timeoutMS`: a `TransientTransactionError` raised by the callback once the time
+  had run out (or by an operation that hit the limit) started the callback again with nothing left; it now throws the
+  timeout error.
+- The CSOT error raised when the remaining time is below the server's round trip time gives both values.
 
 ## 1.1.0
 

@@ -33,7 +33,7 @@
 #include "ext/json/php_json.h"
 #include "ext/date/php_date.h"
 
-#define PHP_ASYNC_MONGO_VERSION "1.1.0"
+#define PHP_ASYNC_MONGO_VERSION "2.0.0"
 #define SWM_DRIVER_NAME "async-mongo"
 
 extern zend_module_entry async_mongo_module_entry;
