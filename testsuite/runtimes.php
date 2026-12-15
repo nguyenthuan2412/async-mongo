@@ -46,8 +46,9 @@ $concurrent = $name !== 'blocking';
 $background = $concurrent
     || (extension_loaded('swow') && !class_exists('Revolt\\EventLoop', false) && !class_exists('React\\EventLoop\\Loop', false));
 
-// server monitoring streams (awaitable hellos in background tasks); ReactPHP polls unless serverMonitoringMode=stream
-$streams = $background && $name !== 'react' && $name !== 'blocking';
+// server monitoring streams (awaitable hellos in background tasks): wherever background tasks run, so plain code
+// under Swow too; ReactPHP polls unless serverMonitoringMode=stream
+$streams = $background && $name !== 'react';
 
 /** a child process under the same runtime; returns [exit code, output, seconds] */
 function child(string $name, string $code): array

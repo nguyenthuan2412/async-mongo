@@ -4770,7 +4770,10 @@ static zend_bool conn_alive(swm_conn *conn)
 /* whether the available connection must not be used any more */
 static zend_bool conn_perished(swm_server *s, swm_conn *conn)
 {
-    if (conn_stale(s, conn) || conn->broken || conn->interrupted) return 1;
+    if (conn->broken || conn->interrupted) return 1;
+    /* a cleared generation (a state change error in load balanced mode, CMAP: closed when checked in) does not end a
+     * connection a cursor or transaction is pinned to: the retry of a commit goes over it. It goes once unpinned. */
+    if (conn_stale(s, conn) && conn->pins == 0) return 1;
     if (!conn_fits_runtime(conn)) return 1; /* opened before / outside the Swoole coroutines */
     /* a connection the server (or a proxy) dropped while it was idle: cheaper to notice here than on use */
     return swm_now_us() - conn->last_used > 1000000 && !conn_alive(conn);
@@ -4888,7 +4891,7 @@ static void pool_clear_service(swm_client *c, swm_server *s, swm_conn *conn)
     zend_hash_update(s->svc_gens, conn->svc_key, &g);
     for (int i = 0; i < s->idle_count; i++) {
         swm_conn *x = s->idle[i];
-        if (conn_stale(s, x)) {
+        if (conn_stale(s, x) && x->pins == 0) { /* a pinned one goes once unpinned (conn_perished) */
             x->available = 0;
             pool_close_conn(c, s, x);
         } else {
@@ -5002,7 +5005,8 @@ static swm_conn *pool_checkout(swm_client *c, swm_server *s, int64_t op_deadline
 static void pool_checkin(swm_client *c, swm_server *s, swm_conn *conn)
 {
     s->holder = NULL;
-    if (conn->broken || conn->interrupted || conn_stale(s, conn) || s->pool_state == POOL_CLOSED || s->removed || c->closed) {
+    if (conn->broken || conn->interrupted || (conn_stale(s, conn) && conn->pins == 0) /* see conn_perished */
+        || s->pool_state == POOL_CLOSED || s->removed || c->closed) {
         pool_close_conn(c, s, conn);
         return;
     }
