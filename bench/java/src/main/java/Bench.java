@@ -69,6 +69,22 @@ public class Bench {
         if (err[0] != null) throw new RuntimeException(err[0]);
     }
 
+    // BENCH_SEQ=1,3,...: run only these sequential rows (1-8, all by default; for experiments)
+    static boolean seq(int k) {
+        String v = System.getenv("BENCH_SEQ");
+        return v == null || Arrays.asList(v.split(",")).contains(String.valueOf(k));
+    }
+
+    static void printResults() {
+        StringBuilder sb = new StringBuilder("[");
+        for (Map<String, Object> r : results) {
+            if (sb.length() > 1) sb.append(',');
+            sb.append(String.format(Locale.ROOT, "{\"name\":\"%s\",\"ops\":%d,\"ms\":%.3f,\"opsSec\":%.3f,\"p50\":\"%s\",\"p99\":\"%s\"}",
+                r.get("name"), r.get("ops"), r.get("ms"), r.get("opsSec"), r.get("p50"), r.get("p99")));
+        }
+        System.out.println(sb.append(']'));
+    }
+
     static void run(boolean vt) throws Exception {
         String uri = Optional.ofNullable(System.getenv("BENCH_URI")).orElse("mongodb://127.0.0.1:27119/?replicaSet=rs0");
         int N = Integer.parseInt(Optional.ofNullable(System.getenv("BENCH_N")).orElse("5000"));
@@ -76,7 +92,9 @@ public class Bench {
         int WARM = Integer.parseInt(Optional.ofNullable(System.getenv("BENCH_WARMUP")).orElse("2000"));
         int CN = N * 4;
         String sep = uri.contains("?") ? "&" : "?";
-        try (MongoClient client = MongoClients.create(uri + sep + "maxPoolSize=" + CONC);
+        // BENCH_POOL: pool size when it should differ from the number of concurrent tasks (default BENCH_CONC)
+        int POOL = Integer.parseInt(Optional.ofNullable(System.getenv("BENCH_POOL")).orElse(String.valueOf(CONC)));
+        try (MongoClient client = MongoClients.create(uri + sep + "maxPoolSize=" + POOL);
              ExecutorService ex = vt ? Executors.newVirtualThreadPerTaskExecutor() : Executors.newFixedThreadPool(CONC)) {
             MongoCollection<Document> col = client.getDatabase("bench").getCollection("java");
             col.drop();
@@ -91,14 +109,26 @@ public class Bench {
             results.clear();
             warm.drop();
 
-            bench("insertOne (sequential)", N, lat -> { for (int i = 0; i < N; i++) { final int k = i; timed(lat, () -> col.insertOne(doc(k))); } });
-            bench("findOne by field (sequential)", N, lat -> { for (int i = 0; i < N; i++) { final int k = i; timed(lat, () -> col.find(Filters.eq("i", k)).first()); } });
+            // the concurrent rows first, right after the warm-up, on their own collection: every driver measures them
+            // in the same state (a JVM that has just handled large messages runs virtual threads ~40% slower)
+            MongoCollection<Document> conc = client.getDatabase("bench").getCollection("java_conc");
+            conc.drop();
+            List<Document> seed = new ArrayList<>(N);
+            for (int i = 0; i < N; i++) seed.add(doc(i));
+            conc.insertMany(seed);
+            conc.createIndex(Indexes.ascending("i"));
+            concurrent("findOne concurrent x" + CONC, CN, CONC, ex, i -> conc.find(Filters.eq("i", i % N)).first());
+            concurrent("insertOne concurrent x" + CONC, CN, CONC, ex, i -> conc.insertOne(doc(200000 + i)));
+            if (System.getenv("BENCH_ONLY_CONCURRENT") != null) { printResults(); return; }
+
+            if (seq(1)) bench("insertOne (sequential)", N, lat -> { for (int i = 0; i < N; i++) { final int k = i; timed(lat, () -> col.insertOne(doc(k))); } });
+            if (seq(2)) bench("findOne by field (sequential)", N, lat -> { for (int i = 0; i < N; i++) { final int k = i; timed(lat, () -> col.find(Filters.eq("i", k)).first()); } });
             col.createIndex(Indexes.ascending("i"));
-            bench("findOne indexed (sequential)", N, lat -> { for (int i = 0; i < N; i++) { final int k = i; timed(lat, () -> col.find(Filters.eq("i", k)).first()); } });
-            bench("updateOne indexed (sequential)", N, lat -> { for (int i = 0; i < N; i++) { final int k = i; timed(lat, () -> col.updateOne(Filters.eq("i", k), Updates.inc("age", 1))); } });
-            bench("find 100 docs toArray", 500, lat -> { for (int k = 0; k < 500; k++) { final int g = k; timed(lat, () -> col.find(Filters.gte("i", g)).limit(100).into(new ArrayList<>())); } });
-            bench("find all 5000 docs (iterate)", 20, lat -> { for (int k = 0; k < 20; k++) timed(lat, () -> { int n = 0; for (Document d : col.find()) n++; }); });
-            bench("insertMany 1000 docs", 20, lat -> {
+            if (seq(3)) bench("findOne indexed (sequential)", N, lat -> { for (int i = 0; i < N; i++) { final int k = i; timed(lat, () -> col.find(Filters.eq("i", k)).first()); } });
+            if (seq(4)) bench("updateOne indexed (sequential)", N, lat -> { for (int i = 0; i < N; i++) { final int k = i; timed(lat, () -> col.updateOne(Filters.eq("i", k), Updates.inc("age", 1))); } });
+            if (seq(5)) bench("find 100 docs toArray", 500, lat -> { for (int k = 0; k < 500; k++) { final int g = k; timed(lat, () -> col.find(Filters.gte("i", g)).limit(100).into(new ArrayList<>())); } });
+            if (seq(6)) bench("find all 5000 docs (iterate)", 20, lat -> { for (int k = 0; k < 20; k++) timed(lat, () -> { int n = 0; for (Document d : col.find()) n++; }); });
+            if (seq(7)) bench("insertMany 1000 docs", 20, lat -> {
                 for (int k = 0; k < 20; k++) {
                     List<Document> docs = new ArrayList<>(1000);
                     for (int j = 0; j < 1000; j++) docs.add(doc(100000 + k * 1000 + j));
@@ -107,16 +137,8 @@ public class Bench {
             });
             List<Bson> pipeline = List.of(Aggregates.match(Filters.lt("age", 50)),
                 Aggregates.group("$active", Accumulators.sum("n", 1), Accumulators.avg("avg", "$score")));
-            bench("aggregate $group", 200, lat -> { for (int k = 0; k < 200; k++) timed(lat, () -> col.aggregate(pipeline).into(new ArrayList<>())); });
-            concurrent("findOne concurrent x" + CONC, CN, CONC, ex, i -> col.find(Filters.eq("i", i % N)).first());
-            concurrent("insertOne concurrent x" + CONC, CN, CONC, ex, i -> col.insertOne(doc(200000 + i)));
+            if (seq(8)) bench("aggregate $group", 200, lat -> { for (int k = 0; k < 200; k++) timed(lat, () -> col.aggregate(pipeline).into(new ArrayList<>())); });
         }
-        StringBuilder sb = new StringBuilder("[");
-        for (Map<String, Object> r : results) {
-            if (sb.length() > 1) sb.append(',');
-            sb.append(String.format(Locale.ROOT, "{\"name\":\"%s\",\"ops\":%d,\"ms\":%.3f,\"opsSec\":%.3f,\"p50\":\"%s\",\"p99\":\"%s\"}",
-                r.get("name"), r.get("ops"), r.get("ms"), r.get("opsSec"), r.get("p50"), r.get("p99")));
-        }
-        System.out.println(sb.append(']'));
+        printResults();
     }
 }

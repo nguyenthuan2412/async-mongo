@@ -324,7 +324,9 @@ total time spent retrying is still what you want.
     its concurrent paths.
   - The script counts the connections the server accepted during each run, and fails a run that did not reuse a pool.
   - Java's virtual and platform threads run in separate JVMs. Before, both ran in one JVM, and whichever ran second
-    benefited from the JIT work of the first.
+    benefited from the JIT work of the first. Virtual threads run with `-Djdk.pollerMode=2`, which doubles their
+    throughput on one core.
+  - The concurrent rows run first, right after the warm-up, on their own collection.
   - The main table gives every client one CPU core, the same budget for every driver: PHP's async runtimes and
     Node.js run on one thread. The two-core table is in `bench/README.md`.
 - The official unified spec tests (mongo-php-library's runner) now run against a three-node replica set **under every

@@ -44,6 +44,15 @@ await concurrent('warm', (i) => warm.findOne({ i }));
 results.length = 0;
 await warm.drop();
 
+// the concurrent rows first, right after the warm-up, on their own collection: every driver measures them in the same
+// state (a JVM that has just handled large messages runs virtual threads ~40% slower)
+const conc = client.db('bench').collection('node_conc');
+await conc.drop().catch(() => {});
+await conc.insertMany(Array.from({ length: N }, (_, i) => doc(i)));
+await conc.createIndex({ i: 1 });
+await concurrent(`findOne concurrent x${CONC}`, (i) => conc.findOne({ i: i % N }));
+await concurrent(`insertOne concurrent x${CONC}`, (i) => conc.insertOne(doc(200000 + i)));
+
 await bench('insertOne (sequential)', N, async (lat) => { for (let i = 0; i < N; i++) await timed(lat, () => col.insertOne(doc(i))); });
 await bench('findOne by field (sequential)', N, async (lat) => { for (let i = 0; i < N; i++) await timed(lat, () => col.findOne({ i })); });
 await col.createIndex({ i: 1 });
@@ -53,7 +62,5 @@ await bench('find 100 docs toArray', 500, async (lat) => { for (let k = 0; k < 5
 await bench('find all 5000 docs (iterate)', 20, async (lat) => { for (let k = 0; k < 20; k++) await timed(lat, async () => { let n = 0; for await (const d of col.find({})) n++; }); });
 await bench('insertMany 1000 docs', 20, async (lat) => { for (let k = 0; k < 20; k++) await timed(lat, () => col.insertMany(Array.from({ length: 1000 }, (_, j) => doc(100000 + k * 1000 + j)))); });
 await bench('aggregate $group', 200, async (lat) => { for (let k = 0; k < 200; k++) await timed(lat, () => col.aggregate([{ $match: { age: { $lt: 50 } } }, { $group: { _id: '$active', n: { $sum: 1 }, avg: { $avg: '$score' } } }]).toArray()); });
-await concurrent(`findOne concurrent x${CONC}`, (i) => col.findOne({ i: i % N }));
-await concurrent(`insertOne concurrent x${CONC}`, (i) => col.insertOne(doc(200000 + i)));
 await client.close();
 console.log(JSON.stringify(results));

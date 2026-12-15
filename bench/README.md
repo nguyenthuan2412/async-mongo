@@ -16,20 +16,21 @@ Median of **5 rounds** in ops/s (higher is better), with the slowest and fastest
 
 | Workload | Swoole | OpenSwoole | Swow | AMPHP | ReactPHP | blocking | Node.js | Java VT | Java PT |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| insertOne, sequential | 4,336<br><sub>3.7k–4.6k</sub> | 4,590<br><sub>3.9k–4.8k</sub> | 4,774<br><sub>4.7k–5.2k</sub> | 4,720<br><sub>3.5k–4.9k</sub> | 4,711<br><sub>4.6k–5.0k</sub> | 4,706<br><sub>4.0k–5.1k</sub> | 4,166<br><sub>3.5k–4.5k</sub> | 3,927<br><sub>2.8k–4.2k</sub> | 4,107<br><sub>3.4k–4.2k</sub> |
-| findOne without index, sequential | 2,952<br><sub>2.7k–3.2k</sub> | 3,000<br><sub>2.9k–3.0k</sub> | 2,980<br><sub>2.9k–3.0k</sub> | 2,913<br><sub>2.7k–3.0k</sub> | 2,980<br><sub>2.9k–3.0k</sub> | 3,035<br><sub>3.0k–3.1k</sub> | 2,816<br><sub>2.3k–2.8k</sub> | 2,882<br><sub>2.7k–3.0k</sub> | 2,766<br><sub>2.6k–3.1k</sub> |
-| findOne with index, sequential | 14,791<br><sub>13.8k–17.9k</sub> | 14,475<br><sub>13.8k–15.0k</sub> | 14,627<br><sub>14.3k–15.1k</sub> | 14,274<br><sub>13.1k–16.3k</sub> | 14,498<br><sub>14.1k–15.3k</sub> | 15,041<br><sub>15.0k–15.5k</sub> | 9,579<br><sub>8.0k–9.6k</sub> | 13,110<br><sub>11.5k–14.4k</sub> | 13,893<br><sub>12.9k–14.8k</sub> |
-| updateOne with index, sequential | 2,303<br><sub>1.5k–2.8k</sub> | 2,388<br><sub>2.3k–2.6k</sub> | 2,456<br><sub>2.3k–2.8k</sub> | 1,956<br><sub>1.1k–2.7k</sub> | 1,921<br><sub>1.6k–2.9k</sub> | 2,224<br><sub>2.0k–2.8k</sub> | 1,957<br><sub>1.6k–2.3k</sub> | 1,862<br><sub>1.3k–2.1k</sub> | 1,821<br><sub>1.6k–2.1k</sub> |
-| find 100 docs → array | 5,338<br><sub>5.1k–5.6k</sub> | 5,440<br><sub>5.1k–5.4k</sub> | 5,422<br><sub>5.3k–5.7k</sub> | 5,358<br><sub>4.9k–5.4k</sub> | 5,371<br><sub>5.0k–5.4k</sub> | 5,507<br><sub>5.3k–5.6k</sub> | 3,336<br><sub>3.0k–3.4k</sub> | 4,302<br><sub>3.4k–4.4k</sub> | 4,456<br><sub>3.6k–4.8k</sub> |
-| find + iterate 5000 docs | 187<br><sub>174–188</sub> | 190<br><sub>180–192</sub> | 197<br><sub>180–200</sub> | 200<br><sub>156–203</sub> | 201<br><sub>197–207</sub> | 200<br><sub>177–202</sub> | 46<br><sub>46–48</sub> | 228<br><sub>199–269</sub> | 237<br><sub>132–286</sub> |
-| insertMany 1000 docs | 227<br><sub>203–247</sub> | 238<br><sub>220–249</sub> | 236<br><sub>226–280</sub> | 246<br><sub>219–252</sub> | 279<br><sub>275–294</sub> | 285<br><sub>264–296</sub> | 171<br><sub>168–204</sub> | 135<br><sub>125–140</sub> | 114<br><sub>98–116</sub> |
-| aggregate `$match` + `$group` | 253<br><sub>249–260</sub> | 248<br><sub>245–252</sub> | 252<br><sub>250–255</sub> | 247<br><sub>231–263</sub> | 252<br><sub>241–260</sub> | 259<br><sub>253–265</sub> | 242<br><sub>225–246</sub> | 230<br><sub>228–242</sub> | 233<br><sub>217–241</sub> |
-| findOne, 100 concurrent | 62,726<br><sub>57.7k–64.1k</sub> | 62,561<br><sub>55.3k–62.8k</sub> | **67,635**<br><sub>67.5k–68.5k</sub> | 57,225<br><sub>47.6k–58.2k</sub> | 54,490<br><sub>49.4k–55.7k</sub> | 14,662<br><sub>14.6k–14.8k</sub> | 17,319<br><sub>17.0k–17.5k</sub> | 24,552<br><sub>20.8k–29.4k</sub> | 44,730<br><sub>24.6k–45.6k</sub> |
-| insertOne, 100 concurrent | 41,694<br><sub>39.3k–43.4k</sub> | 43,936<br><sub>43.3k–45.0k</sub> | 43,435<br><sub>39.0k–47.7k</sub> | 42,891<br><sub>32.9k–45.2k</sub> | 41,783<br><sub>40.7k–42.8k</sub> | 4,787<br><sub>4.7k–4.9k</sub> | 20,999<br><sub>19.9k–21.7k</sub> | 30,912<br><sub>24.6k–33.8k</sub> | 36,897<br><sub>31.8k–38.2k</sub> |
+| findOne, 100 concurrent | 62,813<br><sub>61.9k–64.0k</sub> | 62,770<br><sub>61.3k–63.3k</sub> | **67,904**<br><sub>67.3k–68.8k</sub> | 58,078<br><sub>55.7k–59.4k</sub> | 53,853<br><sub>51.4k–55.5k</sub> | 14,898<br><sub>14.6k–15.1k</sub> | 18,022<br><sub>17.5k–18.7k</sub> | 23,094<br><sub>20.7k–24.9k</sub> | 37,738<br><sub>36.5k–40.4k</sub> |
+| insertOne, 100 concurrent | 44,838<br><sub>43.3k–46.4k</sub> | 44,079<br><sub>37.0k–48.7k</sub> | 45,754<br><sub>45.2k–48.5k</sub> | 43,658<br><sub>40.9k–47.8k</sub> | 43,413<br><sub>41.2k–45.0k</sub> | 4,804<br><sub>4.5k–5.2k</sub> | 21,839<br><sub>21.5k–22.2k</sub> | 26,874<br><sub>25.6k–29.6k</sub> | 31,247<br><sub>29.7k–33.7k</sub> |
+| insertOne, sequential | 4,716<br><sub>4.4k–5.2k</sub> | 4,807<br><sub>4.6k–5.2k</sub> | 4,841<br><sub>4.5k–5.2k</sub> | 4,676<br><sub>4.5k–4.7k</sub> | 4,739<br><sub>4.4k–5.2k</sub> | 4,871<br><sub>4.7k–5.0k</sub> | 4,008<br><sub>3.7k–4.2k</sub> | 3,733<br><sub>3.5k–4.4k</sub> | 3,886<br><sub>3.7k–4.3k</sub> |
+| findOne without index, sequential | 3,071<br><sub>3.0k–3.1k</sub> | 3,069<br><sub>3.0k–3.1k</sub> | 3,080<br><sub>3.0k–3.1k</sub> | 3,017<br><sub>3.0k–3.1k</sub> | 3,055<br><sub>3.0k–3.1k</sub> | 3,117<br><sub>3.1k–3.2k</sub> | 2,844<br><sub>2.8k–2.9k</sub> | 2,948<br><sub>2.8k–3.0k</sub> | 2,883<br><sub>2.8k–2.9k</sub> |
+| findOne with index, sequential | 14,724<br><sub>14.3k–15.7k</sub> | 14,590<br><sub>14.3k–15.1k</sub> | 14,921<br><sub>14.9k–15.3k</sub> | 14,373<br><sub>14.1k–14.6k</sub> | 14,783<br><sub>13.4k–16.3k</sub> | 15,144<br><sub>14.7k–15.3k</sub> | 9,883<br><sub>9.7k–10.2k</sub> | 13,120<br><sub>11.9k–13.2k</sub> | 14,538<br><sub>14.0k–14.9k</sub> |
+| updateOne with index, sequential | 1,993<br><sub>1.8k–2.3k</sub> | 2,198<br><sub>1.9k–2.8k</sub> | 2,520<br><sub>1.6k–3.0k</sub> | 2,383<br><sub>1.8k–2.9k</sub> | 2,532<br><sub>2.1k–2.9k</sub> | 2,412<br><sub>1.8k–3.1k</sub> | 2,141<br><sub>1.6k–2.3k</sub> | 1,932<br><sub>1.6k–2.2k</sub> | 1,999<br><sub>1.8k–2.2k</sub> |
+| find 100 docs → array | 5,349<br><sub>5.0k–5.4k</sub> | 5,427<br><sub>5.2k–5.5k</sub> | 5,343<br><sub>5.3k–5.4k</sub> | 5,406<br><sub>5.3k–5.4k</sub> | 5,294<br><sub>4.8k–5.5k</sub> | 5,537<br><sub>5.0k–5.7k</sub> | 3,388<br><sub>3.1k–3.4k</sub> | 3,969<br><sub>3.4k–4.6k</sub> | 4,764<br><sub>3.5k–5.3k</sub> |
+| find + iterate 5000 docs | 188<br><sub>180–194</sub> | 190<br><sub>163–196</sub> | 190<br><sub>172–196</sub> | 190<br><sub>180–191</sub> | 200<br><sub>180–201</sub> | 192<br><sub>173–196</sub> | 47<br><sub>45–49</sub> | 269<br><sub>241–293</sub> | 267<br><sub>177–302</sub> |
+| insertMany 1000 docs | 283<br><sub>239–299</sub> | 235<br><sub>224–294</sub> | 286<br><sub>238–303</sub> | 274<br><sub>245–304</sub> | 260<br><sub>248–271</sub> | 253<br><sub>249–285</sub> | 181<br><sub>167–189</sub> | 186<br><sub>180–242</sub> | 150<br><sub>139–209</sub> |
+| aggregate `$match` + `$group` | 255<br><sub>254–256</sub> | 254<br><sub>250–259</sub> | 255<br><sub>251–260</sub> | 256<br><sub>248–260</sub> | 250<br><sub>239–256</sub> | 256<br><sub>255–263</sub> | 243<br><sub>241–244</sub> | 242<br><sub>239–250</sub> | 230<br><sub>218–240</sub> |
 
 - "blocking" is async-mongo with no runtime (php-fpm style). Its "concurrent" rows run one operation at a time, as the baseline.
-- **Java VT** runs the whole benchmark on virtual threads: the sequential rows in one virtual thread, the concurrent rows on a new virtual thread per task. **Java PT** runs on platform threads, with the concurrent rows on a fixed pool of 100. Each mode runs in its own JVM.
-- **Every driver uses its connection pool** (`maxPoolSize=100`), filled before measuring. For every driver the server counted 107–108 connections over the whole run: the 100 of the pool plus the monitoring connections, for about 60,000 operations. Blocking mode used 8. `run.sh` fails a run that opens more than 110.
+- **Java VT** runs the whole benchmark on virtual threads: the sequential rows in one virtual thread, the concurrent rows on a new virtual thread per task. It runs with `-Djdk.pollerMode=2`, its fastest setting (see below). **Java PT** runs on platform threads, with the concurrent rows on a fixed pool of 100. Each mode runs in its own JVM.
+- **Every driver uses its connection pool** (`maxPoolSize=100`), filled before measuring. For every driver the server counted 108–109 connections over the whole run: the 100 of the pool plus the monitoring connections, for about 60,000 operations. Blocking mode used 9. `run.sh` fails a run that opens more than 110.
+- The concurrent rows run first, right after the warm-up, on their own collection (seeded with 5,000 documents).
 - Latency (p50 / p99) and every round are in [results-2026-12-v1.1-1core/](results-2026-12-v1.1-1core/).
 
 ### What the numbers say
@@ -37,24 +38,27 @@ Median of **5 rounds** in ops/s (higher is better), with the slowest and fastest
 "Clearly" means the ranges do not overlap: every round of one driver beat every round of the other. "By median" means the medians differ but some rounds overlap.
 
 - **Concurrent findOne, 100 at once:**
-  - Every PHP runtime (54.5k–67.6k) is clearly ahead of Java on platform threads (44.7k), Java on virtual threads (24.6k) and Node.js (17.3k).
-  - That is 1.2–1.5× Java PT and 3.1–3.9× Node.js.
-  - Swow is clearly first among the runtimes (67.5k–68.5k in every round).
+  - Every PHP runtime (53.9k–67.9k) is clearly ahead of Java on platform threads (37.7k), Java on virtual threads (23.1k) and Node.js (18.0k).
+  - That is 1.4–1.8× Java PT and 3.0–3.8× Node.js.
+  - Swow is clearly first among the runtimes (67.3k–68.8k in every round).
 - **Concurrent insertOne, 100 at once:**
-  - The PHP runtimes reach 41.7k–43.9k, against 36.9k for Java PT, 30.9k for Java VT and 21.0k for Node.js (about 2×).
-  - Swoole, OpenSwoole, Swow and ReactPHP are clearly ahead of Java; AMPHP is ahead by median.
+  - Every PHP runtime (43.4k–45.8k) is clearly ahead of Java PT (31.2k), Java VT (26.9k) and Node.js (21.8k).
+  - That is about 1.4× Java PT and 2× Node.js.
 - **Sequential operations:**
-  - async-mongo is clearly ahead of Java and Node.js on find 100 docs (5.3k–5.5k against 4.3k–4.5k and 3.3k).
-  - On insertMany it is clearly ahead of Java (227–285 against 114–135), and ahead of Node.js (171) by median.
-  - On findOne with index it leads Java by median (14.3k–15.0k against 13.9k PT and 13.1k VT) and is clearly ahead of Node.js (9.6k).
-  - Java leads by median on find + iterate 5000 docs (228–237 against 187–201).
+  - insertOne: async-mongo at 4.7k–4.8k, Node.js at 4.0k, Java at 3.7k–3.9k.
+  - findOne with index: async-mongo and Java PT are level (14.4k–14.9k and 14.5k). Java VT is at 13.1k, and Node.js is clearly behind at 9.9k.
+  - find 100 docs: async-mongo at 5.3k–5.4k, ahead of Java PT (4.8k) by median and clearly ahead of Java VT (4.0k) and Node.js (3.4k).
+  - Java leads on find + iterate 5000 docs (267–269 against 188–200). Java VT is clearly ahead; Java PT is ahead by median.
+  - insertMany: async-mongo at 235–286, clearly ahead of Node.js (181) and ahead of Java (150–186) by median.
   - Node.js is clearly last on both find rows.
   - The rows bound by the server (findOne without index, updateOne, aggregate) are level.
-- **Java: platform threads are faster than virtual threads here,** on concurrent findOne (44.7k against 24.6k by median) and insertOne (36.9k against 30.9k).
-  - **Why:** a virtual thread that waits for a socket unmounts from its carrier thread and parks. The JDK's poller then wakes it, and it is scheduled again on a carrier. A platform thread just blocks in `read()`. A round trip here takes 50–70 µs, so that hand-off is a large share of each operation.
-  - **What virtual threads are for:** they pay off when there are far more concurrent tasks than platform threads can afford (thousands), not at 100.
-  - **Not pinning:** Java 25 no longer pins virtual threads in `synchronized` blocks (JEP 491).
-  - **The previous benchmark** measured both modes in one JVM, one after the other, and found them level: whichever mode ran second ran on code the JIT had already compiled for the first. Each mode now gets its own JVM and the same warm-up.
+- **Java's virtual threads:**
+  - **Poller mode.** By default the JDK runs its socket pollers on separate platform threads, so every socket wait hands off between a poller thread and the carrier thread. On one core that halves the concurrent throughput of virtual threads. With `-Djdk.pollerMode=2`, the pollers are virtual threads on the carriers. That is the setting used here; it makes no difference on two cores.
+  - **Large messages.** In a JVM that has sent or received one large message, the concurrent throughput of virtual threads on one core drops from about 48k to about 24k findOne/s and stays there. That large message can be a 5,000-document `insertMany` or a 1,000-document batch. Platform threads are not affected.
+    - We ruled out the GC (the same young collections in both modes), pinning (JFR records no `VirtualThreadPinned` event) and the NIO temporary buffer cache (`-Djdk.nio.maxCachedBufferSize` changes nothing). We did not find the cause.
+    - A real application sends large messages, so the table shows that steady state.
+    - The best case we measured for virtual threads, before any large message, is 48k–50k findOne/s on one core. That is still below every PHP runtime.
+  - **The previous benchmark** measured both modes in one JVM, one after the other: whichever mode ran second ran on code the JIT had already compiled for the first. Each mode now gets its own JVM and the same warm-up.
 
 ### Two client cores
 
@@ -62,20 +66,20 @@ The same benchmark with every client on **two cores** (`CLIENT_CPUS=4-5`). PHP a
 
 | Workload | Swoole | OpenSwoole | Swow | AMPHP | ReactPHP | blocking | Node.js | Java VT | Java PT |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| insertOne, sequential | 4,177<br><sub>3.7k–4.5k</sub> | 3,964<br><sub>3.3k–4.7k</sub> | 4,119<br><sub>3.3k–4.7k</sub> | 3,862<br><sub>3.0k–4.4k</sub> | 3,453<br><sub>2.8k–4.7k</sub> | 4,352<br><sub>3.7k–4.7k</sub> | 3,419<br><sub>2.7k–4.1k</sub> | 3,867<br><sub>3.3k–4.1k</sub> | 4,047<br><sub>3.1k–4.2k</sub> |
-| findOne without index, sequential | 3,016<br><sub>2.7k–3.3k</sub> | 2,964<br><sub>2.6k–3.2k</sub> | 3,044<br><sub>2.9k–3.1k</sub> | 3,006<br><sub>3.0k–3.1k</sub> | 2,989<br><sub>3.0k–3.1k</sub> | 3,085<br><sub>2.7k–3.2k</sub> | 2,795<br><sub>2.6k–2.8k</sub> | 2,830<br><sub>2.8k–2.9k</sub> | 2,968<br><sub>2.9k–3.0k</sub> |
-| findOne with index, sequential | 14,675<br><sub>14.3k–14.7k</sub> | 14,666<br><sub>14.2k–15.0k</sub> | 14,638<br><sub>14.1k–15.3k</sub> | 14,333<br><sub>14.3k–14.6k</sub> | 14,599<br><sub>14.5k–15.0k</sub> | 15,083<br><sub>13.9k–15.3k</sub> | 10,016<br><sub>9.5k–10.3k</sub> | 10,895<br><sub>10.8k–11.1k</sub> | 14,686<br><sub>14.3k–14.9k</sub> |
-| updateOne with index, sequential | 1,848<br><sub>1.7k–2.7k</sub> | 2,357<br><sub>1.6k–2.8k</sub> | 2,231<br><sub>1.8k–2.8k</sub> | 2,266<br><sub>1.3k–2.7k</sub> | 2,476<br><sub>2.2k–2.8k</sub> | 2,488<br><sub>2.1k–2.6k</sub> | 2,031<br><sub>1.9k–2.4k</sub> | 1,952<br><sub>1.3k–2.6k</sub> | 2,010<br><sub>1.9k–2.2k</sub> |
-| find 100 docs → array | 5,417<br><sub>4.7k–5.6k</sub> | 5,419<br><sub>4.6k–5.5k</sub> | 5,474<br><sub>5.3k–5.5k</sub> | 5,430<br><sub>4.7k–5.5k</sub> | 5,391<br><sub>5.2k–5.4k</sub> | 5,646<br><sub>5.5k–5.7k</sub> | 3,498<br><sub>3.4k–3.5k</sub> | 5,281<br><sub>4.2k–5.5k</sub> | 6,030<br><sub>5.3k–6.4k</sub> |
-| find + iterate 5000 docs | 186<br><sub>183–193</sub> | 191<br><sub>160–192</sub> | 195<br><sub>193–199</sub> | 195<br><sub>191–199</sub> | 200<br><sub>191–206</sub> | 201<br><sub>195–208</sub> | 63<br><sub>58–63</sub> | 286<br><sub>231–307</sub> | 287<br><sub>278–294</sub> |
-| insertMany 1000 docs | 239<br><sub>225–245</sub> | 229<br><sub>202–241</sub> | 243<br><sub>226–246</sub> | 237<br><sub>231–243</sub> | 243<br><sub>217–288</sub> | 277<br><sub>232–288</sub> | 208<br><sub>207–212</sub> | 174<br><sub>129–185</sub> | 199<br><sub>171–205</sub> |
-| aggregate `$match` + `$group` | 254<br><sub>252–258</sub> | 255<br><sub>249–262</sub> | 259<br><sub>251–261</sub> | 252<br><sub>249–258</sub> | 250<br><sub>239–257</sub> | 253<br><sub>252–258</sub> | 244<br><sub>228–247</sub> | 249<br><sub>244–252</sub> | 242<br><sub>234–251</sub> |
-| findOne, 100 concurrent | 62,544<br><sub>62.2k–63.4k</sub> | 63,114<br><sub>61.7k–63.4k</sub> | 67,426<br><sub>66.6k–67.9k</sub> | 57,267<br><sub>56.1k–57.9k</sub> | 55,400<br><sub>53.7k–55.9k</sub> | 14,650<br><sub>14.4k–15.1k</sub> | 21,248<br><sub>20.6k–22.3k</sub> | 58,495<br><sub>54.7k–64.9k</sub> | **80,107**<br><sub>73.5k–84.1k</sub> |
-| insertOne, 100 concurrent | 38,970<br><sub>28.6k–41.8k</sub> | 34,049<br><sub>30.8k–42.8k</sub> | 39,356<br><sub>26.3k–43.4k</sub> | 38,208<br><sub>29.5k–43.2k</sub> | 39,603<br><sub>36.5k–41.8k</sub> | 4,167<br><sub>3.9k–4.6k</sub> | 23,023<br><sub>22.1k–23.6k</sub> | 30,559<br><sub>26.2k–34.8k</sub> | 31,795<br><sub>28.6k–34.6k</sub> |
+| findOne, 100 concurrent | 62,828<br><sub>61.8k–63.4k</sub> | 63,044<br><sub>62.8k–63.3k</sub> | 66,893<br><sub>66.6k–69.0k</sub> | 56,788<br><sub>55.4k–58.4k</sub> | 54,176<br><sub>53.3k–55.1k</sub> | 15,033<br><sub>14.9k–15.1k</sub> | 21,396<br><sub>20.8k–22.2k</sub> | 45,027<br><sub>40.5k–53.8k</sub> | 64,902<br><sub>61.8k–69.5k</sub> |
+| insertOne, 100 concurrent | 45,256<br><sub>43.1k–48.0k</sub> | 46,244<br><sub>43.2k–48.1k</sub> | 46,241<br><sub>43.8k–46.7k</sub> | 43,876<br><sub>34.4k–46.1k</sub> | 43,113<br><sub>37.3k–44.6k</sub> | 5,043<br><sub>4.5k–5.4k</sub> | 23,597<br><sub>22.6k–24.2k</sub> | 34,166<br><sub>31.7k–35.3k</sub> | 33,364<br><sub>31.8k–34.2k</sub> |
+| insertOne, sequential | 5,162<br><sub>4.8k–5.3k</sub> | 5,077<br><sub>5.0k–5.3k</sub> | 5,314<br><sub>5.2k–5.3k</sub> | 5,164<br><sub>4.8k–5.2k</sub> | 5,163<br><sub>5.1k–5.4k</sub> | 4,966<br><sub>4.6k–5.4k</sub> | 4,460<br><sub>4.3k–4.5k</sub> | 4,390<br><sub>4.1k–4.6k</sub> | 4,659<br><sub>4.6k–4.8k</sub> |
+| findOne without index, sequential | 3,063<br><sub>2.9k–3.1k</sub> | 3,061<br><sub>3.0k–3.1k</sub> | 3,042<br><sub>2.9k–3.1k</sub> | 3,047<br><sub>3.0k–3.1k</sub> | 3,052<br><sub>3.0k–3.1k</sub> | 3,113<br><sub>3.0k–3.2k</sub> | 2,836<br><sub>2.7k–2.9k</sub> | 2,891<br><sub>2.8k–2.9k</sub> | 3,023<br><sub>2.8k–3.1k</sub> |
+| findOne with index, sequential | 14,612<br><sub>14.2k–14.8k</sub> | 14,345<br><sub>14.0k–14.7k</sub> | 14,661<br><sub>14.3k–15.1k</sub> | 14,657<br><sub>14.2k–14.9k</sub> | 14,698<br><sub>13.7k–14.8k</sub> | 14,882<br><sub>14.1k–15.1k</sub> | 9,917<br><sub>9.8k–10.1k</sub> | 10,985<br><sub>10.9k–11.2k</sub> | 14,613<br><sub>14.3k–15.0k</sub> |
+| updateOne with index, sequential | 2,431<br><sub>2.2k–3.1k</sub> | 2,229<br><sub>2.2k–2.8k</sub> | 2,597<br><sub>2.4k–3.1k</sub> | 2,625<br><sub>2.1k–2.7k</sub> | 2,862<br><sub>2.0k–3.1k</sub> | 2,405<br><sub>2.3k–2.8k</sub> | 2,350<br><sub>1.5k–2.6k</sub> | 2,395<br><sub>2.2k–2.5k</sub> | 2,373<br><sub>2.0k–2.6k</sub> |
+| find 100 docs → array | 5,408<br><sub>5.3k–5.4k</sub> | 5,319<br><sub>5.2k–5.4k</sub> | 5,282<br><sub>5.1k–5.5k</sub> | 5,349<br><sub>4.5k–5.4k</sub> | 5,247<br><sub>5.1k–5.3k</sub> | 5,494<br><sub>5.4k–5.7k</sub> | 3,597<br><sub>3.2k–3.7k</sub> | 4,983<br><sub>4.9k–5.5k</sub> | **6,358**<br><sub>5.9k–6.7k</sub> |
+| find + iterate 5000 docs | 192<br><sub>191–196</sub> | 191<br><sub>188–196</sub> | 190<br><sub>173–195</sub> | 192<br><sub>146–196</sub> | 200<br><sub>177–206</sub> | 190<br><sub>169–194</sub> | 58<br><sub>57–60</sub> | 287<br><sub>274–297</sub> | 281<br><sub>276–306</sub> |
+| insertMany 1000 docs | 277<br><sub>269–310</sub> | 266<br><sub>261–293</sub> | 253<br><sub>250–301</sub> | 287<br><sub>224–313</sub> | 277<br><sub>219–295</sub> | 235<br><sub>230–304</sub> | 209<br><sub>191–223</sub> | 251<br><sub>243–267</sub> | 255<br><sub>221–273</sub> |
+| aggregate `$match` + `$group` | 256<br><sub>248–260</sub> | 253<br><sub>253–259</sub> | 255<br><sub>246–258</sub> | 249<br><sub>242–257</sub> | 256<br><sub>253–260</sub> | 256<br><sub>255–260</sub> | 241<br><sub>231–245</sub> | 250<br><sub>235–254</sub> | 246<br><sub>233–255</sub> |
 
-- With the second core, Java on platform threads reaches 80.1k on concurrent findOne (73.5k–84.1k), ahead of every PHP runtime on one thread (Swow 67.4k). Java on virtual threads reaches 58.5k.
-- On concurrent insertOne the PHP runtimes stay ahead of Java by median (34k–40k against 30.6k–31.8k).
-- To use more cores, a PHP or Node.js service runs one process per core.
+- **Concurrent findOne:** with the second core, Java on platform threads reaches 64.9k (61.8k–69.5k). That is level with Swow (66.9k) and with Swoole and OpenSwoole (~63k) on one thread. Java on virtual threads reaches 45.0k.
+- **Concurrent insertOne:** the PHP runtimes stay ahead of Java (43.1k–46.2k against 33.4k–34.2k), clearly apart from AMPHP, which is ahead by median.
+- **Scaling to more cores:** a PHP or Node.js service runs one process per core.
 - Every round is in [results-2026-12-v1.1/](results-2026-12-v1.1/).
 
 ### How it was measured
@@ -88,11 +92,13 @@ The same benchmark with every client on **two cores** (`CLIENT_CPUS=4-5`). PHP a
 | async-mongo | 1.1.0 on PHP 8.5.13 (`php:8.5-cli`), OPcache + tracing JIT, array `typeMap` |
 | Runtimes | Swoole 6.2.7, OpenSwoole 26.11.1, Swow 2.2.0, AMPHP 3.1.3 (Revolt 1.1.0), ReactPHP (react/async 4.3.0, event-loop 1.6.0) |
 | Node.js | v24.24.0 + `mongodb` 7.10.0, `NODE_ENV=production`, `enableUtf8Validation: false` |
-| Java | OpenJDK 25.0.5.1 (Temurin) + `mongodb-driver-sync` 5.17.0, `-Xms768m -Xmx768m -XX:+UseParallelGC -XX:+AlwaysPreTouch` |
-| Procedure | The same unmeasured warm-up for every driver: 10,000 sequential insert+find, then 20,000 concurrent insertOne and 20,000 concurrent findOne by 100 workers, which also fills the pool. `fsync` + 5 s idle before every driver; driver order rotated every round |
+| Java | OpenJDK 25.0.5.1 (Temurin) + `mongodb-driver-sync` 5.17.0, `-Xms768m -Xmx768m -XX:+UseParallelGC -XX:+AlwaysPreTouch`, plus `-Djdk.pollerMode=2` for virtual threads |
+| Procedure | The same unmeasured warm-up for every driver: 10,000 sequential insert+find, then 20,000 concurrent insertOne and 20,000 concurrent findOne by 100 workers, which also fills the pool. Then the concurrent rows, then the sequential rows. `fsync` + 5 s idle before every driver; driver order rotated every round |
 | Checks | After each run the script counts the documents the run wrote and the connections the server accepted, and aborts on a mismatch |
 
 Each PHP run loads only its own runtime extension (Swoole, OpenSwoole and Swow conflict) and sets `async_mongo.runtime` to it.
+
+**Why Node.js is behind.** A CPU profile of the concurrent rows on one core shows Node.js busy 80–96% of the time. That time goes to the JavaScript driver (31–34%), GC (14–19%), BSON (6–13%) and one socket write per operation (9–21%). It is not waiting on its pool or the server. Node.js spends about 50–60 µs of CPU per operation, async-mongo about 15 µs: its BSON, wire protocol and pool are in C.
 
 ### Reproduce
 
@@ -102,7 +108,7 @@ ROUNDS=5 bench/docker/run.sh                   # two cores each (the default CLI
 docker rm -f amb-mongo && docker network rm amb-net    # clean up
 ```
 
-`DRIVERS` runs a subset (`java` is virtual threads, `javapt` platform threads); `MONGO_CPUS` / `CLIENT_CPUS` set the cores, `MONGO_IMAGE` the server and `PHP_VERSION` the PHP image. `BENCH_N`, `BENCH_CONC`, `BENCH_WARMUP` and `BENCH_SETTLE` work as below.
+`DRIVERS` runs a subset (`java` is virtual threads, `javapt` platform threads); `MONGO_CPUS` / `CLIENT_CPUS` set the cores, `MONGO_IMAGE` the server and `PHP_VERSION` the PHP image. `BENCH_N`, `BENCH_CONC`, `BENCH_WARMUP` and `BENCH_SETTLE` work as below. For experiments, the Java benchmark also takes `BENCH_POOL` (a pool size other than `BENCH_CONC`), `BENCH_ONLY_CONCURRENT=1` and `BENCH_SEQ=1,3,...` (which sequential rows to run).
 Stop other busy containers first: on a shared machine they are the largest source of noise.
 
 ## macOS host: Swoole and AMPHP

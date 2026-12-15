@@ -44,7 +44,12 @@ run_one() {
     react)      $PHP_RUN -e BENCH_RUNTIME=react -e BENCH_VENDOR=/opt/fiber/vendor/autoload.php amb-php php $JIT -d async_mongo.runtime=react bench.php ;;
     blocking)   $PHP_RUN -e BENCH_RUNTIME=blocking amb-php php $JIT -d async_mongo.runtime=blocking bench.php ;;
     node)       $CLIENT --memory 768m amb-node ;;
-    java|javapt) $CLIENT --memory 1200m -e BENCH_JAVA_MODE=$([ "$1" = javapt ] && echo pt || echo vt) amb-java -XX:UseSVE=0 \
+    # virtual threads with the JDK's pollers as virtual threads too (jdk.pollerMode=2): with the default platform
+    # poller threads, every socket wait hands off between a poller thread and the carrier, which halves the
+    # throughput on one core
+    java)       $CLIENT --memory 1200m -e BENCH_JAVA_MODE=vt amb-java -XX:UseSVE=0 -Djdk.pollerMode=2 \
+                  -Xms768m -Xmx768m -XX:+UseParallelGC -XX:+AlwaysPreTouch -cp "bench-java-1.jar:lib/*" Bench ;;
+    javapt)     $CLIENT --memory 1200m -e BENCH_JAVA_MODE=pt amb-java -XX:UseSVE=0 \
                   -Xms768m -Xmx768m -XX:+UseParallelGC -XX:+AlwaysPreTouch -cp "bench-java-1.jar:lib/*" Bench ;;
   esac > "$OUT/$1.$2.json"
   # connections the server accepted during the run (minus the one of the mongosh reading the counter), monitoring
@@ -55,13 +60,16 @@ run_one() {
   [ $(( c1 - c0 - 1 )) -le $(( ${BENCH_CONC:-100} + 10 )) ] || { echo "$1: $(( c1 - c0 - 1 )) connections opened, no pool?" >&2; exit 1; }
 }
 conns() { docker exec $MONGO mongosh --quiet --eval "db.serverStatus().connections.totalCreated"; }
-# every run must leave exactly the documents its workload writes (sequential 5000 + insertMany 20 x 1000 + concurrent 4 x N)
+# every run must leave exactly the documents its workload writes: sequential N + insertMany 20 x 1000 in bench.<c>,
+# N seeded + 4 x N concurrent inserts in bench.<c>_conc
 verify() {
   n=${BENCH_N:-5000}
   case $1 in node) c=node ;; java|javapt) c=java ;; *) c=php ;; esac
-  want=$(( n + 20000 + 4 * n ))
-  got=$(docker exec $MONGO mongosh --quiet --eval "db.getSiblingDB('bench').$c.countDocuments()")
-  [ "$got" = "$want" ] || { echo "$1: $got documents in bench.$c, expected $want" >&2; exit 1; }
+  for pair in "$c:$(( n + 20000 ))" "${c}_conc:$(( n + 4 * n ))"; do
+    coll=${pair%%:*}; want=${pair#*:}
+    got=$(docker exec $MONGO mongosh --quiet --eval "db.getSiblingDB('bench').$coll.countDocuments()")
+    [ "$got" = "$want" ] || { echo "$1: $got documents in bench.$coll, expected $want" >&2; exit 1; }
+  done
 }
 
 for r in $(seq 1 "$ROUNDS"); do

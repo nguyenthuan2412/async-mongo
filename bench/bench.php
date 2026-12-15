@@ -114,6 +114,15 @@ $main(function () use ($uri, $N, $CONC, $spawn, &$results) {
     $results = [];
     $warm->drop();
 
+    // the concurrent rows first, right after the warm-up, on their own collection: every driver measures them in the
+    // same state (a JVM that has just handled large messages runs virtual threads ~40% slower)
+    $conc = $client->selectCollection('bench', 'php_conc');
+    $conc->drop();
+    $conc->insertMany(array_map($doc, range(0, $N - 1)));
+    $conc->createIndex(['i' => 1]);
+    $concurrent("findOne concurrent x$CONC", fn ($i) => $conc->findOne(['i' => $i % $N]));
+    $concurrent("insertOne concurrent x$CONC", fn ($i) => $conc->insertOne($doc(200000 + $i)));
+
     $bench('insertOne (sequential)', $N, function (&$lat) use ($N, $col, $doc, $timed) { for ($i = 0; $i < $N; $i++) $timed($lat, fn () => $col->insertOne($doc($i))); });
     $bench('findOne by field (sequential)', $N, function (&$lat) use ($N, $col, $timed) { for ($i = 0; $i < $N; $i++) $timed($lat, fn () => $col->findOne(['i' => $i])); });
     $col->createIndex(['i' => 1]);
@@ -123,7 +132,5 @@ $main(function () use ($uri, $N, $CONC, $spawn, &$results) {
     $bench('find all 5000 docs (iterate)', 20, function (&$lat) use ($col, $timed) { for ($k = 0; $k < 20; $k++) $timed($lat, function () use ($col) { $n = 0; foreach ($col->find([]) as $d) $n++; }); });
     $bench('insertMany 1000 docs', 20, function (&$lat) use ($col, $doc, $timed) { for ($k = 0; $k < 20; $k++) $timed($lat, fn () => $col->insertMany(array_map(fn ($j) => $doc(100000 + $k * 1000 + $j), range(0, 999)))); });
     $bench('aggregate $group', 200, function (&$lat) use ($col, $timed) { for ($k = 0; $k < 200; $k++) $timed($lat, fn () => $col->aggregate([['$match' => ['age' => ['$lt' => 50]]], ['$group' => ['_id' => '$active', 'n' => ['$sum' => 1], 'avg' => ['$avg' => '$score']]]])->toArray()); });
-    $concurrent("findOne concurrent x$CONC", fn ($i) => $col->findOne(['i' => $i % $N]));
-    $concurrent("insertOne concurrent x$CONC", fn ($i) => $col->insertOne($doc(200000 + $i)));
 });
 echo json_encode($results), "\n";

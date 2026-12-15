@@ -696,23 +696,30 @@ Benchmark of async-mongo 1.1.0 under every supported runtime against the officia
 
 | Workload (ops/s, higher is better) | Swoole | OpenSwoole | Swow | AMPHP | ReactPHP | Node.js 24 | Java 25 (virtual threads) | Java 25 (platform threads) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| findOne, 100 concurrent | 62,726 | 62,561 | 67,635 | 57,225 | 54,490 | 17,319 | 24,552 | 44,730 |
-| insertOne, 100 concurrent | 41,694 | 43,936 | 43,435 | 42,891 | 41,783 | 20,999 | 30,912 | 36,897 |
-| findOne with index, sequential | 14,791 | 14,475 | 14,627 | 14,274 | 14,498 | 9,579 | 13,110 | 13,893 |
-| find 100 docs → array | 5,338 | 5,440 | 5,422 | 5,358 | 5,371 | 3,336 | 4,302 | 4,456 |
-| find + iterate 5000 docs | 187 | 190 | 197 | 200 | 201 | 46 | 228 | 237 |
-| insertMany 1000 docs | 227 | 238 | 236 | 246 | 279 | 171 | 135 | 114 |
+| findOne, 100 concurrent | 62,813 | 62,770 | 67,904 | 58,078 | 53,853 | 18,022 | 23,094 | 37,738 |
+| insertOne, 100 concurrent | 44,838 | 44,079 | 45,754 | 43,658 | 43,413 | 21,839 | 26,874 | 31,247 |
+| findOne with index, sequential | 14,724 | 14,590 | 14,921 | 14,373 | 14,783 | 9,883 | 13,120 | 14,538 |
+| find 100 docs → array | 5,349 | 5,427 | 5,343 | 5,406 | 5,294 | 3,388 | 3,969 | 4,764 |
+| find + iterate 5000 docs | 188 | 190 | 190 | 190 | 200 | 47 | 269 | 267 |
+| insertMany 1000 docs | 283 | 235 | 286 | 274 | 260 | 181 | 186 | 150 |
 
 - **Concurrent work:**
-  - On findOne, every runtime is clearly ahead of both Java modes and Node.js: 1.2–1.5× Java on platform threads and 3.1–3.9× Node.js.
-  - On insertOne the runtimes reach 42k–44k, ahead of Java (36.9k on platform threads) and about 2× Node.js.
+  - Every runtime is clearly ahead of both Java modes and Node.js, in every round.
+  - findOne: 1.4–1.8× Java on platform threads and 3.0–3.8× Node.js.
+  - insertOne: about 1.4× Java on platform threads and 2× Node.js.
 - **Sequential operations:**
-  - Ahead of Java and Node.js on find 100 docs and insertMany, and level with or ahead of Java on findOne with index.
+  - Level with Java on platform threads on findOne with index, and ahead of Java and Node.js on find 100 docs and insertMany.
   - Java leads when iterating large results. Node.js is last on the find rows.
-- **Java's virtual threads are slower than its platform threads here.** Each socket wait costs a virtual thread an unmount, a park and a reschedule; a platform thread just blocks. Virtual threads pay off at thousands of concurrent tasks, not at 100.
+- **Java's virtual threads** run with `-Djdk.pollerMode=2`, their fastest setting here.
+  - They are behind platform threads because, on one core, their concurrent throughput halves once the JVM has handled one large message.
+  - The best case before that (48k–50k findOne/s) is still below every PHP runtime.
 - **Among the runtimes:** level on insertOne. On findOne Swow is clearly first.
 
-Details, the table with two cores per client (where Java, which uses both cores, leads concurrent findOne), settings and the scripts to reproduce it are in [bench/README.md](bench/README.md).
+Details are in [bench/README.md](bench/README.md):
+- why Node.js is behind (a CPU profile);
+- the virtual thread measurements;
+- the table with two cores per client, where Java on platform threads uses both cores and is level with the fastest runtimes on findOne;
+- the settings and the scripts to reproduce it.
 
 ## Testing
 
