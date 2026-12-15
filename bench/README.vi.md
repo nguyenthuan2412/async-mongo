@@ -10,48 +10,49 @@ Mọi con số là **trung vị của nhiều vòng chạy** (5 vòng trong cont
 
 ## Mọi runtime, trong Linux container
 
-async-mongo 1.1.0 trên mọi runtime, cùng driver Node.js chính thức và driver Java chính thức chạy trên virtual thread và trên platform thread. **Mỗi client được một nhân CPU**: các runtime async của PHP và Node.js chạy một thread, và khi chạy thật thì mỗi nhân một process, nên cho mỗi bên một nhân là so sánh trên cùng ngân sách CPU. [Bảng hai nhân](#hai-nhân-cho-mỗi-client) nằm ở bên dưới.
+async-mongo 2.0.0 trên mọi runtime, cùng driver Node.js chính thức và driver Java chính thức chạy trên virtual thread và trên platform thread. **Mỗi client được một nhân CPU**: các runtime async của PHP và Node.js chạy một thread, và khi chạy thật thì mỗi nhân một process, nên cho mỗi bên một nhân là so sánh trên cùng ngân sách CPU. [Bảng hai nhân](#hai-nhân-cho-mỗi-client) nằm ở bên dưới.
 
 Bảng ghi trung vị của **5 vòng**, đơn vị ops/s (càng cao càng tốt); dòng nhỏ bên dưới là vòng chậm nhất và nhanh nhất. **Hãy đọc khoảng min–max:** khi khoảng của hai bên chồng lên nhau, chênh lệch giữa hai trung vị chưa được chứng minh.
 
 | Workload | Swoole | OpenSwoole | Swow | AMPHP | ReactPHP | blocking | Node.js | Java VT | Java PT |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| findOne, 100 đồng thời | 62,813<br><sub>61.9k–64.0k</sub> | 62,770<br><sub>61.3k–63.3k</sub> | **67,904**<br><sub>67.3k–68.8k</sub> | 58,078<br><sub>55.7k–59.4k</sub> | 53,853<br><sub>51.4k–55.5k</sub> | 14,898<br><sub>14.6k–15.1k</sub> | 18,022<br><sub>17.5k–18.7k</sub> | 23,094<br><sub>20.7k–24.9k</sub> | 37,738<br><sub>36.5k–40.4k</sub> |
-| insertOne, 100 đồng thời | 44,838<br><sub>43.3k–46.4k</sub> | 44,079<br><sub>37.0k–48.7k</sub> | 45,754<br><sub>45.2k–48.5k</sub> | 43,658<br><sub>40.9k–47.8k</sub> | 43,413<br><sub>41.2k–45.0k</sub> | 4,804<br><sub>4.5k–5.2k</sub> | 21,839<br><sub>21.5k–22.2k</sub> | 26,874<br><sub>25.6k–29.6k</sub> | 31,247<br><sub>29.7k–33.7k</sub> |
-| insertOne, tuần tự | 4,716<br><sub>4.4k–5.2k</sub> | 4,807<br><sub>4.6k–5.2k</sub> | 4,841<br><sub>4.5k–5.2k</sub> | 4,676<br><sub>4.5k–4.7k</sub> | 4,739<br><sub>4.4k–5.2k</sub> | 4,871<br><sub>4.7k–5.0k</sub> | 4,008<br><sub>3.7k–4.2k</sub> | 3,733<br><sub>3.5k–4.4k</sub> | 3,886<br><sub>3.7k–4.3k</sub> |
-| findOne không index, tuần tự | 3,071<br><sub>3.0k–3.1k</sub> | 3,069<br><sub>3.0k–3.1k</sub> | 3,080<br><sub>3.0k–3.1k</sub> | 3,017<br><sub>3.0k–3.1k</sub> | 3,055<br><sub>3.0k–3.1k</sub> | 3,117<br><sub>3.1k–3.2k</sub> | 2,844<br><sub>2.8k–2.9k</sub> | 2,948<br><sub>2.8k–3.0k</sub> | 2,883<br><sub>2.8k–2.9k</sub> |
-| findOne có index, tuần tự | 14,724<br><sub>14.3k–15.7k</sub> | 14,590<br><sub>14.3k–15.1k</sub> | 14,921<br><sub>14.9k–15.3k</sub> | 14,373<br><sub>14.1k–14.6k</sub> | 14,783<br><sub>13.4k–16.3k</sub> | 15,144<br><sub>14.7k–15.3k</sub> | 9,883<br><sub>9.7k–10.2k</sub> | 13,120<br><sub>11.9k–13.2k</sub> | 14,538<br><sub>14.0k–14.9k</sub> |
-| updateOne có index, tuần tự | 1,993<br><sub>1.8k–2.3k</sub> | 2,198<br><sub>1.9k–2.8k</sub> | 2,520<br><sub>1.6k–3.0k</sub> | 2,383<br><sub>1.8k–2.9k</sub> | 2,532<br><sub>2.1k–2.9k</sub> | 2,412<br><sub>1.8k–3.1k</sub> | 2,141<br><sub>1.6k–2.3k</sub> | 1,932<br><sub>1.6k–2.2k</sub> | 1,999<br><sub>1.8k–2.2k</sub> |
-| find 100 doc → mảng | 5,349<br><sub>5.0k–5.4k</sub> | 5,427<br><sub>5.2k–5.5k</sub> | 5,343<br><sub>5.3k–5.4k</sub> | 5,406<br><sub>5.3k–5.4k</sub> | 5,294<br><sub>4.8k–5.5k</sub> | 5,537<br><sub>5.0k–5.7k</sub> | 3,388<br><sub>3.1k–3.4k</sub> | 3,969<br><sub>3.4k–4.6k</sub> | 4,764<br><sub>3.5k–5.3k</sub> |
-| find + duyệt 5000 doc | 188<br><sub>180–194</sub> | 190<br><sub>163–196</sub> | 190<br><sub>172–196</sub> | 190<br><sub>180–191</sub> | 200<br><sub>180–201</sub> | 192<br><sub>173–196</sub> | 47<br><sub>45–49</sub> | 269<br><sub>241–293</sub> | 267<br><sub>177–302</sub> |
-| insertMany 1000 doc | 283<br><sub>239–299</sub> | 235<br><sub>224–294</sub> | 286<br><sub>238–303</sub> | 274<br><sub>245–304</sub> | 260<br><sub>248–271</sub> | 253<br><sub>249–285</sub> | 181<br><sub>167–189</sub> | 186<br><sub>180–242</sub> | 150<br><sub>139–209</sub> |
-| aggregate `$match` + `$group` | 255<br><sub>254–256</sub> | 254<br><sub>250–259</sub> | 255<br><sub>251–260</sub> | 256<br><sub>248–260</sub> | 250<br><sub>239–256</sub> | 256<br><sub>255–263</sub> | 243<br><sub>241–244</sub> | 242<br><sub>239–250</sub> | 230<br><sub>218–240</sub> |
+| findOne, 100 đồng thời | 60,098<br><sub>54.5k–60.9k</sub> | 57,802<br><sub>54.0k–61.1k</sub> | **65,343**<br><sub>62.5k–66.4k</sub> | 53,011<br><sub>49.6k–55.8k</sub> | 49,703<br><sub>41.8k–53.1k</sub> | 14,799<br><sub>14.5k–14.9k</sub> | 17,972<br><sub>16.0k–18.7k</sub> | 23,065<br><sub>21.3k–26.3k</sub> | 33,905<br><sub>31.5k–37.1k</sub> |
+| insertOne, 100 đồng thời | 42,661<br><sub>30.6k–44.0k</sub> | 38,500<br><sub>36.3k–41.2k</sub> | 42,063<br><sub>35.5k–43.0k</sub> | 38,120<br><sub>32.5k–40.2k</sub> | 37,785<br><sub>36.8k–40.1k</sub> | 4,527<br><sub>4.4k–4.8k</sub> | 21,055<br><sub>20.2k–21.9k</sub> | 25,830<br><sub>20.5k–30.5k</sub> | 30,079<br><sub>25.2k–30.8k</sub> |
+| insertOne, tuần tự | 4,483<br><sub>3.8k–4.6k</sub> | 4,423<br><sub>4.1k–4.6k</sub> | 4,367<br><sub>3.8k–4.7k</sub> | 4,105<br><sub>3.7k–4.3k</sub> | 4,514<br><sub>4.2k–4.5k</sub> | 4,688<br><sub>4.2k–4.9k</sub> | 3,974<br><sub>3.4k–4.1k</sub> | 3,579<br><sub>3.1k–4.4k</sub> | 3,426<br><sub>3.2k–3.8k</sub> |
+| findOne không index, tuần tự | 2,886<br><sub>2.6k–3.0k</sub> | 2,939<br><sub>2.9k–3.0k</sub> | 2,960<br><sub>2.4k–3.0k</sub> | 2,805<br><sub>2.6k–2.9k</sub> | 3,040<br><sub>2.9k–3.1k</sub> | 3,057<br><sub>3.0k–3.1k</sub> | 2,786<br><sub>2.6k–2.8k</sub> | 2,886<br><sub>2.8k–3.0k</sub> | 2,711<br><sub>2.7k–2.9k</sub> |
+| findOne có index, tuần tự | 14,059<br><sub>12.9k–14.3k</sub> | 14,053<br><sub>13.9k–15.9k</sub> | 14,693<br><sub>14.4k–19.4k</sub> | 11,998<br><sub>11.6k–12.5k</sub> | 14,165<br><sub>13.9k–14.3k</sub> | 15,111<br><sub>14.7k–15.2k</sub> | 9,659<br><sub>9.1k–11.5k</sub> | 12,851<br><sub>12.3k–13.4k</sub> | 14,318<br><sub>13.3k–15.5k</sub> |
+| updateOne có index, tuần tự | 1,411<br><sub>721–2.6k</sub> | 1,921<br><sub>1.2k–2.4k</sub> | 1,244<br><sub>857–2.9k</sub> | 2,003<br><sub>1.5k–2.2k</sub> | 2,208<br><sub>1.3k–2.8k</sub> | 1,907<br><sub>721–2.8k</sub> | 1,555<br><sub>872–2.1k</sub> | 1,548<br><sub>954–1.9k</sub> | 1,714<br><sub>1.5k–2.0k</sub> |
+| find 100 doc → mảng | 5,220<br><sub>5.2k–5.3k</sub> | 5,119<br><sub>4.2k–5.2k</sub> | 5,334<br><sub>5.2k–5.4k</sub> | 4,877<br><sub>4.7k–4.9k</sub> | 5,185<br><sub>4.2k–5.3k</sub> | 5,398<br><sub>4.5k–5.5k</sub> | 3,242<br><sub>2.6k–3.4k</sub> | 3,504<br><sub>3.1k–4.2k</sub> | 4,763<br><sub>3.7k–5.1k</sub> |
+| find + duyệt 5000 doc | 189<br><sub>182–193</sub> | 182<br><sub>160–192</sub> | 174<br><sub>152–186</sub> | 180<br><sub>141–188</sub> | 180<br><sub>153–185</sub> | 178<br><sub>160–189</sub> | 44<br><sub>42–45</sub> | 238<br><sub>186–263</sub> | 264<br><sub>205–289</sub> |
+| insertMany 1000 doc | 246<br><sub>205–284</sub> | 260<br><sub>225–292</sub> | 244<br><sub>231–250</sub> | 244<br><sub>226–249</sub> | 225<br><sub>216–249</sub> | 233<br><sub>221–243</sub> | 170<br><sub>164–188</sub> | 175<br><sub>161–215</sub> | 157<br><sub>127–175</sub> |
+| aggregate `$match` + `$group` | 240<br><sub>213–253</sub> | 250<br><sub>238–257</sub> | 251<br><sub>247–255</sub> | 249<br><sub>241–255</sub> | 251<br><sub>246–256</sub> | 253<br><sub>241–259</sub> | 236<br><sub>227–246</sub> | 234<br><sub>230–242</sub> | 236<br><sub>228–238</sub> |
 
 - "blocking" là async-mongo không dùng runtime nào (giống php-fpm). Các dòng "đồng thời" của nó chạy lần lượt từng thao tác, để làm mốc.
 - **Java VT** chạy toàn bộ benchmark trên virtual thread: các dòng tuần tự trong một virtual thread, các dòng đồng thời mỗi tác vụ một virtual thread mới. Nó chạy với `-Djdk.pollerMode=2`, cấu hình nhanh nhất của nó (xem bên dưới). **Java PT** chạy trên platform thread, các dòng đồng thời dùng một pool cố định 100 thread. Mỗi chế độ chạy trong một JVM riêng.
-- **Driver nào cũng dùng connection pool** (`maxPoolSize=100`), và pool đã được làm đầy trước khi đo. Với mọi driver, server đếm được 108–109 connection trong cả lượt chạy: 100 connection của pool cộng các connection monitoring, cho khoảng 60.000 thao tác. Chế độ blocking dùng 9. `run.sh` đánh lỗi lượt chạy nào mở quá 110 connection.
+- **Driver nào cũng dùng một pool 100**, đã được làm đầy trước khi đo. Node.js và Java dùng connection pool của chúng (`maxPoolSize=100`): server đếm được 109 connection mỗi lượt, gồm 100 connection của pool cộng các connection monitoring. async-mongo 2.0 không có connection pool (mỗi server một connection, như ext-mongodb), nên [bench.php](bench.php) giữ một pool 100 đối tượng `Client`, đúng như một ứng dụng sẽ làm: mỗi thao tác lấy một Client, chạy rồi trả lại. Mỗi Client có thêm connection monitoring riêng, nên server đếm được 207–307 connection mỗi lượt (100 cho thao tác, phần còn lại cho monitoring). Chế độ blocking dùng 9. `run.sh` đánh lỗi lượt chạy nào mở quá 110 connection (Node.js, Java) hoặc 310 (PHP).
 - Các dòng đồng thời chạy trước, ngay sau warm-up, trên một collection riêng (đã nạp sẵn 5.000 document).
-- Độ trễ (p50 / p99) và số liệu từng vòng nằm trong [results-2026-12-v1.1-1core/](results-2026-12-v1.1-1core/).
+- Độ trễ (p50 / p99) và số liệu từng vòng nằm trong [results-2026-12-v2.0-1core/](results-2026-12-v2.0-1core/).
 
 ### Kết quả nói lên điều gì
 
 "Rõ ràng" nghĩa là khoảng min–max không chồng lên nhau: mọi vòng của bên này đều hơn mọi vòng của bên kia. "Theo trung vị" nghĩa là trung vị khác nhau nhưng có vài vòng chồng lên nhau.
 
 - **findOne, 100 thao tác đồng thời:**
-  - Mọi runtime PHP (53,9k–67,9k) đều nhanh hơn rõ ràng Java trên platform thread (37,7k), Java trên virtual thread (23,1k) và Node.js (18,0k).
-  - Tức là gấp 1,4–1,8 lần Java PT và 3,0–3,8 lần Node.js.
-  - Swow rõ ràng đứng đầu trong các runtime (67,3k–68,8k ở mọi vòng).
+  - Mọi runtime PHP (49,7k–65,3k) đều nhanh hơn rõ ràng Java trên platform thread (33,9k), Java trên virtual thread (23,1k) và Node.js (18,0k).
+  - Tức là gấp 1,5–1,9 lần Java PT và 2,8–3,6 lần Node.js.
+  - Swow rõ ràng đứng đầu trong các runtime (62,5k–66,4k ở mọi vòng).
 - **insertOne, 100 thao tác đồng thời:**
-  - Mọi runtime PHP (43,4k–45,8k) đều nhanh hơn rõ ràng Java PT (31,2k), Java VT (26,9k) và Node.js (21,8k).
-  - Tức là khoảng 1,4 lần Java PT và gấp đôi Node.js.
+  - Mọi runtime PHP (37,8k–42,7k) đều nhanh hơn rõ ràng Java VT (25,8k) và Node.js (21,1k). Chúng cũng nhanh hơn rõ ràng Java PT (30,1k), trừ Swoole chỉ hơn theo trung vị: vòng chậm nhất của nó (30,6k) ngang vòng nhanh nhất của Java PT.
+  - Tức là 1,3–1,4 lần Java PT và khoảng gấp đôi Node.js.
 - **Thao tác tuần tự:**
-  - insertOne: async-mongo 4,7k–4,8k, Node.js 4,0k, Java 3,7k–3,9k.
-  - findOne có index: async-mongo và Java PT ngang nhau (14,4k–14,9k và 14,5k). Java VT ở mức 13,1k, Node.js chậm hơn rõ ràng ở mức 9,9k.
-  - find 100 doc: async-mongo 5,3k–5,4k, hơn Java PT (4,8k) theo trung vị và hơn rõ ràng Java VT (4,0k) và Node.js (3,4k).
-  - Java dẫn ở find + duyệt 5000 doc (267–269 so với 188–200). Java VT dẫn rõ ràng; Java PT dẫn theo trung vị.
-  - insertMany: async-mongo 235–286, nhanh hơn rõ ràng Node.js (181) và hơn Java (150–186) theo trung vị.
+  - insertOne: async-mongo 4,1k–4,7k, Node.js 4,0k, Java 3,4k–3,6k.
+  - findOne có index: async-mongo 12,0k–15,1k và Java PT 14,3k ngang nhau. Java VT ở mức 12,9k, Node.js chậm hơn rõ ràng ở mức 9,7k.
+  - find 100 doc: async-mongo 4,9k–5,4k, hơn Java PT (4,8k) và Java VT (3,5k) theo trung vị, và hơn rõ ràng Node.js (3,2k).
+  - Java dẫn ở find + duyệt 5000 doc (238–264 so với 174–189). Java PT dẫn rõ ràng; Java VT dẫn theo trung vị.
+  - insertMany: async-mongo 225–260, nhanh hơn rõ ràng Node.js (170) và hơn Java (157–175) theo trung vị.
   - Node.js rõ ràng đứng cuối ở cả hai dòng find.
   - Các dòng phụ thuộc vào server (findOne không index, updateOne, aggregate) thì ai cũng ngang nhau.
+- **So với 1.1.0** (connection pool nằm trong driver, cùng benchmark): trung vị của các runtime thấp hơn 4–9% ở findOne đồng thời và 5–13% ở insertOne đồng thời, và với đa số runtime các khoảng min–max không chồng lên nhau. Một phần do pool Client: việc lấy Client là code PHP, và mỗi Client tự giám sát server. Một phần do máy: Java PT, vốn không thay đổi gì, cũng thấp hơn 10% ở findOne so với lượt đo 1.1.0. Thứ hạng vẫn như cũ.
 - **Virtual thread của Java:**
   - **Chế độ poller.** Mặc định JDK chạy các socket poller trên platform thread riêng, nên mỗi lần chờ socket phải chuyển qua lại giữa poller thread và carrier thread. Với một nhân, điều đó làm thông lượng đồng thời của virtual thread giảm một nửa. Với `-Djdk.pollerMode=2`, poller là virtual thread chạy trên chính các carrier. Đây là cấu hình được dùng ở đây; với hai nhân thì nó không tạo khác biệt.
   - **Message lớn.** Trong một JVM đã gửi hoặc nhận một message lớn, thông lượng đồng thời của virtual thread trên một nhân tụt từ khoảng 48k xuống khoảng 24k findOne/s và giữ nguyên mức đó. Message lớn ấy có thể là một lệnh `insertMany` 5.000 document hoặc một batch 1.000 document. Platform thread không bị ảnh hưởng.
@@ -62,7 +63,7 @@ Bảng ghi trung vị của **5 vòng**, đơn vị ops/s (càng cao càng tốt
 
 ### Hai nhân cho mỗi client
 
-Cùng benchmark đó nhưng mỗi client được **hai nhân** (`CLIENT_CPUS=4-5`). PHP và Node.js vẫn chạy một thread và chỉ dùng một nhân, còn Java chạy thread, JIT và GC trên cả hai, nên bảng này không so sánh trên cùng ngân sách CPU. Trung vị của 5 vòng:
+Cùng benchmark đó nhưng mỗi client được **hai nhân** (`CLIENT_CPUS=4-5`). PHP và Node.js vẫn chạy một thread và chỉ dùng một nhân, còn Java chạy thread, JIT và GC trên cả hai, nên bảng này không so sánh trên cùng ngân sách CPU. Trung vị của 5 vòng, đo với async-mongo 1.1.0 và connection pool của nó (`maxPoolSize=100`):
 
 | Workload | Swoole | OpenSwoole | Swow | AMPHP | ReactPHP | blocking | Node.js | Java VT | Java PT |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -89,7 +90,7 @@ Cùng benchmark đó nhưng mỗi client được **hai nhân** (`CLIENT_CPUS=4-
 | Máy | Apple M4 (10 nhân), RAM 16 GB; VM Linux của Docker Desktop (aarch64, 8 CPU, 7,7 GB) |
 | Cách ly | MongoDB gán cố định vào nhân 0–3, mọi client vào nhân 4 (nhân 4–5 với bảng hai nhân) bằng `--cpuset-cpus`; mỗi lúc chỉ chạy một driver. Các container khác trên VM vẫn chạy, phần lớn ở trạng thái rảnh |
 | MongoDB | 8.3.17 (`mongo:8`), replica set một node, cache WiredTiger 0,25 GB, giới hạn container 1 GB |
-| async-mongo | 1.1.0 trên PHP 8.5.13 (`php:8.5-cli`), OPcache + JIT tracing, `typeMap` mảng |
+| async-mongo | 2.0.0 (bảng một nhân; bảng hai nhân là 1.1.0) trên PHP 8.5.13 (`php:8.5-cli`), OPcache + JIT tracing, `typeMap` mảng |
 | Runtime | Swoole 6.2.7, OpenSwoole 26.11.1, Swow 2.2.0, AMPHP 3.1.3 (Revolt 1.1.0), ReactPHP (react/async 4.3.0, event-loop 1.6.0) |
 | Node.js | v24.24.0 + `mongodb` 7.10.0, `NODE_ENV=production`, `enableUtf8Validation: false` |
 | Java | OpenJDK 25.0.5.1 (Temurin) + `mongodb-driver-sync` 5.17.0, `-Xms768m -Xmx768m -XX:+UseParallelGC -XX:+AlwaysPreTouch`, thêm `-Djdk.pollerMode=2` cho virtual thread |
@@ -230,7 +231,7 @@ Lần đầu chạy, `run.sh` tự cài dependency cho Node, Java và AMPHP (`np
 |---|---|---|
 | `BENCH_URI` | `mongodb://127.0.0.1:27119/?replicaSet=rs0` | Server dùng để test |
 | `BENCH_N` | 5000 | Số thao tác cho mỗi workload tuần tự (×4 với phần đồng thời) |
-| `BENCH_CONC` | 100 | Mức đồng thời, cũng là `maxPoolSize` |
+| `BENCH_CONC` | 100 | Mức đồng thời, `maxPoolSize` (Node.js, Java) và kích thước pool Client (PHP) |
 | `BENCH_WARMUP` | 2000 | Số thao tác warm-up |
 | `ROUNDS` | 3 | Số vòng (báo cáo trung vị) |
 | `BENCH_SETTLE` | 5 | Số giây cho server nghỉ trước mỗi driver |

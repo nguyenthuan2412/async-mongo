@@ -53,11 +53,14 @@ run_one() {
                   -Xms768m -Xmx768m -XX:+UseParallelGC -XX:+AlwaysPreTouch -cp "bench-java-1.jar:lib/*" Bench ;;
   esac > "$OUT/$1.$2.json"
   # connections the server accepted during the run (minus the one of the mongosh reading the counter), monitoring
-  # included: every driver must reuse a pool of at most BENCH_CONC connections, not open one per operation
+  # included: every driver must reuse a pool, not open one per operation. Node.js and Java: a pool of BENCH_CONC
+  # connections and the monitoring ones. PHP: a pool of BENCH_CONC Clients (bench.php), each with its connection,
+  # its monitoring connection and, where it streams, its round trip time connection.
   c1=$(conns)
   verify "$1"
   echo "$(( c1 - c0 - 1 ))" > "$OUT/$1.$2.conns"
-  [ $(( c1 - c0 - 1 )) -le $(( ${BENCH_CONC:-100} + 10 )) ] || { echo "$1: $(( c1 - c0 - 1 )) connections opened, no pool?" >&2; exit 1; }
+  case $1 in node|java|javapt) max=$(( ${BENCH_CONC:-100} + 10 )) ;; *) max=$(( ${BENCH_CONC:-100} * 3 + 10 )) ;; esac
+  [ $(( c1 - c0 - 1 )) -le $max ] || { echo "$1: $(( c1 - c0 - 1 )) connections opened, no pool?" >&2; exit 1; }
 }
 conns() { docker exec $MONGO mongosh --quiet --eval "db.serverStatus().connections.totalCreated"; }
 # every run must leave exactly the documents its workload writes: sequential N + insertMany 20 x 1000 in bench.<c>,

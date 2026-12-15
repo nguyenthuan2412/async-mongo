@@ -71,6 +71,53 @@ switch ($runtime) {
             $wg->wait();
         };
 }
+/**
+ * async-mongo 2.x has no connection pool: a Client has one connection per server, like ext-mongodb. Applications that
+ * run operations at the same moment keep a pool of Clients, as here: $size Clients, an operation takes one, runs
+ * and gives it back. It plays the part of maxPoolSize in the Node.js and Java drivers. The benchmark runs exactly
+ * $size tasks at once, so a free Client is always there; a pool for an application would make a task wait otherwise.
+ */
+final class ClientPool
+{
+    /** @var list<ClientSlot> */
+    private array $free = [];
+
+    public function __construct(callable $factory, int $size)
+    {
+        for ($i = 0; $i < $size; $i++) $this->free[] = new ClientSlot($factory());
+    }
+
+    public function get(): ClientSlot
+    {
+        return array_pop($this->free) ?? throw new LogicException('the pool is empty');
+    }
+
+    public function put(ClientSlot $slot): void
+    {
+        $this->free[] = $slot;
+    }
+
+    /** runs $fn with a Client of the pool */
+    public function with(callable $fn): mixed
+    {
+        $slot = $this->get();
+        try { return $fn($slot); } finally { $this->put($slot); }
+    }
+}
+
+/** a pooled Client, with its collections kept (like the Collection objects a Node.js or Java program keeps) */
+final class ClientSlot
+{
+    private array $cols = [];
+
+    public function __construct(public readonly Client $client) {}
+
+    public function col(string $name): AsyncMongo\Collection
+    {
+        return $this->cols[$name] ??= $this->client->selectCollection('bench', $name);
+    }
+}
+
 $uri = getenv('BENCH_URI') ?: 'mongodb://127.0.0.1:27119/?replicaSet=rs0';
 $N = (int) (getenv('BENCH_N') ?: 5000);
 $CONC = (int) (getenv('BENCH_CONC') ?: 100);
@@ -80,7 +127,10 @@ $main(function () use ($uri, $N, $CONC, $spawn, &$results) {
     $doc = fn (int $i) => ['i' => $i, 'name' => 'user' . $i, 'email' => "user$i@example.com", 'age' => $i % 90, 'active' => $i % 2 === 0,
         'tags' => ['a', 'b', 'c'], 'address' => ['city' => 'Hanoi', 'zip' => '100000', 'geo' => [105.8, 21.0]], 'score' => $i * 1.5, 'created' => new UTCDateTime()];
     // fastest representation: plain PHP arrays (like plain JS objects / org.bson.Document)
-    $client = new Client($uri . "&maxPoolSize=$CONC", [], ['typeMap' => ['root' => 'array', 'document' => 'array', 'array' => 'array']]);
+    $pool = new ClientPool(fn () => new Client($uri, [], ['typeMap' => ['root' => 'array', 'document' => 'array', 'array' => 'array']]), $CONC);
+    // the sequential rows hold one Client of the pool
+    $seq = $pool->get();
+    $client = $seq->client;
     $col = $client->selectCollection('bench', 'php');
     $col->drop();
     $warm = $client->selectCollection('bench', 'warmup_php');
@@ -109,8 +159,9 @@ $main(function () use ($uri, $N, $CONC, $spawn, &$results) {
     };
     // warm-up, the same in every driver: sequential, then concurrent (which also fills the pool to $CONC connections)
     $warm->createIndex(['i' => 1]);
-    $concurrent('warm', fn ($i) => $warm->insertOne($doc($W + $i)));
-    $concurrent('warm', fn ($i) => $warm->findOne(['i' => $i]));
+    $pool->put($seq); // every Client of the pool takes part in the concurrent rows
+    $concurrent('warm', fn ($i) => $pool->with(fn ($c) => $c->col('warmup_php')->insertOne($doc($W + $i))));
+    $concurrent('warm', fn ($i) => $pool->with(fn ($c) => $c->col('warmup_php')->findOne(['i' => $i])));
     $results = [];
     $warm->drop();
 
@@ -120,8 +171,8 @@ $main(function () use ($uri, $N, $CONC, $spawn, &$results) {
     $conc->drop();
     $conc->insertMany(array_map($doc, range(0, $N - 1)));
     $conc->createIndex(['i' => 1]);
-    $concurrent("findOne concurrent x$CONC", fn ($i) => $conc->findOne(['i' => $i % $N]));
-    $concurrent("insertOne concurrent x$CONC", fn ($i) => $conc->insertOne($doc(200000 + $i)));
+    $concurrent("findOne concurrent x$CONC", fn ($i) => $pool->with(fn ($c) => $c->col('php_conc')->findOne(['i' => $i % $N])));
+    $concurrent("insertOne concurrent x$CONC", fn ($i) => $pool->with(fn ($c) => $c->col('php_conc')->insertOne($doc(200000 + $i))));
 
     $bench('insertOne (sequential)', $N, function (&$lat) use ($N, $col, $doc, $timed) { for ($i = 0; $i < $N; $i++) $timed($lat, fn () => $col->insertOne($doc($i))); });
     $bench('findOne by field (sequential)', $N, function (&$lat) use ($N, $col, $timed) { for ($i = 0; $i < $N; $i++) $timed($lat, fn () => $col->findOne(['i' => $i])); });
