@@ -24,7 +24,7 @@ namespace `MongoDB\` thành `AsyncMongo\` là chạy.
 15. [Read/write concern, read preference, timeout](#15-readwrite-concern-read-preference-timeout)
 16. [Xử lý lỗi](#16-xử-lý-lỗi)
 17. [Chạy nhiều thao tác cùng lúc](#17-chạy-nhiều-thao-tác-cùng-lúc)
-18. [Dùng connection pool trong thực tế](#18-dùng-connection-pool-trong-thực-tế)
+18. [Dùng connection trong thực tế](#18-dùng-connection-trong-thực-tế)
 19. [Ví dụ xác thực](#19-ví-dụ-xác-thực)
 20. [Giám sát và ghi log](#20-giám-sát-và-ghi-log)
 21. [API driver cấp thấp](#21-api-driver-cấp-thấp)
@@ -94,7 +94,6 @@ Hàm khởi tạo nhận ba tham số: `new Client(?string $uri, array $uriOptio
 $client = new Client('mongodb://localhost', [
     // URI option: giống các tham số viết trong connection string
     'appname'                  => 'billing-api',
-    'maxPoolSize'              => 50,
     'serverSelectionTimeoutMS' => 5000,
     'retryWrites'              => true,
     'compressors'              => 'zstd,zlib',
@@ -114,11 +113,6 @@ cũng được: connection và topology được giữ lại trong worker proces
 
 | URI option hay dùng | Mặc định | Ý nghĩa |
 |---|---|---|
-| `maxPoolSize` | 100 | Số connection tối đa tới mỗi server (= số thao tác đồng thời tối đa trên mỗi server) |
-| `minPoolSize` | 0 | Số connection mỗi server được giữ sẵn ở nền (runtime coroutine / fiber) |
-| `maxConnecting` | 2 | Số connection mỗi server được mở cùng lúc |
-| `maxIdleTimeMS` | 0 (không) | Đóng connection rảnh lâu hơn mức này |
-| `waitQueueTimeoutMS` | `serverSelectionTimeoutMS` | Thời gian chờ connection khi pool đầy |
 | `serverSelectionTimeoutMS` | 30000 | Thời gian chờ tìm được server phù hợp |
 | `connectTimeoutMS` | 10000 | Timeout khi mở kết nối TCP / TLS |
 | `socketTimeoutMS` | 0 (không giới hạn) | Timeout cho mỗi lần đọc/ghi |
@@ -604,59 +598,49 @@ Với AMPHP thì viết `Amp\Future\await(array_map(fn ($n) => Amp\async(fn () =
 còn với ReactPHP thì `React\Async\await(React\Promise\all(...))` trên các lời gọi `React\Async\async(...)()`.
 
 Lưu ý:
-- Mỗi thao tác đồng thời dùng một connection riêng, tối đa `maxPoolSize` cho mỗi server. Thao tác vượt quá sẽ chờ tới khi có connection rảnh (`waitQueueTimeoutMS`).
+- Mỗi client có một connection tới mỗi server: các thao tác của một client lần lượt dùng nó. Muốn các thao tác thật sự chạy chồng lên nhau thì cho mỗi thao tác một client riêng (xem [mục 18](#18-dùng-connection-trong-thực-tế)).
 - Khi cần chạy song song rất nhiều thao tác, hãy tự giới hạn số lượng, ví dụ dùng `Swoole\Coroutine\Channel` làm semaphore.
 - Cursor và session thuộc về coroutine hoặc fiber đang dùng nó. Đừng duyệt cùng một cursor từ hai nơi.
 - Với AMPHP hay ReactPHP cũng vậy: tạo client một lần rồi dùng chung giữa các fiber.
 
-## 18. Dùng connection pool trong thực tế
+## 18. Dùng connection trong thực tế
 
-### Bạn không bao giờ phải tự mượn hay trả connection
+### Một connection tới mỗi server, dùng chung
 
-Mỗi thao tác tự lấy một connection từ pool, gửi lệnh, đọc phản hồi rồi trả connection lại. Tất cả diễn ra bên trong
-driver, code của bạn chỉ thấy kết quả:
+Giống ext-mongodb, mỗi client có một connection tới mỗi server nó dùng (cộng thêm một connection giám sát cho mỗi
+server). Mỗi thao tác lấy connection đó, gửi lệnh, đọc trả lời rồi trả lại, tất cả nằm trong driver. Code của bạn chỉ
+thấy kết quả:
 
 ```text
   $users->findOne([...])
         │
-        ├─ 1. lấy một connection rảnh từ pool   (hoặc xếp hàng nếu tất cả đang bận)
-        ├─ 2. gửi lệnh, đọc phản hồi
-        └─ 3. trả connection về pool             ← luôn luôn, kể cả khi lệnh lỗi
+        ├─ 1. lấy connection của server     (hoặc xếp hàng chờ khi coroutine khác đang dùng)
+        ├─ 2. gửi lệnh, đọc trả lời
+        └─ 3. trả connection lại             ← luôn luôn, kể cả khi lệnh lỗi
         │
   kết quả (hoặc exception)
 ```
 
-Vì vậy không có hàm `release()` nào phải gọi, và cũng không có gì để rò rỉ. Connection chỉ bị giữ trong **đúng một
-round trip**, chứ không phải suốt thời gian object của bạn còn sống:
+Vì vậy không có `release()` nào phải gọi và không có gì bị rò rỉ. Connection chỉ bị giữ trong **một lượt khứ hồi**,
+không phải suốt thời gian object của bạn còn sống: không giữ giữa hai thao tác, giữa các batch của cursor, giữa các
+thao tác của transaction, trong lúc bạn xử lý exception, hay sau khi bạn dừng `foreach` giữa chừng (cursor được đóng
+trên server khi object bị huỷ). Với deployment **load balanced** (`loadBalanced=true`), cursor hay transaction gắn với
+connection nó bắt đầu trên đó; connection vẫn được trả lại giữa các lượt khứ hồi.
 
-| Khi bạn đang… | Số connection bị giữ |
-|---|---|
-| ở giữa hai thao tác | không có |
-| duyệt cursor (giữa các batch) | không có: mỗi batch (`getMore`) mượn một connection cho round trip của nó |
-| ở trong transaction hoặc session | không có, giữa các thao tác |
-| xử lý exception do thao tác ném ra | không có: connection đã được trả về (hoặc đóng, nếu nó hỏng) trước khi ném |
-| dừng `foreach` trên cursor giữa chừng | không có (cursor được đóng phía server khi object bị huỷ) |
+Các coroutine và fiber dùng chung một client sẽ lần lượt dùng connection: các thao tác của một client chạy lần lượt,
+theo thứ tự yêu cầu. Đừng chạy lệnh trên một client từ bên trong subscriber giám sát được gọi cho một lệnh của chính
+client đó: nó sẽ chờ chính nó, nên báo lỗi `LogicException`.
 
-Đã kiểm chứng: 20 coroutine ném exception giữa vòng `foreach` trên cursor, sau đó `inUse = 0`.
+### Công thức
 
-Ngoại lệ duy nhất là deployment **load balanced** (`loadBalanced=true`). Ở đó MongoDB bắt buộc một cursor hay một
-transaction phải ở yên trên một connection, nên connection đó bị giữ cho đến khi cursor đọc hết hoặc bị huỷ, hoặc
-transaction kết thúc. Hãy duyệt cursor tới cuối hoặc để nó ra khỏi scope, đừng giữ lại khi không cần.
-
-### Công thức cho từng môi trường
-
-**HTTP server Swoole / OpenSwoole.** Mỗi worker một client, tạo trong `workerStart`:
+**HTTP server Swoole / OpenSwoole, mỗi worker một client.** Ổn khi query nhanh:
 
 ```php
 $server = new Swoole\Http\Server('0.0.0.0', 9501);
 $server->set(['worker_num' => swoole_cpu_num(), 'hook_flags' => SWOOLE_HOOK_ALL]);
 
 $server->on('workerStart', function () {
-    $GLOBALS['mongo'] = new AsyncMongo\Client(getenv('MONGODB_URI'), [
-        'maxPoolSize'        => 50,
-        'minPoolSize'        => 5,
-        'waitQueueTimeoutMS' => 2000,
-    ]);
+    $GLOBALS['mongo'] = new AsyncMongo\Client(getenv('MONGODB_URI'));
 });
 
 $server->on('request', function ($req, $res) {
@@ -667,11 +651,31 @@ $server->on('request', function ($req, $res) {
 $server->start();
 ```
 
-**Framework có container (Hyperf, Laravel Octane, …).** Đăng ký client dạng **singleton** cho mỗi worker. Đừng nhét nó
-vào connection pool riêng của framework, vì bản thân client đã là pool. Nếu framework bắt buộc, hãy đặt `maxPoolSize=1`
-cho mỗi client trong pool đó, để kích thước pool của framework là giới hạn duy nhất.
+**Query cần chạy cùng lúc.** Dùng nhiều client, lấy từ một thư viện pool hoặc pool của riêng bạn. Với
+`Swoole\ConnectionPool`:
 
-**Process chạy lâu (queue worker, daemon cron).** Cùng nguyên tắc: tạo client một lần lúc khởi động, không tạo cho từng job.
+```php
+$server->on('workerStart', function () {
+    $GLOBALS['mongo'] = new Swoole\ConnectionPool(fn () => new AsyncMongo\Client(getenv('MONGODB_URI')), 16);
+});
+
+$server->on('request', function ($req, $res) {
+    $client = $GLOBALS['mongo']->get();          // chờ khi cả 16 client đều bận
+    try {
+        $doc = $client->app->users->findOne(['_id' => (int) $req->get['id']]);
+    } finally {
+        $GLOBALS['mongo']->put($client);
+    }
+    $res->end(json_encode($doc));
+});
+```
+
+Mỗi client trong pool tự mở connection và connection giám sát riêng tới mỗi server nó dùng, ở lần dùng đầu tiên.
+
+**Framework có container (Hyperf, Laravel Octane, …).** Đăng ký client làm singleton cho worker, hoặc đưa các client
+vào connection pool của framework khi query cần chạy chồng lên nhau.
+
+**Consumer chạy lâu (queue worker, cron daemon).** Tạo client một lần lúc khởi động, không tạo cho mỗi job.
 
 ```php
 $mongo = new AsyncMongo\Client(getenv('MONGODB_URI'));
@@ -680,66 +684,20 @@ while ($job = $queue->pop()) {
 }
 ```
 
-**AMPHP / ReactPHP.** Tạo client trước khi server bắt đầu chạy rồi truyền vào nơi cần dùng. Mọi fiber dùng chung pool.
+**AMPHP / ReactPHP.** Tạo client (hoặc pool client của bạn) trước khi server chạy rồi truyền vào nơi cần dùng.
 
-**PHP-FPM.** Cứ viết code như thể request nào cũng là request đầu tiên. Worker tự giữ connection giữa các request, xem
+**PHP-FPM.** Viết code như thể request nào cũng là request đầu tiên. Worker giữ connection giữa các request, xem
 [PHP-FPM và các web server khác](../README.vi.md#php-fpm-và-các-web-server-khác).
-
-### Chạy song song số lượng lớn
-
-Khởi chạy 10.000 coroutine, mỗi cái một query, không mở 10.000 connection: chỉ `maxPoolSize` cái chạy, số còn lại xếp
-hàng và được phục vụ lần lượt. Với `waitQueueTimeoutMS` mặc định (30 giây) thì ổn cho job chạy batch. Còn trong một
-request web, hãy tự giới hạn mức song song để một request không chiếm hết pool của mọi request khác:
-
-```php
-$limit = new Swoole\Coroutine\Channel(20);           // request này chạy tối đa 20 query cùng lúc
-$wg = new Swoole\Coroutine\WaitGroup();
-foreach ($ids as $id) {
-    $limit->push(true);
-    $wg->add();
-    go(function () use ($id, $users, $limit, $wg) {
-        try {
-            $users->updateOne(['_id' => $id], ['$inc' => ['visits' => 1]]);
-        } finally {
-            $limit->pop();
-            $wg->done();
-        }
-    });
-}
-$wg->wait();
-```
-
-### Theo dõi pool trực tiếp
-
-In thống kê pool vài giây một lần trong lúc chạy load test:
-
-```php
-Swoole\Timer::tick(5000, function () {
-    foreach ($GLOBALS['mongo']->getManager()->getServers() as $s) {
-        $p = $s->getPoolStats();
-        printf("[%d] %s:%d in use %d, idle %d, opening %d, waiting %d\n",
-            getmypid(), $s->getHost(), $s->getPort(), $p['inUse'], $p['available'], $p['pending'], $p['waitQueue']);
-    }
-});
-```
-
-`waiting` cứ lớn hơn 0 nghĩa là các thao tác đang phải xếp hàng chờ connection. Muốn có event (thời gian chờ, lỗi) thì
-dùng `ConnectionPoolSubscriber`, xem [Giám sát pool](../README.vi.md#giám-sát-pool).
 
 ### Triệu chứng và cách xử lý
 
 | Triệu chứng | Nguyên nhân thường gặp | Cách xử lý |
 |---|---|---|
-| `Timed out while checking out a connection from connection pool` | Mọi connection đều bận: số query song song vượt `maxPoolSize`, hoặc query chậm giữ connection lâu | Xem query chậm và index trước; sau đó mới tăng `maxPoolSize` hoặc giảm mức song song |
-| Server báo có hàng nghìn connection | Nhiều process × `maxPoolSize` lớn, hoặc tạo client mỗi request trong server chạy lâu | Mỗi worker một client; giảm `maxPoolSize` (tổng ≈ số process × `maxPoolSize` trên mỗi server) |
-| Những request đầu sau khi deploy bị chậm | Mỗi worker mới mở connection khi cần tới | `minPoolSize=5` (runtime coroutine và fiber) |
-| Thỉnh thoảng gặp `Connection … closed` sau một lúc không có tải | Firewall, NAT hoặc proxy cắt connection rảnh | Đặt `maxIdleTimeMS` thấp hơn idle timeout của thiết bị đó, ví dụ `60000` |
-| Có lỗi ngay sau failover rồi tự hết | Bình thường: pool của primary cũ bị làm trống và thao tác được retry | Giữ `retryReads` / `retryWrites` bật (mặc định) |
-| Số connection cứ tăng dần trong worker Swoole | Tạo `Client` mới cho mỗi request hoặc mỗi coroutine | Tạo một lần trong `workerStart` |
-
-- Tổng số connection tới MongoDB ≈ `worker_num × maxPoolSize` trên mỗi server, cộng thêm mỗi worker một connection giám
-  sát cho mỗi server. Hãy giữ con số này trong giới hạn connection của server.
-- Toàn bộ tuỳ chọn và giá trị mặc định: xem [Connection pool](../README.vi.md#connection-pool) trong README.
+| Các request đồng thời của một worker chậm hơn khi chạy một mình | Chúng lần lượt dùng connection của một client | Nhiều client lấy từ pool, xem ở trên |
+| Server báo có hàng nghìn connection | Quá nhiều client: số process × số client trong pool × 2 trên mỗi server, hoặc tạo client mỗi request trong server chạy lâu | Bớt client trong pool; tạo chúng một lần cho mỗi worker |
+| Lỗi ngay sau failover rồi tự hồi phục | Bình thường: connection tới primary cũ bị đóng và thao tác được retry | Giữ `retryReads` / `retryWrites` bật (mặc định) |
+| Số connection tăng mãi trong worker Swoole | Tạo `Client` mới cho mỗi request hoặc coroutine | Tạo một lần trong `workerStart`, hoặc mượn từ pool |
+| `LogicException: Cannot run a command … from inside a callback` | Subscriber chạy lệnh trên chính client nó giám sát | Dùng client khác trong subscriber, hoặc để việc đó chạy sau |
 
 ## 19. Ví dụ xác thực
 
@@ -834,7 +792,7 @@ $reply = $manager->executeCommand('admin', new Command(['serverStatus' => 1]))->
 | AMPHP / ReactPHP: các fiber khác bị đứng trong lúc query | Kiểm tra `php --ri async_mongo`; nếu cài cả AMPHP và ReactPHP và query chạy ngoài `Amp\async()` / `React\Async\async()` thì đặt `async_mongo.runtime` theo event loop bạn dùng. |
 | `ConnectionTimeoutException: No suitable server` | Sai host/port trong URI, firewall chặn, hoặc replica set khai báo hostname mà ứng dụng không phân giải được. Thử `directConnection=true` để kiểm tra. |
 | `AuthenticationException` | Sai user/mật khẩu hoặc `authSource`. Tài khoản thường được tạo trong `admin`. Mật khẩu có ký tự đặc biệt phải URL-encode. |
-| Server báo quá nhiều connection | Giảm `maxPoolSize` hoặc `worker_num`; chỉ tạo client trong `workerStart`. |
+| Server báo quá nhiều connection | Bớt số client hoặc `worker_num`; chỉ tạo client trong `workerStart`. |
 | Request bị treo ở `ChangeStream` | Duyệt change stream trong coroutine riêng; đặt `maxAwaitTimeMS`. |
 | `Class "AsyncMongo\Client" not found` | `async_mongo.enable_library` đang là `0`, hoặc extension chưa được nạp (kiểm tra bằng `php --ri async_mongo`). |
 | Không có class `ClientEncryption` | Extension được build không kèm libmongocrypt; build lại với `--with-async-mongo-mongocrypt`. |

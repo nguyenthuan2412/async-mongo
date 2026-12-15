@@ -1,5 +1,27 @@
 # Changelog
 
+## 2.0.0 (unreleased)
+
+### One connection per server, no connection pool
+
+Breaking. Like ext-mongodb, a client now has one connection to each server it uses (plus the monitoring connections).
+Applications that need operations to run at the same moment pool clients themselves, with any pool library.
+
+- The coroutines and fibers sharing a client take turns on its connection through a fair FIFO wait queue. An operation
+  holds it for one round trip; cursors and transactions hold nothing between round trips.
+- Load balanced mode: a cursor or a transaction pinned to the connection gives it back between round trips too (a pin
+  count replaces the checked out pinned connection), so the next command on the same client no longer waits for it.
+- A command run from inside a callback of a command on the same connection (a monitoring subscriber) fails at once with
+  a `LogicException` instead of waiting for itself.
+- `timeoutMS` limits the wait for the connection; otherwise an operation waits until the connection comes back, the
+  server fails or the client is closed.
+- `maxPoolSize`, `minPoolSize`, `maxConnecting`, `maxIdleTimeMS` and `waitQueueTimeoutMS` are accepted and ignored.
+- Removed: `Server::getPoolStats()`, `ConnectionPoolSubscriber` and the 11 connection pool event classes,
+  `Manager::__swmPool()` and the CMAP spec test runner (`testsuite/cmap.php`).
+- The unified test harness marks tests that observe CMAP events or count checked out connections as incomplete, as
+  ext-mongodb's does. `testsuite/runtimes.php` checks that a client keeps one connection per server under 50 tasks, that
+  the tasks of one client take turns, and that the queries of separate clients overlap.
+
 ## 1.1.0
 
 ### Connection pool (CMAP)

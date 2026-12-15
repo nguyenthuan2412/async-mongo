@@ -41,7 +41,7 @@ $uri = getenv('SWM_RS_URI') ?: 'mongodb://127.0.0.1:27119/?replicaSet=rs0';
 $sep = str_contains($uri, '?') ? '&' : '?';
 // the tasks of $rt->parallel() overlap (the blocking runtime runs them one after the other)
 $concurrent = $name !== 'blocking';
-// the driver's own background tasks run (minPoolSize is filled). Plain code under Swow runs in Swow's main
+// the driver's own background tasks run (server checks). Plain code under Swow runs in Swow's main
 // coroutine: the driver uses Swow there unless an event loop library is loaded (then it is that loop's code)
 $background = $concurrent
     || (extension_loaded('swow') && !class_exists('Revolt\\EventLoop', false) && !class_exists('React\\EventLoop\\Loop', false));
@@ -67,15 +67,23 @@ $rt->main(function () use ($rt, $uri, $sep, $concurrent, $background) {
         ok((bool) array_filter($platforms, fn ($p) => str_contains($p, $want)), 'platform ' . json_encode($platforms) . " lacks $want");
     });
 
-    t('background tasks run: minPoolSize is filled' . ($background ? '' : ' (not in blocking mode)'), function () use ($rt, $uri, $sep, $background) {
-        $c = new Client($uri . $sep . 'minPoolSize=2');
-        $m = $c->getManager();
-        $m->selectServer(new AsyncMongo\Driver\ReadPreference('primary'));
-        $server = $m->selectServer(new AsyncMongo\Driver\ReadPreference('primary'));
-        for ($i = 0; $i < 100 && $server->getPoolStats()['total'] < 2; $i++) $rt->sleep(0.02);
-        $total = $server->getPoolStats()['total'];
-        ok($background ? $total >= 2 : $total === 0, "pool total $total");
-        $m->close();
+    t('one connection per server, shared by every task (50 tasks)', function () use ($rt, $uri, $sep) {
+        $app = 'swm-one-' . bin2hex(random_bytes(4));
+        $c = (new Client($uri . $sep . "appName=$app&maxPoolSize=50"))->selectCollection('swm_rt', 'one');
+        $c->drop();
+        $r = $rt->parallel(array_map(fn ($i) => function () use ($c, $i) {
+            for ($j = 0; $j < 5; $j++) { $c->insertOne(['i' => $i, 'j' => $j]); $c->findOne(['i' => $i]); }
+            return 1;
+        }, range(1, 50)));
+        ok(array_sum($r) === 50);
+        ok($c->countDocuments() === 250);
+        // on the primary: this client's connections, monitoring included (maxPoolSize is ignored, like ext-mongodb)
+        $ops = (new Client($uri))->selectDatabase('admin')->aggregate([
+            ['$currentOp' => ['allUsers' => true, 'idleConnections' => true]],
+            ['$match' => ['appName' => $app]],
+        ])->toArray();
+        ok(count($ops) >= 1 && count($ops) <= 3, count($ops) . ' connections from this client');
+        $c->getManager()->close();
     });
 
     t('servers are checked again every heartbeatFrequencyMS', function () use ($rt, $uri, $sep) {
@@ -99,13 +107,17 @@ $rt->main(function () use ($rt, $uri, $sep, $concurrent, $background) {
         $c->getManager()->close();
     });
 
-    t('slow queries overlap and the scheduler keeps running' . ($concurrent ? '' : ' (sequential)'), function () use ($rt, $coll, $concurrent) {
+    t('slow queries of separate clients overlap and the scheduler keeps running' . ($concurrent ? '' : ' (sequential)'), function () use ($rt, $coll, $uri, $concurrent) {
         $coll->replaceOne(['_id' => 'slow'], ['_id' => 'slow'], ['upsert' => true]);
         $done = false;
         $ticks = 0;
         $fns = [];
+        // one connection per client and server: queries overlap when they use different clients
+        $colls = array_map(fn () => (new Client($uri))->selectCollection('swm_rt', 'c'), range(1, 8));
+        foreach ($colls as $cc) $cc->findOne(['_id' => 'slow']); // connected before the clock starts
         for ($i = 0; $i < 8; $i++) {
-            $fns[] = fn () => $coll->findOne(['_id' => 'slow', '$where' => 'sleep(400) || true']);
+            $cc = $colls[$i];
+            $fns[] = fn () => $cc->findOne(['_id' => 'slow', '$where' => 'sleep(400) || true']);
         }
         if ($concurrent) {
             $fns[] = function () use ($rt, &$done, &$ticks) { while (!$done) { $rt->sleep(0.02); $ticks++; } return null; };
@@ -124,8 +136,26 @@ $rt->main(function () use ($rt, $uri, $sep, $concurrent, $background) {
         printf("      %.2fs, timer ticks %d\n", $el, $ticks);
     });
 
-    t('many tasks share the pool (200 tasks x 10 ops, maxPoolSize=10)', function () use ($rt, $uri, $sep) {
-        $c = (new Client($uri . $sep . 'maxPoolSize=10'))->selectCollection('swm_rt', 'pool');
+    t('tasks of one client take turns on its connection, the scheduler keeps running', function () use ($rt, $coll, $concurrent) {
+        $coll->replaceOne(['_id' => 'slow'], ['_id' => 'slow'], ['upsert' => true]);
+        $done = false;
+        $ticks = 0;
+        $fns = [];
+        for ($i = 0; $i < 4; $i++) $fns[] = fn () => $coll->findOne(['_id' => 'slow', '$where' => 'sleep(200) || true']);
+        $t = microtime(true);
+        $results = $rt->parallel(array_merge(
+            [function () use ($rt, $fns, &$done) { try { return $rt->parallel($fns); } finally { $done = true; } }],
+            $concurrent ? [function () use ($rt, &$done, &$ticks) { while (!$done) { $rt->sleep(0.02); $ticks++; } return null; }] : []
+        ));
+        $el = microtime(true) - $t;
+        ok(count(array_filter($results[0], fn ($d) => $d && $d['_id'] === 'slow')) === 4, 'results');
+        ok_timing($el >= 0.75, sprintf('4 x 200 ms queries on one connection took %.2fs', $el));
+        if ($concurrent) ok_timing($ticks >= 10, "timer ticked only $ticks times while the queries waited");
+        printf("      %.2fs, timer ticks %d\n", $el, $ticks);
+    });
+
+    t('many tasks share the connection (200 tasks x 10 ops)', function () use ($rt, $uri) {
+        $c = (new Client($uri))->selectCollection('swm_rt', 'pool');
         $c->drop();
         $fns = [];
         for ($i = 0; $i < 200; $i++) {
@@ -174,10 +204,10 @@ $rt->main(function () use ($rt, $uri, $sep, $concurrent, $background) {
         ok($r === [500, 500, 500], json_encode($r));
     });
 
-    t('cursors freed by the cycle collector while other tasks wait for the pool', function () use ($rt, $uri, $sep, $coll) {
+    t('cursors freed by the cycle collector while other tasks wait for the connection', function () use ($rt, $uri, $coll) {
         // before PHP 8.4 a destructor run by gc_collect_cycles() cannot switch Fibers: the cursor's killCursors
-        // must not wait there for a pooled connection (it would hold the event loop, the pool would never refill)
-        $c = (new Client($uri . $sep . 'maxPoolSize=2&waitQueueTimeoutMS=5000'))->selectCollection('swm_rt', 'gc');
+        // must not wait there for the connection (it would hold the event loop, the connection would never come back)
+        $c = (new Client($uri))->selectCollection('swm_rt', 'gc');
         $c->drop();
         $c->insertMany(array_map(fn ($i) => ['i' => $i], range(1, 50)));
         $openCursors = fn () => (int) $c->getManager()->executeCommand('admin', new AsyncMongo\Driver\Command(['serverStatus' => 1]))->toArray()[0]->metrics->cursor->open->total;
@@ -197,7 +227,7 @@ $rt->main(function () use ($rt, $uri, $sep, $concurrent, $background) {
         }, range(1, 4)));
         $el = microtime(true) - $t;
         ok($r === array_fill(0, 4, true), json_encode($r));
-        ok($el < 4.0, sprintf('took %.2fs: tasks waited for the pool', $el));
+        ok($el < 4.0, sprintf('took %.2fs: tasks waited for the connection', $el));
         // every cursor was killed, at once or with a later command. A task's gc_collect_cycles() does nothing while
         // another task's collection is suspended in a destructor's killCursors: collect what is left
         gc_collect_cycles();

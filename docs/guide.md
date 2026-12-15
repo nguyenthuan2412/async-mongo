@@ -24,7 +24,7 @@ usually only needs its namespace changed from `MongoDB\` to `AsyncMongo\`.
 15. [Read and write concerns, read preference, timeouts](#15-read-and-write-concerns-read-preference-timeouts)
 16. [Error handling](#16-error-handling)
 17. [Running many operations at once](#17-running-many-operations-at-once)
-18. [Connection pools in practice](#18-connection-pools-in-practice)
+18. [Connections in practice](#18-connections-in-practice)
 19. [Authentication examples](#19-authentication-examples)
 20. [Monitoring and logging](#20-monitoring-and-logging)
 21. [The low level driver API](#21-the-low-level-driver-api)
@@ -95,7 +95,6 @@ The constructor takes three arguments: `new Client(?string $uri, array $uriOptio
 $client = new Client('mongodb://localhost', [
     // URI options, the same keys you can put in the connection string
     'appname'                  => 'billing-api',
-    'maxPoolSize'              => 50,
     'serverSelectionTimeoutMS' => 5000,
     'retryWrites'              => true,
     'compressors'              => 'zstd,zlib',
@@ -115,11 +114,6 @@ in every request: the connections and the topology are kept in the worker proces
 
 | Common URI option | Default | Meaning |
 |---|---|---|
-| `maxPoolSize` | 100 | Maximum connections per server (= maximum concurrent operations per server) |
-| `minPoolSize` | 0 | Connections per server kept open in the background (coroutine / fiber runtimes) |
-| `maxConnecting` | 2 | Connections per server opened at the same time |
-| `maxIdleTimeMS` | 0 (none) | Close connections idle for longer than this |
-| `waitQueueTimeoutMS` | `serverSelectionTimeoutMS` | How long to wait for a connection when the pool is full |
 | `serverSelectionTimeoutMS` | 30000 | How long to wait for a suitable server |
 | `connectTimeoutMS` | 10000 | TCP / TLS connect timeout |
 | `socketTimeoutMS` | 0 (none) | Per read/write timeout |
@@ -606,59 +600,49 @@ The same with AMPHP is `Amp\Future\await(array_map(fn ($n) => Amp\async(fn () =>
 and with ReactPHP `React\Async\await(React\Promise\all(...))` over `React\Async\async(...)()` calls.
 
 Tips:
-- Each concurrent operation uses its own connection, up to `maxPoolSize` per server. Extra operations wait for a free connection (`waitQueueTimeoutMS`).
+- A client has one connection per server: the operations of one client take turns on it. For operations that really overlap, give each its own client (see [section 18](#18-connections-in-practice)).
 - Bound the concurrency yourself for huge fan-outs, for example with a `Swoole\Coroutine\Channel` used as a semaphore.
 - A cursor or a session belongs to the coroutine or fiber using it. Do not iterate the same cursor from two of them.
 - Under AMPHP, create the client once and share it between fibers; the same for ReactPHP.
 
-## 18. Connection pools in practice
+## 18. Connections in practice
 
-### You never borrow or return a connection yourself
+### One connection per server, shared
 
-Every operation takes a connection from the pool, sends its command, reads the reply and puts the connection back,
-all inside the driver. Your code only sees the result:
+Like ext-mongodb, a client has one connection to each server it uses (plus one monitoring connection per server).
+Every operation takes it, sends its command, reads the reply and gives it back, all inside the driver. Your code only
+sees the result:
 
 ```text
   $users->findOne([...])
         │
-        ├─ 1. take a free connection from the pool   (or wait in line if all are busy)
+        ├─ 1. take the server's connection     (or wait in line while another coroutine uses it)
         ├─ 2. send the command, read the reply
-        └─ 3. put the connection back                 ← always, even when the command fails
+        └─ 3. give the connection back          ← always, even when the command fails
         │
   result (or exception)
 ```
 
-So there is no `release()` to call and nothing to leak. A connection is held only for **one round trip**, not for as
-long as your objects live:
+So there is no `release()` to call and nothing to leak. The connection is held only for **one round trip**, not for
+as long as your objects live: not between two operations, not between the batches of a cursor, not between the
+operations of a transaction, not while you handle an exception, and not after you stop a `foreach` halfway (the cursor
+is closed on the server when the object is destroyed). In a **load-balanced** deployment (`loadBalanced=true`) a cursor
+or a transaction is tied to the connection it started on; it is still given back between round trips.
 
-| While you are… | Connections held |
-|---|---|
-| between two operations | none |
-| iterating a cursor (between batches) | none: each batch (`getMore`) borrows one for its round trip |
-| inside a transaction or a session | none between operations |
-| handling an exception thrown by an operation | none: the connection was returned (or closed, if it broke) before the throw |
-| stopping a `foreach` over a cursor halfway | none (the cursor is closed on the server when the object is destroyed) |
-
-We checked it: 20 coroutines that throw in the middle of a `foreach` over a cursor leave `inUse = 0` behind.
-
-The only exception is a **load-balanced** deployment (`loadBalanced=true`), where MongoDB requires a cursor or a
-transaction to stay on one connection. There, that connection is pinned until the cursor is exhausted or destroyed,
-or the transaction ends. Iterate cursors to the end or let them go out of scope, and do not keep them around for no reason.
+Coroutines and fibers sharing a client take turns: the operations of one client run one after the other, in the order
+they asked. Do not run a command on a client from inside a monitoring subscriber called for a command of the same
+client: it would wait for itself, so it fails with a `LogicException`.
 
 ### Recipes
 
-**Swoole / OpenSwoole HTTP server.** One client per worker, created in `workerStart`:
+**Swoole / OpenSwoole HTTP server, one client per worker.** Fine when queries are fast:
 
 ```php
 $server = new Swoole\Http\Server('0.0.0.0', 9501);
 $server->set(['worker_num' => swoole_cpu_num(), 'hook_flags' => SWOOLE_HOOK_ALL]);
 
 $server->on('workerStart', function () {
-    $GLOBALS['mongo'] = new AsyncMongo\Client(getenv('MONGODB_URI'), [
-        'maxPoolSize'        => 50,
-        'minPoolSize'        => 5,
-        'waitQueueTimeoutMS' => 2000,
-    ]);
+    $GLOBALS['mongo'] = new AsyncMongo\Client(getenv('MONGODB_URI'));
 });
 
 $server->on('request', function ($req, $res) {
@@ -669,11 +653,31 @@ $server->on('request', function ($req, $res) {
 $server->start();
 ```
 
-**Frameworks with a container (Hyperf, Laravel Octane, …).** Register the client as a **singleton** for the worker.
-Do not put it in the framework's own connection pool: the client already is one. If the framework insists, give each
-pooled client `maxPoolSize=1`, so that the framework's pool size is the only limit.
+**Queries that must run at the same moment.** Use several clients, each from a pool library or your own. With
+`Swoole\ConnectionPool`:
 
-**A long-running consumer (queue worker, cron daemon).** Same rule: create the client once at startup, not per job.
+```php
+$server->on('workerStart', function () {
+    $GLOBALS['mongo'] = new Swoole\ConnectionPool(fn () => new AsyncMongo\Client(getenv('MONGODB_URI')), 16);
+});
+
+$server->on('request', function ($req, $res) {
+    $client = $GLOBALS['mongo']->get();          // waits while all 16 are busy
+    try {
+        $doc = $client->app->users->findOne(['_id' => (int) $req->get['id']]);
+    } finally {
+        $GLOBALS['mongo']->put($client);
+    }
+    $res->end(json_encode($doc));
+});
+```
+
+Each pooled client opens its own connection and monitoring connection to each server it uses, on first use.
+
+**Frameworks with a container (Hyperf, Laravel Octane, …).** Register the client as a singleton for the worker, or
+put clients in the framework's connection pool when queries must overlap.
+
+**A long-running consumer (queue worker, cron daemon).** Create the client once at startup, not per job.
 
 ```php
 $mongo = new AsyncMongo\Client(getenv('MONGODB_URI'));
@@ -682,66 +686,20 @@ while ($job = $queue->pop()) {
 }
 ```
 
-**AMPHP / ReactPHP.** Create the client before the server starts and inject it. Every fiber shares the pool.
+**AMPHP / ReactPHP.** Create the client (or your pool of clients) before the server starts and inject it.
 
 **PHP-FPM.** Write the code as if every request were the first one. The worker keeps the connections between requests,
 see [PHP-FPM and other web servers](../README.md#php-fpm-and-other-web-servers).
-
-### Large fan-outs
-
-Starting 10,000 coroutines that each run a query does not open 10,000 connections: `maxPoolSize` of them run, and the
-rest wait in line and are served in order. With the default `waitQueueTimeoutMS` (30 s) that is fine for a batch job.
-In a web request, limit the fan-out yourself so that one request cannot fill the pool for every other request:
-
-```php
-$limit = new Swoole\Coroutine\Channel(20);           // at most 20 queries of this request at a time
-$wg = new Swoole\Coroutine\WaitGroup();
-foreach ($ids as $id) {
-    $limit->push(true);
-    $wg->add();
-    go(function () use ($id, $users, $limit, $wg) {
-        try {
-            $users->updateOne(['_id' => $id], ['$inc' => ['visits' => 1]]);
-        } finally {
-            $limit->pop();
-            $wg->done();
-        }
-    });
-}
-$wg->wait();
-```
-
-### Watching the pool live
-
-Print the pool statistics every few seconds while you load-test:
-
-```php
-Swoole\Timer::tick(5000, function () {
-    foreach ($GLOBALS['mongo']->getManager()->getServers() as $s) {
-        $p = $s->getPoolStats();
-        printf("[%d] %s:%d in use %d, idle %d, opening %d, waiting %d\n",
-            getmypid(), $s->getHost(), $s->getPort(), $p['inUse'], $p['available'], $p['pending'], $p['waitQueue']);
-    }
-});
-```
-
-`waiting` that stays above zero means operations queue for connections. For events (checkout times, failures) use a
-`ConnectionPoolSubscriber`, see [Monitoring the pool](../README.md#monitoring-the-pool).
 
 ### Symptoms and fixes
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| `Timed out while checking out a connection from connection pool` | Every connection stayed busy: more concurrent queries than `maxPoolSize`, or slow queries holding them | Look at slow queries and indexes first; then raise `maxPoolSize` or limit the concurrency |
-| The server reports thousands of connections | Many processes × a large `maxPoolSize`, or a client created per request in a long-running server | One client per worker; lower `maxPoolSize` (total ≈ processes × `maxPoolSize` per server) |
-| The first requests after a deploy are slow | Each new worker opens its connections on demand | `minPoolSize=5` (coroutine and fiber runtimes) |
-| Occasional `Connection … closed` after a quiet period | A firewall, NAT or proxy cut idle connections | `maxIdleTimeMS` below that device's idle timeout, for example `60000` |
-| Errors right after a failover, then recovery | Normal: the pool of the old primary was emptied and the operation retried | Keep `retryReads` / `retryWrites` on (the default) |
-| Connections keep growing in a Swoole worker | A new `Client` per request or per coroutine | Create it once in `workerStart` |
-
-- Total connections to MongoDB ≈ `worker_num × maxPoolSize` per server, plus one monitoring connection per worker and server.
-  Keep that within the server's connection limit.
-- Every option and its default: [Connection pool](../README.md#connection-pool) in the README.
+| Concurrent requests of a worker are slower than one alone | They take turns on one client's connection | Several clients from a pool, see above |
+| The server reports thousands of connections | Many clients: processes × pooled clients × 2 per server, or a client created per request in a long-running server | Fewer pooled clients; create them once per worker |
+| Errors right after a failover, then recovery | Normal: the old primary's connection was closed and the operation retried | Keep `retryReads` / `retryWrites` on (the default) |
+| Connections keep growing in a Swoole worker | A new `Client` per request or per coroutine | Create it once in `workerStart`, or borrow from a pool |
+| `LogicException: Cannot run a command … from inside a callback` | A subscriber runs a command on the client it monitors | Use another client in the subscriber, or defer the work |
 
 ## 19. Authentication examples
 
@@ -836,7 +794,7 @@ $reply = $manager->executeCommand('admin', new Command(['serverStatus' => 1]))->
 | AMPHP / ReactPHP: other fibers stall during queries | Check `php --ri async_mongo`; if AMPHP and ReactPHP are both installed and the query runs outside `Amp\async()` / `React\Async\async()`, set `async_mongo.runtime` to the loop you use. |
 | `ConnectionTimeoutException: No suitable server` | The URI host or port is wrong, a firewall blocks it, or the replica set advertises host names your app cannot resolve. Try `directConnection=true` to check. |
 | `AuthenticationException` | Wrong user/password or `authSource`. Users are often defined in `admin`. Passwords with special characters must be URL-encoded. |
-| Too many connections on the server | Lower `maxPoolSize` or `worker_num`; create clients only in `workerStart`. |
+| Too many connections on the server | Fewer clients or `worker_num`; create clients only in `workerStart`. |
 | A request hangs on `ChangeStream` | Iterate change streams in their own coroutine; set `maxAwaitTimeMS`. |
 | `Class "AsyncMongo\Client" not found` | `async_mongo.enable_library` is `0`, or the extension is not loaded (`php --ri async_mongo`). |
 | `ClientEncryption` class missing | The extension was built without libmongocrypt; rebuild with `--with-async-mongo-mongocrypt`. |

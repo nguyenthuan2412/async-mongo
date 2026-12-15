@@ -16,11 +16,6 @@ for t in $suites; do
   echo "== testsuite/$t.php"
   php-sanitize "testsuite/$t.php"
 done
-# CMAP spec tests (failPoint tests need enableTestCommands: mongo-rs8)
-if [ "$rt" = swoole ]; then
-  echo "== testsuite/cmap.php"
-  SWM_CMAP_URI="mongodb://mongo-rs8:27017/?directConnection=true" php-sanitize testsuite/cmap.php
-fi
 # the same scenarios under every runtime available in this image
 for r in $rt amp react blocking; do
   [ "$r" = none ] && continue

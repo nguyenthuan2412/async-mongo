@@ -50,8 +50,8 @@ Swoole\Coroutine\run(function () use ($host, $certs, $base) {
         foreach ($c->find([], ['batchSize' => 3]) as $d) { ok(strlen($d['b']) === strlen($blob)); $n++; }
         ok($n === 3);
     });
-    t('100 concurrent coroutines share a TLS pool', function () use ($base) {
-        $c = (new Client($base . '&maxPoolSize=20'))->selectCollection('swm_tls', 'conc');
+    t('100 concurrent coroutines share a TLS connection', function () use ($base) {
+        $c = (new Client($base))->selectCollection('swm_tls', 'conc');
         $c->drop();
         $wg = new Swoole\Coroutine\WaitGroup();
         $errors = [];

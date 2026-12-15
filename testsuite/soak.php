@@ -1,8 +1,8 @@
 <?php
 /**
  * Soak test: concurrent tasks run a mix of operations for a while under one runtime, and the process must stay
- * healthy: no memory growth after the warm-up, no leaked sockets, the pool within maxPoolSize, no cursors left open
- * on the server, no unexpected error.
+ * healthy: no memory growth after the warm-up, no leaked sockets, no cursors left open on the server, no unexpected
+ * error. The tasks share the client's one connection per server.
  *   php -d extension=modules/async_mongo.so testsuite/soak.php <runtime> [seconds]
  *   runtime: swoole | openswoole | swow | amp | react | blocking  (amp, react: SWM_VENDOR = composer autoload.php)
  * Env: SWM_RS_URI (replica set, default mongodb://127.0.0.1:27119/?replicaSet=rs0), SWM_SOAK_TASKS (default 32)
@@ -17,7 +17,6 @@ use AsyncMongo\Client;
 use AsyncMongo\Driver\Exception\BulkWriteException;
 use AsyncMongo\Driver\Exception\ConnectionTimeoutException;
 use AsyncMongo\Driver\Exception\ExecutionTimeoutException;
-use AsyncMongo\Driver\ReadPreference;
 
 $name = $argv[1] ?? 'blocking';
 $seconds = (float) ($argv[2] ?? 30);
@@ -25,7 +24,6 @@ require __DIR__ . '/rt.php'; // $rt: the runtime named $name
 
 $uri = getenv('SWM_RS_URI') ?: 'mongodb://127.0.0.1:27119/?replicaSet=rs0';
 $tasks = $name === 'blocking' ? 1 : (int) (getenv('SWM_SOAK_TASKS') ?: 32);
-$maxPool = 8;
 
 /** open file descriptors of this process */
 function fds(): int
@@ -36,9 +34,9 @@ function fds(): int
     return -1;
 }
 
-$rt->main(function () use ($rt, $uri, $seconds, $tasks, $maxPool, $name) {
+$rt->main(function () use ($rt, $uri, $seconds, $tasks, $name) {
     $sep = str_contains($uri, '?') ? '&' : '?';
-    $client = new Client($uri . $sep . "maxPoolSize=$maxPool&appName=swm-soak");
+    $client = new Client($uri . $sep . "appName=swm-soak");
     $admin = new Client($uri);
     $coll = $client->selectCollection('swm_soak', 'items');
     $coll->drop();
@@ -46,7 +44,6 @@ $rt->main(function () use ($rt, $uri, $seconds, $tasks, $maxPool, $name) {
     // the queries select by task: the collection stays small and fast, so a long run measures the driver, not the
     // server scanning an ever larger collection
     $coll->createIndex(['w' => 1, 'n' => 1]);
-    $server = $client->getManager()->selectServer(new ReadPreference('primary'));
     $openCursors = function () use ($admin): int {
         $s = $admin->selectDatabase('admin')->command(['serverStatus' => 1])->toArray()[0];
         return (int) $s->metrics->cursor->open->total;
@@ -58,8 +55,8 @@ $rt->main(function () use ($rt, $uri, $seconds, $tasks, $maxPool, $name) {
     $timeouts = 0;
     // the samples live in arrays allocated up front: a growing PHP array would itself show as memory growth
     $cap = (int) ($seconds / 0.5) + 64;
-    $sT = new SplFixedArray($cap); $sMem = new SplFixedArray($cap); $sFds = new SplFixedArray($cap); $sPool = new SplFixedArray($cap);
-    for ($i = 0; $i < $cap; $i++) { $sT[$i] = 0.0; $sMem[$i] = 0; $sFds[$i] = 0; $sPool[$i] = 0; }
+    $sT = new SplFixedArray($cap); $sMem = new SplFixedArray($cap); $sFds = new SplFixedArray($cap);
+    for ($i = 0; $i < $cap; $i++) { $sT[$i] = 0.0; $sMem[$i] = 0; $sFds[$i] = 0; }
     $ns = 0;
     $start = microtime(true);
     $end = $start + $seconds;
@@ -67,15 +64,13 @@ $rt->main(function () use ($rt, $uri, $seconds, $tasks, $maxPool, $name) {
 
     // every half second, whichever task gets there (the blocking runtime has only one)
     $lastSample = 0.0;
-    $sample = function () use ($server, $maxPool, $sT, $sMem, $sFds, $sPool, $cap, &$ns, &$unexpected, &$lastSample) {
+    $sample = function () use ($sT, $sMem, $sFds, $cap, &$ns, &$lastSample) {
         $now = microtime(true);
         if ($now - $lastSample < 0.5) return;
         $lastSample = $now;
         gc_collect_cycles();
-        $pool = $server->getPoolStats();
-        if ($pool['total'] > $maxPool) $unexpected[] = "pool total {$pool['total']} > maxPoolSize $maxPool";
         if ($ns < $cap) {
-            $sT[$ns] = $now; $sMem[$ns] = memory_get_usage(); $sFds[$ns] = fds(); $sPool[$ns] = $pool['total'];
+            $sT[$ns] = $now; $sMem[$ns] = memory_get_usage(); $sFds[$ns] = fds();
             $ns++;
         }
     };
@@ -124,7 +119,7 @@ $rt->main(function () use ($rt, $uri, $seconds, $tasks, $maxPool, $name) {
                         try {
                             $coll->findOne(['$where' => 'sleep(50) || true'], ['timeoutMS' => 20]);
                             $unexpected[] = 'the $where query did not time out';
-                        } catch (ExecutionTimeoutException | ConnectionTimeoutException $e) { $timeouts++; } // the deadline can pass while waiting for a pooled connection
+                        } catch (ExecutionTimeoutException | ConnectionTimeoutException $e) { $timeouts++; } // the deadline can pass while waiting for the connection
                         break;
                     default:
                         $coll->countDocuments(['w' => $id]);
@@ -150,17 +145,16 @@ $rt->main(function () use ($rt, $uri, $seconds, $tasks, $maxPool, $name) {
     $cursorsAfter = $openCursors();
     $memEnd = memory_get_usage();
     $fdEnd = fds();
-    $poolEnd = $server->getPoolStats()['total'];
     $samples = [];
-    for ($i = 0; $i < $ns; $i++) $samples[] = [$sT[$i], $sMem[$i], $sFds[$i], $sPool[$i]];
+    for ($i = 0; $i < $ns; $i++) $samples[] = [$sT[$i], $sMem[$i], $sFds[$i]];
     $warmSamples = array_values(array_filter($samples, fn ($s) => $s[0] >= $warm));
-    $first = $warmSamples[0] ?? $samples[0] ?? [0, memory_get_usage(), fds(), 0];
+    $first = $warmSamples[0] ?? $samples[0] ?? [0, memory_get_usage(), fds()];
     $memGrowth = $memEnd - $first[1];
     $fdGrowth = $fdEnd - $first[2];
     $elapsed = microtime(true) - $start;
-    printf("%s: %d tasks, %.0f s, %d operations (%.0f/s), %d expected errors, %d timeouts, memory %+.1f KB after warm-up (peak %.1f MB), fds %+d, pool max %d, server cursors %+d\n",
+    printf("%s: %d tasks, %.0f s, %d operations (%.0f/s), %d expected errors, %d timeouts, memory %+.1f KB after warm-up (peak %.1f MB), fds %+d, server cursors %+d\n",
         $name, count($fns), $elapsed, $ops, $ops / $elapsed, $errors, $timeouts, $memGrowth / 1024,
-        memory_get_peak_usage() / 1048576, $fdGrowth, max(array_column($samples, 3) ?: [0]), $cursorsAfter - $cursorsBefore);
+        memory_get_peak_usage() / 1048576, $fdGrowth, $cursorsAfter - $cursorsBefore);
 
     $fail = $unexpected;
     if ($ops === 0) $fail[] = 'no operation completed';
@@ -176,16 +170,13 @@ $rt->main(function () use ($rt, $uri, $seconds, $tasks, $maxPool, $name) {
         printf("  memory trend over the run: %+.1f KB\n", $trend / 1024);
         if ($trend > 1048576) $fail[] = sprintf('memory keeps growing: %+.1f MB between the start and the end of the run', $trend / 1048576);
     }
-    // descriptors other than the pool's connections (monitors, the runtime's own): at the end, with nothing in flight,
-    // against the warm-up level. A single sample can catch a connection the pool still counts while its socket is
-    // being closed (an operation over its timeoutMS) or opened, so the warm-up level is the highest of three samples.
-    // The pool itself may grow after the warm-up (up to maxPoolSize): its new connections are not a leak.
-    $other = fn (array $smp) => $smp[2] - $smp[3];
-    $base = $warmSamples ? max(array_map($other, array_slice($warmSamples, 0, 3))) : $other($first);
-    $leaked = ($fdEnd - $poolEnd) - $base;
-    if (getenv('SWM_SOAK_DEBUG')) printf("  pool at warm-up %d, at the end %d, fds at warm-up %d, at the end %d, other descriptors %d -> %d\n",
-        $first[3], $poolEnd, $first[2], $fdEnd, $base, $fdEnd - $poolEnd);
-    if ($leaked > 2) $fail[] = "$leaked more open descriptors (besides the pool's connections) than after the warm-up";
+    // descriptors at the end, with nothing in flight, against the warm-up level. A single sample can catch the
+    // connection while it is closed and opened again (an operation over its timeoutMS closes it), so the warm-up
+    // level is the highest of three samples.
+    $base = $warmSamples ? max(array_column(array_slice($warmSamples, 0, 3), 2)) : $first[2];
+    $leaked = $fdEnd - $base;
+    if (getenv('SWM_SOAK_DEBUG')) printf("  fds at warm-up %d, at the end %d\n", $base, $fdEnd);
+    if ($leaked > 2) $fail[] = "$leaked more open descriptors than after the warm-up";
     if ($cursorsAfter > $cursorsBefore) $fail[] = ($cursorsAfter - $cursorsBefore) . ' cursors left open on the server';
     $coll->drop();
     $client->getManager()->close();

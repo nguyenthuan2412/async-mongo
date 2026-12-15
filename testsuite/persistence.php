@@ -135,7 +135,7 @@ check('an exception propagating while a client or session is freed reaches its c
     // and the script then stopped silently with exit code 0.
     $code = <<<'PHP'
 use AsyncMongo\Driver\Monitoring as M;
-class Sub implements M\CommandSubscriber, M\SDAMSubscriber, M\ConnectionPoolSubscriber {
+class Sub implements M\CommandSubscriber, M\SDAMSubscriber {
     public function __call($n, $a) {}
     public function commandStarted(M\CommandStartedEvent $e): void {} public function commandSucceeded(M\CommandSucceededEvent $e): void {}
     public function commandFailed(M\CommandFailedEvent $e): void {}
@@ -143,10 +143,6 @@ class Sub implements M\CommandSubscriber, M\SDAMSubscriber, M\ConnectionPoolSubs
     public function serverOpening($e): void {} public function serverHeartbeatFailed($e): void {} public function serverHeartbeatStarted($e): void {}
     public function serverHeartbeatSucceeded($e): void {} public function topologyChanged($e): void {} public function topologyClosed($e): void {}
     public function topologyOpening($e): void {}
-    public function connectionPoolCreated($e): void {} public function connectionPoolReady($e): void {} public function connectionPoolCleared($e): void {}
-    public function connectionPoolClosed($e): void {} public function connectionCreated($e): void {} public function connectionReady($e): void {}
-    public function connectionClosed($e): void {} public function connectionCheckOutStarted($e): void {} public function connectionCheckOutFailed($e): void {}
-    public function connectionCheckedOut($e): void {} public function connectionCheckedIn($e): void {}
 }
 M\addSubscriber(new Sub);
 $uri = getenv('SWM_RS_URI');

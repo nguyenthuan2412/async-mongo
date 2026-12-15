@@ -8,7 +8,7 @@
 # Needs git, composer, a replica set (MongoDB 4.4+) and the extension built in modules/ (or loaded in php.ini).
 # Extra PHP flags go in PHP_ARGS, e.g. PHP_ARGS='-d async_mongo.runtime=blocking'.
 #
-# The library is pinned (MPL_REF) and testsuite/unified/harness.patch extends its runner: CMAP and SDAM events,
+# The library is pinned (MPL_REF) and testsuite/unified/harness.patch extends its runner: SDAM events,
 # waitForEvent / assertEventCount / threads / topology operations, and the spec directories it does not run
 # (server-discovery-and-monitoring, client-backpressure).
 # SWM_UNIFIED_RUNTIME=swoole|openswoole|swow|amp|react runs every test inside that runtime (blocking otherwise);

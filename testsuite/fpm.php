@@ -283,7 +283,7 @@ foreach ($phases as $phase => $ini) {
     check('2 x 300 requests, 8 at a time, workers recycled every 40: connections stay bounded, memory flat', function () use ($conns0, $burst) {
         $mem = [];
         $first = $burst(38, $mem) - $conns0;
-        /* per worker: the Manager's pool connection and monitoring connection, the same for the library's Client
+        /* per worker: the Manager's connection and monitoring connection, the same for the library's Client
          * (other driver options: another client) */
         if ($first > 3 * 4 + 2) throw new RuntimeException("server connections grew by $first");
         $second = $burst(38, $mem) - $conns0;

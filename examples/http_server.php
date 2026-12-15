@@ -1,8 +1,10 @@
 <?php
 /**
- * Swoole HTTP server using async-mongo. One MongoClient per worker (create it in
+ * Swoole HTTP server using async-mongo. One Client per worker (create it in
  * workerStart, never before the fork). Each request runs in its own coroutine;
- * MongoDB I/O yields so a worker serves many requests concurrently.
+ * MongoDB I/O yields so a worker serves many requests concurrently. The requests
+ * of a worker take turns on the client's connection; for queries that must run at
+ * the same moment, borrow clients from a pool (see README, "Connections").
  *
  *   php -d extension=async_mongo.so examples/http_server.php
  *   curl 'http://127.0.0.1:9501/users?name=ann'
@@ -22,7 +24,7 @@ $server->set([
 $client = null;
 
 $server->on('workerStart', function () use (&$client, $uri) {
-    $client = new Client($uri, ['maxPoolSize' => 64]);
+    $client = new Client($uri);
 });
 
 $server->on('request', function ($req, $res) use (&$client) {

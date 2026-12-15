@@ -6,7 +6,6 @@ use MongoDB\Driver\Monitoring\CommandFailedEvent;
 use MongoDB\Driver\Monitoring\CommandStartedEvent;
 use MongoDB\Driver\Monitoring\CommandSubscriber;
 use MongoDB\Driver\Monitoring\CommandSucceededEvent;
-use MongoDB\Driver\Monitoring\ConnectionPoolSubscriber;
 use MongoDB\Driver\Monitoring\SDAMSubscriber;
 use MongoDB\Tests\UnifiedSpecTests\Constraint\Matches;
 use PHPUnit\Framework\Assert;
@@ -20,12 +19,13 @@ use function PHPUnit\Framework\assertSame;
 use function PHPUnit\Framework\assertThat;
 
 /**
- * async-mongo addition: CMAP and SDAM events for the unified test runner (eventType "cmap" / "sdam", waitForEvent,
- * assertEventCount). Attached to one client's Manager, so it only sees that client's events.
+ * async-mongo addition: SDAM events for the unified test runner (eventType "sdam", waitForEvent, assertEventCount).
+ * There is no connection pool, so no CMAP events: tests observing them are marked incomplete (CMAP lists their names).
+ * Attached to one client's Manager, so it only sees that client's events.
  * Command events are recorded too, for waitForEvent / assertEventCount on command events; the stock EventObserver
  * keeps asserting expectEvents of type "command".
  */
-final class SwmEventObserver implements CommandSubscriber, ConnectionPoolSubscriber, SDAMSubscriber
+final class SwmEventObserver implements CommandSubscriber, SDAMSubscriber
 {
     public const CMAP = [
         'poolCreatedEvent' => 'ConnectionPoolCreatedEvent',
@@ -110,17 +110,6 @@ final class SwmEventObserver implements CommandSubscriber, ConnectionPoolSubscri
     public function commandStarted(CommandStartedEvent $event): void { $this->record($event); }
     public function commandSucceeded(CommandSucceededEvent $event): void { $this->record($event); }
     public function commandFailed(CommandFailedEvent $event): void { $this->record($event); }
-    public function connectionPoolCreated($event): void { $this->record($event); }
-    public function connectionPoolReady($event): void { $this->record($event); }
-    public function connectionPoolCleared($event): void { $this->record($event); }
-    public function connectionPoolClosed($event): void { $this->record($event); }
-    public function connectionCreated($event): void { $this->record($event); }
-    public function connectionReady($event): void { $this->record($event); }
-    public function connectionClosed($event): void { $this->record($event); }
-    public function connectionCheckOutStarted($event): void { $this->record($event); }
-    public function connectionCheckOutFailed($event): void { $this->record($event); }
-    public function connectionCheckedOut($event): void { $this->record($event); }
-    public function connectionCheckedIn($event): void { $this->record($event); }
     public function serverChanged($event): void { $this->record($event); }
     public function serverClosed($event): void { $this->record($event); }
     public function serverOpening($event): void { $this->record($event); }

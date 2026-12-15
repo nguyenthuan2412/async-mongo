@@ -56,7 +56,7 @@ index fad0cc9..04f1113 100644
      }
  
 diff --git a/tests/UnifiedSpecTests/Context.php b/tests/UnifiedSpecTests/Context.php
-index cf9bda3..6459c14 100644
+index cf9bda3..caf6066 100644
 --- a/tests/UnifiedSpecTests/Context.php
 +++ b/tests/UnifiedSpecTests/Context.php
 @@ -5,13 +5,17 @@ namespace MongoDB\Tests\UnifiedSpecTests;
@@ -159,15 +159,21 @@ index cf9bda3..6459c14 100644
          ]);
  
          $useMultipleMongoses = $o->useMultipleMongoses ?? null;
-@@ -280,6 +316,7 @@ final class Context
+@@ -279,7 +315,13 @@ final class Context
+             assertIsArray($ignoreCommandMonitoringEvents);
              assertIsBool($observeSensitiveCommands);
  
++            /* async-mongo: like ext-mongodb, one connection per server and no connection pool events */
++            if (SwmEventObserver::observesCmap($observeEvents)) {
++                Assert::markTestIncomplete('async-mongo has no connection pool: no CMAP events');
++            }
++
              $this->eventObserversByClient[$id] = new EventObserver($observeEvents, $ignoreCommandMonitoringEvents, $observeSensitiveCommands, $id, $this);
 +            $this->swmObserversByClient[$id] = new SwmEventObserver($observeEvents, array_flip($ignoreCommandMonitoringEvents), $this);
          }
  
          if (isset($storeEventsAsEntities)) {
-@@ -302,19 +339,33 @@ final class Context
+@@ -302,19 +344,33 @@ final class Context
              );
          }
  
@@ -203,7 +209,7 @@ index cf9bda3..6459c14 100644
          }
      }
  
-@@ -343,49 +394,8 @@ final class Context
+@@ -343,49 +399,8 @@ final class Context
  
          if (isset($clientEncryptionOpts['kmsProviders'])) {
              assertIsObject($clientEncryptionOpts['kmsProviders']);
@@ -255,7 +261,7 @@ index cf9bda3..6459c14 100644
          }
  
          $this->entityMap->set($id, new ClientEncryption($clientEncryptionOpts), $clientId);
-@@ -463,6 +473,10 @@ final class Context
+@@ -463,6 +478,10 @@ final class Context
          if (isset($o->sessionOptions)) {
              assertIsObject($o->sessionOptions);
              $options = self::prepareSessionOptions((array) $o->sessionOptions);
@@ -266,7 +272,7 @@ index cf9bda3..6459c14 100644
          }
  
          $session = $client->startSession($options);
-@@ -492,6 +506,107 @@ final class Context
+@@ -492,6 +511,107 @@ final class Context
          $this->entityMap->set($id, $database->getGridFSBucket($options), $databaseId);
      }
  
@@ -374,7 +380,7 @@ index cf9bda3..6459c14 100644
      private static function getEnv(string $name): string
      {
          $value = getenv($name);
-@@ -505,13 +620,12 @@ final class Context
+@@ -505,13 +625,12 @@ final class Context
  
      private static function prepareCollectionOrDatabaseOptions(array $options): array
      {
@@ -392,7 +398,7 @@ index cf9bda3..6459c14 100644
      }
  
      private static function prepareBucketOptions(array $options): array
-@@ -531,7 +645,7 @@ final class Context
+@@ -531,7 +650,7 @@ final class Context
  
      private static function prepareSessionOptions(array $options): array
      {
@@ -571,7 +577,7 @@ index 2680e89..7c95615 100644
          if ($failPoint->mode !== 'off') {
              $this->failPointsAndServers[] = [$failPoint->configureFailPoint, $server];
 diff --git a/tests/UnifiedSpecTests/Operation.php b/tests/UnifiedSpecTests/Operation.php
-index 8f9c645..7f183e6 100644
+index 8f9c645..87b04c4 100644
 --- a/tests/UnifiedSpecTests/Operation.php
 +++ b/tests/UnifiedSpecTests/Operation.php
 @@ -86,17 +86,8 @@ final class Operation
@@ -769,7 +775,7 @@ index 8f9c645..7f183e6 100644
              case 'deleteByName':
                  assertArrayHasKey('filename', $args);
                  assertIsString($args['filename']);
-@@ -873,10 +925,75 @@ final class Operation
+@@ -873,10 +925,69 @@ final class Operation
              case 'assertNumberConnectionsCheckedOut':
                  assertArrayHasKey('connections', $args);
                  assertIsInt($args['connections']);
@@ -778,13 +784,7 @@ index 8f9c645..7f183e6 100644
 -                 * error. */
 -                Assert::fail('Tests using assertNumberConnectionsCheckedOut should be skipped');
 +                assertArrayHasKey('client', $args);
-+                $inUse = 0;
-+                foreach ($args['client']->getManager()->getServers() as $server) {
-+                    $inUse += $server->getPoolStats()['inUse'];
-+                }
-+
-+                assertSame($args['connections'], $inUse, 'connections checked out');
-+                break;
++                Assert::markTestIncomplete('async-mongo has no connection pool: no count of checked out connections');
 +            case 'waitForEvent':
 +            case 'assertEventCount':
 +                assertArrayHasKey('client', $this->arguments);
@@ -849,7 +849,7 @@ index 8f9c645..7f183e6 100644
                  break;
              case 'assertSessionDirty':
                  assertArrayHasKey('session', $args);
-@@ -952,6 +1069,25 @@ final class Operation
+@@ -952,6 +1063,25 @@ final class Operation
          );
      }
  
@@ -875,7 +875,7 @@ index 8f9c645..7f183e6 100644
      private function iterateUntilDocumentOrError(ChangeStream|Cursor $cursorOrChangeStream): array|object|null
      {
          /* Note: the first iteration should use rewind, otherwise we may
-@@ -961,7 +1097,9 @@ final class Operation
+@@ -961,7 +1091,9 @@ final class Operation
           * multiple errors from the same ChangeStream we will need a
           * different approach (e.g. examining internal hasAdvanced
           * property on the ChangeStream). */

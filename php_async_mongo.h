@@ -350,8 +350,6 @@ PHP_FUNCTION(swm_monitoring_add_subscriber);
 PHP_FUNCTION(swm_monitoring_remove_subscriber);
 void swm_client_remove_subscriber(swm_client *c, zval *sub);
 void swm_client_task(zend_long id, zend_string *address, zend_long kind);
-int swm_client_pool_stats(swm_client *c, zend_string *address, zval *out);
-void swm_client_pool_test(swm_client *c, zend_string *op, zval *arg, zval *ret, swm_error *err);
 void swm_client_sdam_test(swm_client *c, zend_string *op, zval *arg, zval *ret, swm_error *err);
 void swm_conn_unpin(swm_client *c, void *conn, zend_bool close);
 zend_bool swm_client_load_balanced(swm_client *c);
@@ -394,11 +392,6 @@ void swm_new_topology_description(zval *out, const char *type, zval *servers);
  *       6 topologyChanged 7 topologyOpening 8 topologyClosed */
 void swm_new_sdam_event(zval *out, int kind, zend_string *host, zend_long port, zval *topology_id, zval *new_desc, zval *prev_desc,
                         int64_t duration_us, zval *reply, swm_error *err);
-extern zend_class_entry *swm_ce_ConnectionPoolSubscriber;
-/* CMAP events. kind: 0 poolCreated 1 poolReady 2 poolCleared 3 poolClosed 4 connectionCreated 5 connectionReady
- *       6 connectionClosed 7 connectionCheckOutStarted 8 connectionCheckOutFailed 9 connectionCheckedOut 10 connectionCheckedIn */
-void swm_new_cmap_event(zval *out, int kind, zend_string *host, zend_long port, zend_long conn_id, int64_t duration_us,
-                        const char *reason, zval *options, zval *service_id, zend_bool interrupt);
 void swm_driver_minit(void);
 
 /* ----------------------------------------------------------------- helpers */

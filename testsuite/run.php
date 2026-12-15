@@ -340,8 +340,11 @@ run(function () use ($RS, $AUTH) {
         $wg->wait();
         eq(100, $c->countDocuments());
     });
-    check('non-blocking: 20 x 200ms server sleeps run in parallel', function () use ($db) {
+    check('non-blocking: 20 x 200ms server sleeps of 20 clients run in parallel', function () use ($db, $RS) {
         $c = $db->selectCollection('conc');
+        // a client has one connection per server: queries overlap when they use separate clients
+        $cs = [];
+        for ($i = 0; $i < 20; $i++) { $cs[$i] = (new Client($RS))->selectCollection('swm_test', 'conc'); $cs[$i]->findOne(); }
         // one query alone first: what the server takes for it (MongoDB 9.0 starts its JavaScript engine more slowly,
         // a 200 ms sleep takes about 600 ms there)
         $t = microtime(true);
@@ -351,7 +354,8 @@ run(function () use ($RS, $AUTH) {
         $wg = new Swoole\Coroutine\WaitGroup();
         for ($i = 0; $i < 20; $i++) {
             $wg->add();
-            go(function () use ($c, $wg) { $c->findOne(['$where' => 'sleep(200) || true']); $wg->done(); });
+            $ci = $cs[$i];
+            go(function () use ($ci, $wg) { $ci->findOne(['$where' => 'sleep(200) || true']); $wg->done(); });
         }
         $wg->wait();
         $elapsed = microtime(true) - $t;
