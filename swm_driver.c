@@ -633,6 +633,13 @@ void swm_new_sdam_event(zval *out, int kind, zend_string *host, zend_long port, 
     prop_set(o, 8, &f);
 }
 
+void swm_sdam_event_awaited(zval *ev)
+{
+    zval t;
+    ZVAL_TRUE(&t);
+    prop_set(Z_OBJ_P(ev), 8, &t);
+}
+
 /* ============================================================== Manager */
 static zend_object *manager_create(zend_class_entry *ce)
 {

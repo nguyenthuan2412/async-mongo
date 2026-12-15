@@ -327,7 +327,7 @@ Nếu cài cả AMPHP lẫn ReactPHP mà bạn dùng ReactPHP, hãy đặt `ini_
 - Read preference có tags, `maxStalenessSeconds` và cửa sổ độ trễ.
 - Retryable read/write, tự thử lại có giãn cách khi server quá tải (Client Backpressure: `maxAdaptiveRetries`, `enableOverloadRetargeting`), causal consistency, snapshot session, `timeoutMS` (CSOT), Stable API, ghi không chờ phản hồi bằng `moreToCome`.
 - Nén zlib, zstd, snappy; TLS; SOCKS5 proxy.
-- Theo dõi topology bằng coroutine chạy nền, nên request không bao giờ phải chờ heartbeat. Việc dò topology tuân theo đặc tả SDAM (nhận ra primary cũ qua `setVersion` / `electionId`, `topologyVersion`, kiểm tra wire version).
+- Theo dõi topology bằng coroutine chạy nền, nên request không bao giờ phải chờ heartbeat, bằng giao thức streaming (`hello` awaitable) khi runtime cho phép. Việc dò topology tuân theo đặc tả SDAM (nhận ra primary cũ qua `setVersion` / `electionId`, `topologyVersion`, kiểm tra wire version).
 - [Một connection tới mỗi server](#connection), như ext-mongodb, mọi coroutine hay fiber dùng chung qua hàng đợi công bằng.
 - [Giữ connection qua các request](#php-fpm-và-các-web-server-khác) với php-fpm, Apache và `php -S`.
 
@@ -369,11 +369,32 @@ $server->on('request', function ($request, $response) {
 });
 ```
 
-Mỗi client còn tự giám sát topology bằng một connection giám sát riêng tới mỗi server, nên server thấy khoảng
-`số client × 2` connection trên mỗi thành viên có nhận truy vấn.
+Mỗi client còn tự giám sát topology bằng các connection giám sát riêng (xem bên dưới), nên mỗi thành viên có nhận truy
+vấn thấy khoảng `số client × 3` connection dưới Swoole, OpenSwoole, Swow và AMPHP, và `số client × 2` dưới ReactPHP và ở
+chế độ blocking.
 
 `maxPoolSize`, `minPoolSize`, `maxConnecting`, `maxIdleTimeMS` và `waitQueueTimeoutMS` vẫn được chấp nhận nhưng bị bỏ
 qua, như ext-mongodb. `timeoutMS`, nếu bạn dùng, giới hạn toàn bộ thao tác, kể cả thời gian chờ connection.
+
+### Giám sát server
+
+Dưới Swoole, OpenSwoole, Swow và AMPHP, client theo dõi server bằng **giao thức streaming** của MongoDB 4.4 trở lên, như
+các driver chính thức khác: mỗi server có một task giám sát gửi `hello` loại awaitable, và server trả lời ngay khi trạng
+thái của nó thay đổi (step down, bầu primary mới) hoặc sau `heartbeatFrequencyMS`. Vì vậy primary mới được biết gần
+như tức thì, không phải chờ đến lần kiểm tra kế tiếp. Mỗi server có thêm một task đo thời gian khứ hồi trên connection
+riêng. Dưới ReactPHP, ở chế độ blocking và ở chế độ load balanced, server được kiểm tra bằng `hello` khi đến hạn
+(`heartbeatFrequencyMS`) hoặc sau khi có lỗi (polling).
+
+URI option `serverMonitoringMode` dùng để chọn: `auto` (mặc định, như trên), `stream` (stream cả dưới ReactPHP) hoặc
+`poll` (không bao giờ stream: không có task giám sát và bớt một connection mỗi server).
+
+Các task giám sát chạy nền và không bao giờ giữ chương trình sống. Chúng dừng khi:
+
+- client bị đóng hoặc giải phóng, hoặc server rời khỏi topology;
+- không còn gì khác để chạy: hết khối `Coroutine\run()`, hết event loop của AMPHP / Revolt, hết script;
+- worker của Swoole hay OpenSwoole server đang dừng (không phải chờ `max_wait_time`).
+
+Heartbeat của chúng được báo cho SDAM subscriber như heartbeat polling, với `isAwaited()` là true.
 
 ### Timeout
 
@@ -605,7 +626,7 @@ Bộ [unified spec test](https://github.com/mongodb/specifications) chính thứ
 
 Harness được mở rộng bằng [`testsuite/unified/harness.patch`](testsuite/unified/harness.patch) với event SDAM, `waitForEvent`, `assertEventCount`, thread và các thao tác trên topology. Nhờ đó chạy thêm được hai thư mục test server-discovery-and-monitoring và client-backpressure, cùng các test về retry handshake và backpressure mà harness gốc bỏ qua. Giống ext-mongodb, async-mongo không có connection pool: các test quan sát event CMAP hay đếm connection đang được dùng được đánh dấu incomplete.
 
-CI chạy 2.780 test **mỗi runtime một lượt** (blocking, Swoole, OpenSwoole, Swow, AMPHP và ReactPHP) trên replica set 3 node, sharded cluster có hai mongos và sharded cluster sau load balancer, thêm một lượt trên replica set MongoDB 4.4, 5.0, 6.0, 7.0 và 9.0. Trong đó có thư mục client-side operations timeout (`timeoutMS`) và, với crypt_shared, các test mã hoá phía client. Mỗi test chạy bên trong scheduler của runtime đó, và thread của harness là coroutine hoặc fiber của chính runtime đó. Tất cả đều pass. Test bị skip cần topology hoặc phiên bản server khác, hoặc dịch vụ CI không có (ví dụ KMS trên cloud). Test incomplete do chính harness đánh dấu (tính năng của ext-mongodb mà async-mongo không làm lại, như log message có cấu trúc), hoặc cần giao thức giám sát server dạng streaming (xem phần Hạn chế).
+CI chạy 2.780 test **mỗi runtime một lượt** (blocking, Swoole, OpenSwoole, Swow, AMPHP và ReactPHP) trên replica set 3 node, sharded cluster có hai mongos và sharded cluster sau load balancer, thêm một lượt trên replica set MongoDB 4.4, 5.0, 6.0, 7.0 và 9.0. Trong đó có thư mục client-side operations timeout (`timeoutMS`) và, với crypt_shared, các test mã hoá phía client. Mỗi test chạy bên trong scheduler của runtime đó, và thread của harness là coroutine hoặc fiber của chính runtime đó. Tất cả đều pass. Test bị skip cần topology hoặc phiên bản server khác, hoặc dịch vụ CI không có (ví dụ KMS trên cloud). Test incomplete do chính harness đánh dấu (tính năng của ext-mongodb mà async-mongo không làm lại, như log message có cấu trúc), hoặc, ở chế độ blocking và dưới ReactPHP, cần giao thức giám sát server dạng streaming.
 
 Các test mã hoá phía client cũng chạy với các KMS server giả của drivers-evergreen-tools ([`docker/kms`](docker/kms): KMIP, endpoint TLS có chứng chỉ hết hạn, sai host name hoặc bắt buộc chứng chỉ client, fail point của KMS), gồm cả bộ unified và các prose test của mongo-php-library (`SWM_UNIFIED_TEST=tests/SpecTests/ClientSideEncryptionSpecTest.php`), kể cả những test mà thư viện đánh dấu incomplete cho ext-mongodb (range với Decimal128, KMS provider có tên, compact). Chỉ các test cần credentials AWS, Azure hoặc GCP thật là bị skip.
 
@@ -628,7 +649,7 @@ Mỗi lần push, GitHub Actions chạy toàn bộ các bộ test trên Linux x8
 ## Hạn chế
 
 - Chưa hỗ trợ `tlsCRLFile`.
-- Server được giám sát bằng polling: kiểm tra bằng `hello` khi đến hạn (`heartbeatFrequencyMS`) hoặc sau khi có lỗi, không dùng giao thức streaming. Vì vậy primary mới sau một lần step down có kế hoạch sẽ được phát hiện bởi thao tác đầu tiên gặp primary cũ hoặc bởi lần kiểm tra kế tiếp, chứ server không tự báo.
+- Ở chế độ blocking, server được giám sát bằng polling (không có gì để chạy task giám sát nền), dưới ReactPHP cũng vậy trừ khi đặt `serverMonitoringMode=stream`. Khi đó primary mới sau một lần step down có kế hoạch sẽ được phát hiện bởi thao tác đầu tiên gặp primary cũ hoặc bởi lần kiểm tra kế tiếp, chứ server không tự báo.
 - Không hỗ trợ PHP bản ZTS (thread-safe).
 - libkrb5 tự mở socket riêng, không runtime nào hook được. Vì vậy bước xin ticket Kerberos (chỉ khi mở connection mới) sẽ chặn worker một chút.
 - Với AMPHP và ReactPHP, tên host được phân giải bằng resolver của hệ thống (`getaddrinfo`), nên chặn một chút khi mở connection mới, giống các hàm stream của PHP.

@@ -118,7 +118,8 @@ in every request: the connections and the topology are kept in the worker proces
 | `connectTimeoutMS` | 10000 | TCP / TLS connect timeout |
 | `socketTimeoutMS` | 0 (none) | Per read/write timeout |
 | `timeoutMS` | none | Total time limit for each operation (CSOT) |
-| `heartbeatFrequencyMS` | 10000 | Topology refresh interval |
+| `heartbeatFrequencyMS` | 10000 | Topology refresh interval (a streaming monitor hears of changes at once) |
+| `serverMonitoringMode` | auto | `auto` streams under Swoole, OpenSwoole, Swow and AMPHP, polls under ReactPHP and blocking; `stream` or `poll` force one ([details](../README.md#server-monitoring)) |
 | `readPreference` | primary | `primaryPreferred`, `secondary`, `secondaryPreferred`, `nearest` |
 | `w`, `journal`, `wtimeoutMS` | server default | Write concern |
 | `readConcernLevel` | server default | `local`, `majority`, `snapshot`… |

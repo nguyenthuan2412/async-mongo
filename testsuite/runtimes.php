@@ -46,8 +46,35 @@ $concurrent = $name !== 'blocking';
 $background = $concurrent
     || (extension_loaded('swow') && !class_exists('Revolt\\EventLoop', false) && !class_exists('React\\EventLoop\\Loop', false));
 
+// server monitoring streams (awaitable hellos in background tasks); ReactPHP polls unless serverMonitoringMode=stream
+$streams = $background && $name !== 'react' && $name !== 'blocking';
+
+/** a child process under the same runtime; returns [exit code, output, seconds] */
+function child(string $name, string $code): array
+{
+    $file = tempnam(sys_get_temp_dir(), 'swm-rt') . '.php';
+    file_put_contents($file, "<?php\ndeclare(strict_types=1);\n\$name = '$name';\nrequire " . var_export(__DIR__ . '/rt.php', true) . ";\n" . $code);
+    $t = microtime(true);
+    $p = proc_open([PHP_BINARY, $file], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+    $out = '';
+    stream_set_blocking($pipes[1], false);
+    stream_set_blocking($pipes[2], false);
+    while (true) {
+        $out .= stream_get_contents($pipes[1]) . stream_get_contents($pipes[2]);
+        $st = proc_get_status($p);
+        if (!$st['running']) break;
+        if (microtime(true) - $t > 30) { proc_terminate($p, 9); $out .= ' [killed after 30 s]'; break; }
+        usleep(20000);
+    }
+    $out .= stream_get_contents($pipes[1]) . stream_get_contents($pipes[2]);
+    $code = $st['running'] ? -1 : $st['exitcode'];
+    proc_close($p);
+    unlink($file);
+    return [$code, trim($out), microtime(true) - $t];
+}
+
 echo "runtime: $name\n";
-$rt->main(function () use ($rt, $uri, $sep, $concurrent, $background) {
+$rt->main(function () use ($rt, $uri, $sep, $concurrent, $background, $streams, $name) {
     $client = new Client($uri);
     $coll = $client->selectCollection('swm_rt', 'c');
 
@@ -84,6 +111,88 @@ $rt->main(function () use ($rt, $uri, $sep, $concurrent, $background) {
         ])->toArray();
         ok(count($ops) >= 1 && count($ops) <= 3, count($ops) . ' connections from this client');
         $c->getManager()->close();
+    });
+
+    t('server monitoring ' . ($streams ? 'streams: awaitable hellos' : 'polls'), function () use ($rt, $uri, $sep, $streams) {
+        $sub = new class implements AsyncMongo\Driver\Monitoring\SDAMSubscriber {
+            public int $awaited = 0;
+            public int $polled = 0;
+            public function serverHeartbeatStarted($e): void { $e->isAwaited() ? $this->awaited++ : $this->polled++; }
+            public function serverChanged($e): void {} public function serverClosed($e): void {} public function serverOpening($e): void {}
+            public function serverHeartbeatFailed($e): void {} public function serverHeartbeatSucceeded($e): void {}
+            public function topologyChanged($e): void {} public function topologyClosed($e): void {} public function topologyOpening($e): void {}
+        };
+        $c = new Client($uri . $sep . 'heartbeatFrequencyMS=500');
+        $c->getManager()->addSubscriber($sub);
+        $c->selectCollection('swm_rt', 'c')->findOne();
+        // the awaitable hellos come back after heartbeatFrequencyMS (500 ms) when nothing changes
+        for ($i = 0; $i < 15; $i++) { $rt->sleep(0.1); $c->getManager()->selectServer(new AsyncMongo\Driver\ReadPreference('primary')); }
+        ok($streams ? $sub->awaited >= 2 : $sub->awaited === 0, "awaited heartbeats {$sub->awaited}, polled {$sub->polled}");
+        $c->getManager()->close();
+    });
+
+    t('a program ends while its servers are monitored', function () use ($uri, $sep, $name, $streams) {
+        // under ReactPHP only with serverMonitoringMode=stream (auto polls there)
+        $opts = $sep . 'heartbeatFrequencyMS=500' . ($name === 'react' ? '&serverMonitoringMode=stream' : '');
+        $count = <<<'PHP'
+            $sub = new class implements AsyncMongo\Driver\Monitoring\SDAMSubscriber {
+                public int $awaited = 0;
+                public function serverHeartbeatStarted($e): void { if ($e->isAwaited()) $this->awaited++; }
+                public function serverChanged($e): void {} public function serverClosed($e): void {} public function serverOpening($e): void {}
+                public function serverHeartbeatFailed($e): void {} public function serverHeartbeatSucceeded($e): void {}
+                public function topologyChanged($e): void {} public function topologyClosed($e): void {} public function topologyOpening($e): void {}
+            };
+            PHP;
+        $uriCode = var_export($uri . $opts, true);
+        $variants = [
+            // the client goes away with the main function
+            'local' => $count . "\n\$rt->main(function () use (\$rt, \$sub) { \$c = new AsyncMongo\\Client($uriCode); \$c->getManager()->addSubscriber(\$sub);"
+                . " \$c->selectCollection('swm_rt', 'c')->findOne(); \$rt->sleep(1.2); });\necho \"done {\$sub->awaited}\\n\";",
+            // the client outlives the main function, until the end of the script
+            'global' => $count . "\n\$client = new AsyncMongo\\Client($uriCode);\n\$client->getManager()->addSubscriber(\$sub);\n"
+                . "\$rt->main(function () use (\$rt, \$client) { \$client->selectCollection('swm_rt', 'c')->findOne(); \$rt->sleep(1.2); });\necho \"done {\$sub->awaited}\\n\";",
+        ];
+        foreach ($variants as $v => $code) {
+            [$exit, $out, $secs] = child($name, $code);
+            ok($exit === 0 && preg_match('/done (\d+)/', $out, $m), "$v: exit $exit, output: $out");
+            ok(!$streams && $name !== 'react' || (int) $m[1] >= 1, "$v: no awaited heartbeat, monitoring did not stream ($out)");
+            ok_timing($secs < 5.0, sprintf('%s: the program took %.1fs to end', $v, $secs));
+            printf("      %s: %.2fs, %d awaited heartbeats\n", $v, $secs, $m[1]);
+        }
+    });
+
+    if ($name === 'swoole' || $name === 'openswoole') t('an idle server worker keeps streaming, and stops', function () use ($uri, $sep, $name) {
+        // between requests only the monitors run in the worker, yet the server's sockets keep its loop alive: the
+        // monitors go on, and stop as soon as the worker is told to exit (not after max_wait_time)
+        $port = random_int(20000, 40000);
+        $code = '$ns = ' . var_export($name === 'openswoole' ? 'OpenSwoole' : 'Swoole', true) . ";\n" . '$uri = ' . var_export($uri . $sep . 'heartbeatFrequencyMS=500', true) . ";\n" . <<<PHP
+            \$srv = new ("\$ns\\\\Http\\\\Server")('127.0.0.1', $port);
+            \$srv->set(['worker_num' => 1, 'log_level' => 5, 'max_wait_time' => 3, 'hook_flags' => \$ns === 'OpenSwoole' ? OpenSwoole\\Runtime::HOOK_ALL : SWOOLE_HOOK_ALL]);
+            \$srv->on('workerStart', function (\$srv) use (\$uri, \$ns) {
+                \$sub = new class implements AsyncMongo\\Driver\\Monitoring\\SDAMSubscriber {
+                    public int \$awaited = 0;
+                    public function serverHeartbeatStarted(\$e): void { if (\$e->isAwaited()) \$this->awaited++; }
+                    public function serverChanged(\$e): void {} public function serverClosed(\$e): void {} public function serverOpening(\$e): void {}
+                    public function serverHeartbeatFailed(\$e): void {} public function serverHeartbeatSucceeded(\$e): void {}
+                    public function topologyChanged(\$e): void {} public function topologyClosed(\$e): void {} public function topologyOpening(\$e): void {}
+                };
+                \$GLOBALS['mongo'] = new AsyncMongo\\Client(\$uri);
+                \$GLOBALS['mongo']->getManager()->addSubscriber(\$sub);
+                \$GLOBALS['sub'] = \$sub;
+                ("\$ns\\\\Coroutine")::create(fn () => \$GLOBALS['mongo']->selectCollection('swm_rt', 'c')->findOne());
+                ("\$ns\\\\Timer")::after(500, function () { \$GLOBALS['a0'] = \$GLOBALS['sub']->awaited; });
+                ("\$ns\\\\Timer")::after(3500, function () use (\$srv) { echo 'idle awaited ', \$GLOBALS['sub']->awaited - \$GLOBALS['a0'], "\\n"; \$srv->shutdown(); });
+            });
+            \$srv->on('request', function () {});
+            \$srv->start();
+            echo "done\\n";
+            PHP;
+        [$exit, $out, $secs] = child($name, $code);
+        ok($exit === 0 && preg_match('/idle awaited (\d+)/', $out, $m) && str_contains($out, 'done'), "exit $exit, output: $out");
+        ok((int) $m[1] >= 4, "only {$m[1]} awaited heartbeats in 3 idle seconds: the monitors stopped ($out)");
+        ok(!str_contains($out, 'deadlock'), "the worker waited for its coroutines: $out");
+        ok_timing($secs < 6.0, sprintf('the server took %.1fs to stop', $secs));
+        printf("      %d awaited heartbeats in 3 idle seconds, stopped after %.1fs\n", $m[1], $secs);
     });
 
     t('servers are checked again every heartbeatFrequencyMS', function () use ($rt, $uri, $sep) {

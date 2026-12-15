@@ -207,20 +207,23 @@ static const char loop_glue[] =
     "namespace AsyncMongo\\Internal;\n"
     "/** @internal event loop glue of the async-mongo extension */\n"
     "final class Loop {\n"
-    "    public static function revoltWait($stream, bool $write, int $timeoutUs): bool {\n"
+    "    public static function revoltWait($stream, bool $write, int $timeoutUs, bool $unref = false): bool {\n"
     "        $s = \\Revolt\\EventLoop::getSuspension();\n"
     "        $done = false;\n"
     "        $ready = function () use (&$done, $s) { if (!$done) { $done = true; $s->resume(true); } };\n"
     "        $id = $write ? \\Revolt\\EventLoop::onWritable($stream, $ready) : \\Revolt\\EventLoop::onReadable($stream, $ready);\n"
     "        $t = $timeoutUs > 0 ? \\Revolt\\EventLoop::delay($timeoutUs / 1e6, function () use (&$done, $s) { if (!$done) { $done = true; $s->resume(false); } }) : null;\n"
+    "        /* a server monitor's wait does not keep the loop running */\n"
+    "        if ($unref) { \\Revolt\\EventLoop::unreference($id); if ($t !== null) \\Revolt\\EventLoop::unreference($t); }\n"
     "        try { return $s->suspend(); }\n"
     "        finally { \\Revolt\\EventLoop::cancel($id); if ($t !== null) \\Revolt\\EventLoop::cancel($t); }\n"
     "    }\n"
-    "    public static function revoltSleep(int $us): void {\n"
+    "    public static function revoltSleep(int $us, bool $unref = false): void {\n"
     "        $s = \\Revolt\\EventLoop::getSuspension();\n"
     "        $done = false;\n"
     "        /* if the suspension fails or ends another way, the timer must not resume it later */\n"
     "        $t = \\Revolt\\EventLoop::delay($us / 1e6, function () use (&$done, $s) { if (!$done) { $done = true; $s->resume(); } });\n"
+    "        if ($unref) \\Revolt\\EventLoop::unreference($t);\n"
     "        try { $s->suspend(); }\n"
     "        finally { $done = true; \\Revolt\\EventLoop::cancel($t); }\n"
     "    }\n"
@@ -241,6 +244,37 @@ static const char loop_glue[] =
     "        $d = new \\React\\Promise\\Deferred();\n"
     "        \\React\\EventLoop\\Loop::addTimer($us / 1e6, fn () => $d->resolve(null));\n"
     "        \\React\\Async\\await($d->promise());\n"
+    "    }\n"
+    "    /* a server monitor waits for an awaitable hello reply: true when the stream is readable */\n"
+    "    public static function readable($stream, int $kind, int $timeoutUs): bool {\n"
+    "        switch ($kind) {\n"
+    "            case 2: case 3:\n"
+    "                /* not System::waitEvent() with a timeout: when the socket gets readable in the loop pass where its\n"
+    "                 * timer fires, it resumes the task twice, the second time on a freed waiter (Swoole 5.1, OpenSwoole) */\n"
+    "                if (\\Swoole\\Runtime::getHookFlags() & \\SWOOLE_HOOK_STREAM_FUNCTION) {\n"
+    "                    $r = [$stream]; $w = $e = null;\n"
+    "                    return @\\stream_select($r, $w, $e, \\intdiv($timeoutUs, 1000000), $timeoutUs % 1000000) > 0;\n"
+    "                }\n"
+    "                /* stream functions not hooked: a poll without timeout every 20 ms */\n"
+    "                $os = $kind === 3 && \\class_exists(\\OpenSwoole\\Coroutine::class);\n"
+    "                $end = \\hrtime(true) + $timeoutUs * 1000;\n"
+    "                for (;;) {\n"
+    "                    if ($os ? \\OpenSwoole\\Coroutine\\System::waitEvent($stream, \\SWOOLE_EVENT_READ, 0) : \\Swoole\\Coroutine\\System::waitEvent($stream, \\SWOOLE_EVENT_READ, 0)) return true;\n"
+    "                    $left = \\intdiv($end - \\hrtime(true), 1000);\n"
+    "                    if ($left <= 0) return false;\n"
+    "                    if ($os) \\OpenSwoole\\Coroutine::usleep(\\max(1000, \\min($left, 20000))); else \\Swoole\\Coroutine::sleep(\\max(0.001, \\min($left, 20000) / 1e6));\n"
+    "                }\n"
+    "            case 4: $r = [$stream]; $w = $e = null; return \\stream_select($r, $w, $e, \\intdiv($timeoutUs, 1000000), $timeoutUs % 1000000) > 0;\n"
+    "            case 5: return self::revoltWait($stream, false, $timeoutUs, true);\n"
+    "            case 6: return self::reactWait($stream, false, $timeoutUs);\n"
+    "        }\n"
+    "        return true;\n"
+    "    }\n"
+    "    /* Swoole / OpenSwoole: whether anything but the server monitors keeps the scheduler running */\n"
+    "    public static function othersAlive(int $kind, int $monitors, int $waits): bool {\n"
+    "        $st = ($kind === 3 && \\class_exists(\\OpenSwoole\\Coroutine::class) ? \\OpenSwoole\\Coroutine::stats() : \\Swoole\\Coroutine::stats());\n"
+    "        /* the AIO threads' pipe (DNS lookups of the hooked sockets) is an event that does not keep the scheduler running */\n"
+    "        return ($st['coroutine_num'] ?? 0) > $monitors || ($st['event_num'] ?? 0) > $waits + (($st['aio_worker_num'] ?? 0) > 0 ? 1 : 0);\n"
     "    }\n"
     "    public static function reactSpawn(callable $fn, mixed ...$args): void {\n"
     "        \\React\\EventLoop\\Loop::futureTick(fn () => \\React\\Async\\async($fn)(...$args));\n"
@@ -479,6 +513,120 @@ int swm_rt_wait(int kind, php_stream *stream, zend_bool write, int64_t timeout_u
     rc = zend_is_true(&ret) ? 1 : 0;
     zval_ptr_dtor(&ret);
     return rc;
+}
+
+/* ------------------------------------------------------------------ server monitors (streaming protocol) */
+
+/* Waits until the stream is readable, without reading: 1 readable, 0 timed out, -1 error / the task is being
+ * destroyed, -2 no way to wait here (the caller reads, which waits). Under Revolt the wait does not keep the event
+ * loop running. */
+int swm_rt_readable(php_stream *stream, int64_t timeout_us)
+{
+    int kind = swm_rt_current();
+    zval args[3], ret;
+    int rc;
+    if (kind == SWM_RT_BLOCKING || !stream->res) return -2;
+    ZVAL_RES(&args[0], stream->res);
+    Z_ADDREF(args[0]);
+    ZVAL_LONG(&args[1], kind);
+    ZVAL_LONG(&args[2], timeout_us > 0 ? (zend_long) timeout_us : 1);
+    rc = loop_call("readable", 3, args, &ret);
+    zval_ptr_dtor(&args[0]);
+    if (rc == FAILURE) {
+        zval_ptr_dtor(&ret);
+        return exc_is_unwind() ? -1 : -2;
+    }
+    rc = zend_is_true(&ret) ? 1 : 0;
+    zval_ptr_dtor(&ret);
+    return rc;
+}
+
+/* A sleep of a server monitor: under Revolt it does not keep the event loop running */
+void swm_rt_sleep_bg(int64_t us)
+{
+    int kind = swm_rt_current();
+    if (kind == SWM_RT_REVOLT) {
+        zval a[2], r;
+        if (us < 1000) us = 1000;
+        ZVAL_LONG(&a[0], (zend_long) us);
+        ZVAL_TRUE(&a[1]);
+        if (loop_call("revoltSleep", 2, a, &r) == SUCCESS) { zval_ptr_dtor(&r); return; }
+        zval_ptr_dtor(&r);
+        if (exc_is_unwind()) return;
+    }
+    swm_sleep_us(us);
+}
+
+/* the Swoole / OpenSwoole Server object of this process, if there is one: found by a walk over the object store (at
+ * most every 5 s while there is none), then remembered by its handle */
+static uint32_t g_server_handle = 0;
+static int64_t g_server_search = 0;
+
+static zend_bool is_server_object(zend_object *o, zend_class_entry *a, zend_class_entry *b)
+{
+    return IS_OBJ_VALID(o) && ((a && instanceof_function(o->ce, a)) || (b && instanceof_function(o->ce, b)));
+}
+
+static zend_object *server_object(void)
+{
+    zend_class_entry *a = find_class(ZEND_STRL("swoole\\server")), *b = find_class(ZEND_STRL("openswoole\\server"));
+    int64_t now;
+    if (!a && !b) return NULL;
+    if (g_server_handle && g_server_handle < EG(objects_store).top
+        && is_server_object(EG(objects_store).object_buckets[g_server_handle], a, b)) {
+        return EG(objects_store).object_buckets[g_server_handle];
+    }
+    g_server_handle = 0;
+    now = swm_now_us();
+    if (g_server_search && now - g_server_search < 5000000) return NULL;
+    g_server_search = now;
+    for (uint32_t i = 1; i < EG(objects_store).top; i++) {
+        if (is_server_object(EG(objects_store).object_buckets[i], a, b)) {
+            g_server_handle = i;
+            return EG(objects_store).object_buckets[i];
+        }
+    }
+    return NULL;
+}
+
+/* a server worker that is stopping (getWorkerStatus() is SWOOLE_WORKER_EXIT): the monitors must not hold it up until
+ * max_wait_time */
+static zend_bool worker_exiting(void)
+{
+    zend_object *o = server_object();
+    zval r;
+    zend_bool exiting = 0;
+    exc_park_t st;
+    int er;
+    if (!o) return 0;
+    exc_park(&st);
+    er = EG(error_reporting);
+    EG(error_reporting) = 0; /* not a worker (a user process): no warning */
+    zend_call_method(o, o->ce, NULL, ZEND_STRL("getworkerstatus"), &r, 0, NULL, NULL);
+    EG(error_reporting) = er;
+    if (EG(exception)) zend_clear_exception();
+    exiting = Z_TYPE(r) == IS_LONG && Z_LVAL(r) == 3; /* SWOOLE_WORKER_EXIT */
+    zval_ptr_dtor(&r);
+    exc_unpark(&st);
+    return exiting;
+}
+
+/* Whether the process has work besides the server monitors (monitors: their tasks, waits: those of them waiting for a
+ * socket right now). Swoole / OpenSwoole: Coroutine\run() returns once nothing but them is left, and a server worker
+ * stops, so they stop then. The other runtimes: always (Revolt's monitors do not keep the loop running, the others stop
+ * at shutdown). */
+zend_bool swm_rt_others_alive(int monitors, int waits)
+{
+    int kind = swm_rt_current();
+    zval args[3], ret;
+    zend_bool alive = 1;
+    if (kind != SWM_RT_SWOOLE && kind != SWM_RT_OPENSWOOLE) return 1;
+    ZVAL_LONG(&args[0], kind);
+    ZVAL_LONG(&args[1], monitors);
+    ZVAL_LONG(&args[2], waits);
+    if (loop_call("othersAlive", 3, args, &ret) == SUCCESS) alive = zend_is_true(&ret);
+    zval_ptr_dtor(&ret);
+    return alive && !worker_exiting();
 }
 
 /* ------------------------------------------------------------------ park / unpark (connection pool wait queue) */

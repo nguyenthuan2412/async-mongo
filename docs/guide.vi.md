@@ -117,7 +117,8 @@ cũng được: connection và topology được giữ lại trong worker proces
 | `connectTimeoutMS` | 10000 | Timeout khi mở kết nối TCP / TLS |
 | `socketTimeoutMS` | 0 (không giới hạn) | Timeout cho mỗi lần đọc/ghi |
 | `timeoutMS` | không | Giới hạn tổng thời gian của mỗi thao tác (CSOT) |
-| `heartbeatFrequencyMS` | 10000 | Chu kỳ làm mới thông tin topology |
+| `heartbeatFrequencyMS` | 10000 | Chu kỳ làm mới thông tin topology (monitor streaming biết thay đổi ngay lập tức) |
+| `serverMonitoringMode` | auto | `auto` dùng streaming dưới Swoole, OpenSwoole, Swow và AMPHP, polling dưới ReactPHP và blocking; `stream` hoặc `poll` để ép một kiểu ([chi tiết](../README.vi.md#giám-sát-server)) |
 | `readPreference` | primary | `primaryPreferred`, `secondary`, `secondaryPreferred`, `nearest` |
 | `w`, `journal`, `wtimeoutMS` | mặc định của server | Write concern |
 | `readConcernLevel` | mặc định của server | `local`, `majority`, `snapshot`… |

@@ -327,7 +327,7 @@ Set it when both AMPHP and ReactPHP are installed and you use ReactPHP: `ini_set
 - Read preferences with tags, `maxStalenessSeconds` and the latency window.
 - Retryable reads and writes, retries with backoff when the server is overloaded (Client Backpressure: `maxAdaptiveRetries`, `enableOverloadRetargeting`), causal consistency, snapshot sessions, `timeoutMS` (CSOT), Stable API and unacknowledged writes with `moreToCome`.
 - zlib, zstd and snappy compression, TLS, and SOCKS5 proxies.
-- Topology monitoring in background coroutines, so requests never wait for a heartbeat. Discovery follows the SDAM specification (stale primaries by `setVersion` / `electionId`, `topologyVersion`, wire version checks).
+- Topology monitoring in background coroutines, so requests never wait for a heartbeat, with the streaming protocol (awaitable `hello`) where the runtime allows it. Discovery follows the SDAM specification (stale primaries by `setVersion` / `electionId`, `topologyVersion`, wire version checks).
 - [One connection per server](#connections), like ext-mongodb, shared by every coroutine or fiber through a fair wait queue.
 - [Connections kept across requests](#php-fpm-and-other-web-servers) under php-fpm, Apache and `php -S`.
 
@@ -368,12 +368,33 @@ $server->on('request', function ($request, $response) {
 });
 ```
 
-Each client also monitors the topology with its own monitoring connection per server, so the server sees about
-`clients × 2` connections per member that receives traffic.
+Each client also monitors the topology with its own monitoring connections (see below), so a member that receives
+traffic sees about `clients × 3` connections under Swoole, OpenSwoole, Swow and AMPHP, and `clients × 2` under ReactPHP
+and in blocking mode.
 
 `maxPoolSize`, `minPoolSize`, `maxConnecting`, `maxIdleTimeMS` and `waitQueueTimeoutMS` are accepted and ignored, as
 in ext-mongodb. `timeoutMS`, if you use it, limits the whole operation, including the time spent waiting for the
 connection.
+
+### Server monitoring
+
+Under Swoole, OpenSwoole, Swow and AMPHP a client follows its servers with the **streaming protocol** of MongoDB 4.4
+and later, like the other official drivers: a monitor task per server sends an awaitable `hello`, and the server
+answers as soon as its state changes (a step-down, an election), or after `heartbeatFrequencyMS`. A new primary is
+therefore known within moments, not at the next check. A second task per server measures the round trip time over a
+connection of its own. Under ReactPHP and in blocking mode, and in load balanced mode, a server is polled with `hello`
+when a check is due (`heartbeatFrequencyMS`) or after an error.
+
+The URI option `serverMonitoringMode` chooses: `auto` (the default, as above), `stream` (stream under ReactPHP too) or
+`poll` (never stream: no monitor tasks and one connection less per server).
+
+The monitor tasks run in the background and never keep a program alive. They stop when:
+
+- the client is closed or freed, or the server leaves the topology;
+- nothing else is left to run: the end of a `Coroutine\run()` block, of the AMPHP / Revolt event loop, of a script;
+- a Swoole or OpenSwoole server worker is stopping (it does not wait for `max_wait_time`).
+
+Their heartbeats are reported to SDAM subscribers like the polled ones, with `isAwaited()` true.
 
 ### Timeouts
 
@@ -605,7 +626,7 @@ The official [unified spec tests](https://github.com/mongodb/specifications) als
 
 The harness is extended by [`testsuite/unified/harness.patch`](testsuite/unified/harness.patch) with SDAM events, `waitForEvent`, `assertEventCount`, threads and topology operations. This adds the server-discovery-and-monitoring and client-backpressure test directories, and the handshake-retry and backpressure tests the stock harness skips. Like ext-mongodb, async-mongo has no connection pool: tests that observe CMAP events or count checked out connections are marked incomplete.
 
-CI runs the 2,780 tests **once per runtime** (blocking, Swoole, OpenSwoole, Swow, AMPHP and ReactPHP) against a three-node replica set, a sharded cluster with two mongos and a sharded cluster behind a load balancer, and once more against a MongoDB 4.4, 5.0, 6.0, 7.0 and 9.0 replica set. They include the client-side operations timeout (`timeoutMS`) directory and, with crypt_shared, the client-side encryption tests. Each test runs inside the runtime's scheduler, and the harness's threads are coroutines or fibers of that runtime. All of them pass. Skipped tests need another topology or server version, or services CI does not have (cloud KMS providers, for example). Incomplete ones are marked by the harness itself (ext-mongodb features async-mongo does not reproduce, such as structured log messages), or need the streaming server monitoring protocol (see Limitations).
+CI runs the 2,780 tests **once per runtime** (blocking, Swoole, OpenSwoole, Swow, AMPHP and ReactPHP) against a three-node replica set, a sharded cluster with two mongos and a sharded cluster behind a load balancer, and once more against a MongoDB 4.4, 5.0, 6.0, 7.0 and 9.0 replica set. They include the client-side operations timeout (`timeoutMS`) directory and, with crypt_shared, the client-side encryption tests. Each test runs inside the runtime's scheduler, and the harness's threads are coroutines or fibers of that runtime. All of them pass. Skipped tests need another topology or server version, or services CI does not have (cloud KMS providers, for example). Incomplete ones are marked by the harness itself (ext-mongodb features async-mongo does not reproduce, such as structured log messages), or, in blocking mode and under ReactPHP, need the streaming server monitoring protocol.
 
 The client-side encryption tests also run against the mock KMS servers of drivers-evergreen-tools ([`docker/kms`](docker/kms): KMIP, TLS endpoints with an expired certificate, a wrong host name or a required client certificate, KMS fail points), with the unified tests and mongo-php-library's prose tests (`SWM_UNIFIED_TEST=tests/SpecTests/ClientSideEncryptionSpecTest.php`), including the ones it marks incomplete for ext-mongodb (Decimal128 range, named KMS providers, compact). Only the tests that need real AWS, Azure or GCP credentials skip.
 
@@ -628,7 +649,7 @@ GitHub Actions runs every suite for each push on Linux x86_64 and arm64, across 
 ## Limitations
 
 - `tlsCRLFile` is not supported.
-- Server monitoring polls: a server is checked with `hello` when a check is due (`heartbeatFrequencyMS`) or after an error, never over the streaming protocol. A new primary after a planned step-down is therefore found by the first operation that reaches the old one, or by the next due check, not pushed by the server.
+- In blocking mode server monitoring polls (there is nothing to run a monitor in the background), and so it does under ReactPHP unless `serverMonitoringMode=stream`. A new primary after a planned step-down is then found by the first operation that reaches the old one, or by the next due check, not pushed by the server.
 - ZTS (thread-safe) PHP builds are not supported.
 - libkrb5 opens its own sockets, which no runtime can hook. So the Kerberos ticket exchange (only when a new connection is opened) briefly blocks the worker.
 - Under AMPHP and ReactPHP host names are resolved with the system resolver (`getaddrinfo`), which blocks briefly when a new connection is opened, as in PHP's own stream functions.

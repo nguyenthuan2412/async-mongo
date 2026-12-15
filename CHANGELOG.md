@@ -22,6 +22,21 @@ Applications that need operations to run at the same moment pool clients themsel
   ext-mongodb's does. `testsuite/runtimes.php` checks that a client keeps one connection per server under 50 tasks, that
   the tasks of one client take turns, and that the queries of separate clients overlap.
 
+### Streaming server monitoring
+
+- Under Swoole, OpenSwoole, Swow and AMPHP a server is monitored with the streaming protocol (MongoDB 4.4+): a monitor
+  task sends awaitable `hello` commands (`topologyVersion` + `maxAwaitTimeMS`) and the server answers as soon as its
+  state changes. A second task per server measures the round trip time over its own connection. Awaited heartbeats
+  are reported with `isAwaited()` true.
+- New URI option `serverMonitoringMode`: `auto` (the default: stream, except under ReactPHP, in blocking mode and in
+  load balanced mode), `stream` or `poll`.
+- The monitor tasks never keep a program alive: they stop with the client, when nothing else is left to run (the end of
+  `Coroutine\run()`, of the event loop, of the script) and when a Swoole / OpenSwoole server worker is stopping.
+- An application error that marks a server unknown cancels its awaited `hello` and checks it again at once.
+- `testsuite/runtimes.php` checks the awaited heartbeats, that programs and server workers end promptly while servers
+  are monitored, and that an idle server worker keeps streaming. The unified SDAM tests for `serverMonitoringMode`
+  and rediscovery now run under every coroutine runtime and AMPHP.
+
 ## 1.1.0
 
 ### Connection pool (CMAP)

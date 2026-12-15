@@ -32,7 +32,9 @@ Swoole\Coroutine\run(function () use (&$failed) {
     $m2 = memory_get_usage();
     printf("memory before=%d after=%d delta=%d bytes\n", $m1, $m2, $m2 - $m1);
     $client->selectDatabase('admin')->command(['ping' => 1]); // flushes queued killCursors
-    $open = $client->selectDatabase('admin')->command(['serverStatus' => 1])->toArray()[0]->metrics->cursor->open->total;
+    // this test's cursors only: other suites may have left some (they live as long as their session, 30 minutes)
+    $open = count($client->selectDatabase('admin')->aggregate([['$currentOp' => ['idleCursors' => true, 'allUsers' => true]],
+        ['$match' => ['type' => 'idleCursor', 'ns' => 'swm_leak.x']]])->toArray());
     echo "open server cursors: $open\n";
     $coll->drop();
     $failed = ($m2 - $m1) > 64 * 1024 || $open > 0;

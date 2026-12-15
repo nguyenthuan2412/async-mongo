@@ -95,6 +95,7 @@ typedef struct _swm_conn {
     zend_bool legacy_hello;
     int pins;                    /* load balanced: cursors / transactions pinned to this connection */
     zend_bool detached;          /* closed while still pinned: freed by the last unpin */
+    zend_bool awaiting;          /* streaming monitor: the reply of an awaitable hello is waited for in slices */
     zend_bool more_to_come_next; /* next message is an unacknowledged write */
     int64_t deadline;            /* CSOT deadline for the next round trip (0 = none) */
     int64_t io_timeout;          /* per read / write timeout in us (0 = none), for the fiber runtimes */
@@ -169,6 +170,13 @@ struct _swm_server {
     uint64_t generation;
     HashTable *svc_gens;  /* load balanced: pool generation per serviceId (key: serviceId string, value: count) */
     swm_conn *monitor;
+    /* streaming monitoring: a task runs awaitable hellos on the monitoring connection, another one measures the round
+     * trip time on a connection of its own; both own their connection while they run */
+    zend_bool streaming;  /* the monitor task runs (topology scans leave the server to it) */
+    zend_bool rtt_running;
+    zend_bool check_now;  /* a check is wanted: ends the monitor's wait after a failed check */
+    zend_bool cancel_check; /* an application error marked the server unknown: the awaitable hello is abandoned */
+    swm_conn *rtt_conn;
     /* the connection (one per server, like ext-mongodb; the FIFO wait queue lets coroutines share it) */
     int pool_state;       /* POOL_PAUSED until the first successful check */
     void *holder;         /* task that has the connection checked out (see task_id()) */
@@ -254,6 +262,8 @@ struct _swm_client {
     zend_string *topo_published_sig;       /* ObjectId used by SDAM events */
     zend_bool topology_opened;
     zend_long id;           /* registry id used by background coroutines */
+    int monitor_mode;       /* serverMonitoringMode: 0 auto, 1 stream, 2 poll */
+    int monitor_tasks;      /* running streaming monitor and RTT tasks (each holds a reference) */
     int pending_checks;     /* parallel heartbeat checks in flight */
     zend_bool bg_scan;      /* a background refresh is running */
     swm_crypt *crypt;       /* driverOptions['autoEncryption'] */
@@ -558,6 +568,7 @@ static void server_release(swm_server *s)
     if (--s->refcount > 0) return;
     while (s->idle_count > 0) conn_close(s->idle[--s->idle_count]);
     if (s->monitor) conn_close(s->monitor);
+    if (s->rtt_conn) conn_close(s->rtt_conn);
     if (s->idle) efree(s->idle);
     zend_string_release(s->address);
     zend_string_release(s->host);
@@ -1213,6 +1224,15 @@ static int interpret_options(swm_client *c, zend_bool srv, swm_error *err)
     c->heartbeat = opt_long(c, "heartbeatfrequencyms", 10000) * 1000;
     if (c->heartbeat < 500000) c->heartbeat = 500000;
     c->local_threshold = opt_long(c, "localthresholdms", 15) * 1000;
+    if ((s = opt_str(c, "servermonitoringmode"))) {
+        if (zend_string_equals_literal_ci(s, "auto")) c->monitor_mode = 0;
+        else if (zend_string_equals_literal_ci(s, "stream")) c->monitor_mode = 1;
+        else if (zend_string_equals_literal_ci(s, "poll")) c->monitor_mode = 2;
+        else {
+            swm_error_set(err, SWM_ERR_ARG, 0, "serverMonitoringMode must be \"auto\", \"stream\" or \"poll\", got \"%s\"", ZSTR_VAL(s));
+            return FAILURE;
+        }
+    }
     /* maxPoolSize, minPoolSize, maxConnecting, maxIdleTimeMS, waitQueueTimeoutMS: accepted and ignored, like
      * ext-mongodb: a client has one connection per server (pool clients yourself if you need more) */
     c->timeout = opt_long(c, "timeoutms", 0) * 1000;
@@ -1743,6 +1763,8 @@ static int encode_sequences(smart_str *body, zval *sequences, swm_error *err)
 }
 
 /* Sends cmd (an array we own; "$db" is added) and reads the reply document. */
+static int monitor_await(swm_client *c, swm_conn *conn, swm_error *err);
+
 static int conn_command(swm_client *c, swm_conn *conn, const char *db, zval *cmd, zval *sequences,
                         zval *reply, zend_string **raw, zend_bool allow_compress, swm_error *err)
 {
@@ -1836,6 +1858,7 @@ static int conn_command(swm_client *c, swm_conn *conn, const char *db, zval *cmd
         return SUCCESS;
     }
 
+    if (conn->awaiting && monitor_await(c, conn, err) == FAILURE) return FAILURE;
     if (read_all(conn, hdr, 16, err) == FAILURE) {
         if (deadline && (conn->timed_out || swm_now_us() >= deadline)) swm_error_set(err, SWM_ERR_SERVER, 50, "Operation exceeded the timeoutMS limit");
         return FAILURE;
@@ -3445,6 +3468,7 @@ static void server_mark_unknown(swm_client *c, swm_server *s, const char *msg, i
         server_desc(s, &prev);
     }
     server_set_unknown(c, s, msg, 0);
+    if (s->streaming) s->cancel_check = 1; /* the monitor checks again at once rather than wait for its hello */
     if (!c->scanning) update_topology_type(c);
     if (sdam) {
         zval ev, now;
@@ -3514,8 +3538,10 @@ static int server_update(swm_client *c, swm_server *s, zval *reply, int64_t rtt,
     }
     if (s->set_name) { zend_string_release(s->set_name); s->set_name = NULL; }
     if ((v = hfind(reply, "setName")) && Z_TYPE_P(v) == IS_STRING) s->set_name = zend_string_copy(Z_STR_P(v));
-    s->rtt = s->rtt == 0 ? rtt : (rtt + 4 * s->rtt) / 5;
-    if (sample) s->rtt_samples[s->rtt_n++ % 10] = rtt; /* CSOT minimum RTT: this client's own measurements only */
+    if (rtt >= 0) { /* an awaited hello says nothing about the round trip time */
+        s->rtt = s->rtt == 0 ? rtt : (rtt + 4 * s->rtt) / 5;
+        if (sample) s->rtt_samples[s->rtt_n++ % 10] = rtt; /* CSOT minimum RTT: this client's own measurements only */
+    }
     s->max_wire = zv_long(hfind(reply, "maxWireVersion"), 0);
     s->max_bson = zv_long(hfind(reply, "maxBsonObjectSize"), 16 * 1024 * 1024);
     s->max_msg = zv_long(hfind(reply, "maxMessageSizeBytes"), SWM_MAX_MESSAGE);
@@ -3549,6 +3575,49 @@ static int server_update(swm_client *c, swm_server *s, zval *reply, int64_t rtt,
     return 1;
 }
 
+/* heartbeat events, the new description and ServerDescriptionChanged, after a check (awaited: a streaming hello,
+ * whose duration is not a round trip time) */
+static void check_finish(swm_client *c, swm_server *s, int ok, zval *reply, swm_error *err, int64_t t0, int64_t hello_rtt,
+                         zend_string *prev_sig, zval *prev, zend_bool awaited)
+{
+    if (prev_sig) {
+        zval ev;
+        if (ok == SUCCESS) swm_new_sdam_event(&ev, 4, s->host, s->port, NULL, NULL, NULL, swm_now_us() - t0, reply, NULL);
+        else swm_new_sdam_event(&ev, 5, s->host, s->port, NULL, NULL, NULL, swm_now_us() - t0, NULL, err);
+        if (awaited) swm_sdam_event_awaited(&ev);
+        notify_sdam(c, ok == SUCCESS ? "serverheartbeatsucceeded" : "serverheartbeatfailed", &ev);
+        zval_ptr_dtor(&ev);
+    }
+    if (ok == SUCCESS) {
+        server_update(c, s, reply, awaited ? -1 : (hello_rtt >= 0 ? hello_rtt : swm_now_us() - t0), !awaited);
+    } else {
+        /* Server Monitoring spec: a check that timed out also interrupts the connections in use */
+        server_set_unknown(c, s, err->msg ? ZSTR_VAL(err->msg) : "unknown error", err->kind == SWM_ERR_TIMEOUT ? 2 : 1);
+    }
+    if (prev_sig) {
+        zend_string *sig = server_signature_str(s);
+        if (!zend_string_equals(sig, prev_sig)) {
+            zval ev, now;
+            server_desc(s, &now);
+            swm_new_sdam_event(&ev, 0, s->host, s->port, &c->topology_id, &now, prev, 0, NULL, NULL);
+            notify_sdam(c, "serverchanged", &ev);
+            zval_ptr_dtor(&ev);
+            zval_ptr_dtor(&now);
+        }
+        zend_string_release(sig);
+    }
+}
+
+static void heartbeat_started(swm_client *c, swm_server *s, zval *prev, zend_bool awaited)
+{
+    zval ev;
+    server_desc(s, prev);
+    swm_new_sdam_event(&ev, 3, s->host, s->port, NULL, NULL, NULL, 0, NULL, NULL);
+    if (awaited) swm_sdam_event_awaited(&ev);
+    notify_sdam(c, "serverheartbeatstarted", &ev);
+    zval_ptr_dtor(&ev);
+}
+
 static void server_check(swm_client *c, swm_server *s)
 {
     swm_error err;
@@ -3564,13 +3633,7 @@ static void server_check(swm_client *c, swm_server *s)
     check_fork(c);
     if (s->monitor && !conn_fits_runtime(s->monitor)) { conn_close(s->monitor); s->monitor = NULL; }
     if (!s->monitor) s->monitor = persist_take_monitor(c, s);
-    if (sdam) {
-        zval ev;
-        server_desc(s, &prev);
-        swm_new_sdam_event(&ev, 3, s->host, s->port, NULL, NULL, NULL, 0, NULL, NULL);
-        notify_sdam(c, "serverheartbeatstarted", &ev);
-        zval_ptr_dtor(&ev);
-    }
+    if (sdam) heartbeat_started(c, s, &prev, 0);
     if (s->monitor) {
         zval cmd;
         swm_conn *m = s->monitor;
@@ -3599,32 +3662,8 @@ static void server_check(swm_client *c, swm_server *s)
             hello_rtt = m->hello_rtt; /* not the connect time */
         }
     }
-    if (sdam) {
-        zval ev;
-        if (ok == SUCCESS) swm_new_sdam_event(&ev, 4, s->host, s->port, NULL, NULL, NULL, swm_now_us() - t0, &reply, NULL);
-        else swm_new_sdam_event(&ev, 5, s->host, s->port, NULL, NULL, NULL, swm_now_us() - t0, NULL, &err);
-        notify_sdam(c, ok == SUCCESS ? "serverheartbeatsucceeded" : "serverheartbeatfailed", &ev);
-        zval_ptr_dtor(&ev);
-    }
-    if (ok == SUCCESS) {
-        server_update(c, s, &reply, hello_rtt >= 0 ? hello_rtt : swm_now_us() - t0, 1);
-    } else {
-        /* Server Monitoring spec: a check that timed out also interrupts the connections in use */
-        server_set_unknown(c, s, err.msg ? ZSTR_VAL(err.msg) : "unknown error", err.kind == SWM_ERR_TIMEOUT ? 2 : 1);
-    }
-    if (prev_sig) {
-        zend_string *sig = server_signature_str(s);
-        if (!zend_string_equals(sig, prev_sig)) {
-            zval ev, now;
-            server_desc(s, &now);
-            swm_new_sdam_event(&ev, 0, s->host, s->port, &c->topology_id, &now, &prev, 0, NULL, NULL);
-            notify_sdam(c, "serverchanged", &ev);
-            zval_ptr_dtor(&ev);
-            zval_ptr_dtor(&now);
-        }
-        zend_string_release(sig);
-        zend_string_release(prev_sig);
-    }
+    check_finish(c, s, ok, &reply, &err, t0, hello_rtt, prev_sig, &prev, 0);
+    if (prev_sig) zend_string_release(prev_sig);
     zval_ptr_dtor(&prev);
     zval_ptr_dtor(&reply);
     swm_error_clear(&err);
@@ -3961,7 +4000,7 @@ static void update_topology_type(swm_client *c)
             swm_server *gone = c->servers[i];
             if (has_sdam(c)) emit_server_event(c, 2, "serverclosed", gone);
             pool_close(c, gone);
-            if (gone->monitor) { conn_close(gone->monitor); gone->monitor = NULL; }
+            if (gone->monitor && !gone->streaming) { conn_close(gone->monitor); gone->monitor = NULL; } /* else its task */
             server_release(gone);
             continue;
         }
@@ -4005,18 +4044,21 @@ static int spawn_task_kind(swm_client *c, zend_string *address, zend_long kind)
     return rc;
 }
 
-/* kind 0: server check (address) or topology refresh (NULL); kind 1: minPoolSize population for address */
+/* kind 0: server check (address) or topology refresh (NULL); 2: streaming monitor, 3: RTT monitor of address */
 static int spawn_task(swm_client *c, zend_string *address)
 {
     return spawn_task_kind(c, address, 0);
 }
 
 /* one server check, then what it taught about the deployment (new hosts, removed ones), then its topology event */
+static void maybe_stream(swm_client *c, swm_server *s);
+
 static void server_check_discover(swm_client *c, swm_server *s)
 {
     server_check(c, s);
     if (!s->removed && !c->closed) discover(c, s);
     topology_publish(c);
+    maybe_stream(c, s);
 }
 
 /* SDAM monitoring, once: TopologyOpening, the first TopologyDescriptionChanged (from an "Unknown" description with
@@ -4091,6 +4133,8 @@ static void topology_scan(swm_client *c)
         for (int i = 0; i < n; i++) {
             swm_server *s = c->servers[i];
             if (s->removed || (round > 0 && s->last_update != 0)) continue;
+            /* its monitor checks it: a wanted check ends the monitor's wait after a failed check */
+            if (s->streaming) { s->check_now = 1; continue; }
             server_addref(s);
             snap[k++] = s;
         }
@@ -4120,14 +4164,253 @@ static void topology_scan(swm_client *c)
     swm_client_release(c);
 }
 
+/* ============================================= streaming server monitoring */
+/* Server Monitoring spec, streaming protocol: in the coroutine and fiber runtimes, a server that reports a
+ * topologyVersion (MongoDB 4.4+) gets a monitor task that runs awaitable hellos ({hello, topologyVersion,
+ * maxAwaitTimeMS}) back to back on the monitoring connection: the server answers at once when its state changes, after
+ * heartbeatFrequencyMS otherwise, so a failover or a step down is seen right away. A second task measures the round
+ * trip time every heartbeatFrequencyMS on a connection of its own. Topology scans leave a streaming server to its
+ * monitor. Blocking mode polls (single-threaded drivers must), and so does serverMonitoringMode=poll; "auto" polls
+ * under ReactPHP, whose event loop cannot run a task that does not keep it alive.
+ *
+ * The tasks must not keep a finished program running: they stop when the client is closed or no longer used, at
+ * shutdown, and under Swoole / OpenSwoole when nothing but them is left (Coroutine\run() returns then); Revolt's
+ * watchers of theirs are unreferenced. They check this between slices of their waits. A stopped server goes back to
+ * polling, and to streaming at its next check. */
+
+#define MONITOR_SLICE 250000  /* us between checks of whether a monitor must stop */
+#define MIN_HEARTBEAT 500000  /* minHeartbeatFrequencyMS */
+
+static int g_monitor_tasks = 0;  /* every client's running monitor and RTT tasks */
+static int g_monitor_waits = 0;  /* those of them waiting for a socket right now */
+
+static zend_bool monitor_stop(swm_client *c, swm_server *s)
+{
+    if (c->closed || s->removed || g_shutting_down || (EG(flags) & EG_FLAGS_IN_SHUTDOWN)) return 1;
+    if (c->refcount <= (uint32_t) c->monitor_tasks) return 1; /* nothing but the monitors uses the client */
+    return !swm_rt_others_alive(g_monitor_tasks, g_monitor_waits);
+}
+
+static zend_bool can_stream(swm_client *c)
+{
+    int kind;
+    if (c->monitor_mode == 2 || c->load_balanced) return 0;
+    kind = swm_rt_current();
+    if (kind == SWM_RT_BLOCKING) return 0;
+    return c->monitor_mode == 1 || kind != SWM_RT_REACT;
+}
+
+/* conn_command() of an awaitable hello: waits for the reply in slices, abandoning it when the monitor must stop or
+ * the check is cancelled */
+static int monitor_await(swm_client *c, swm_conn *conn, swm_error *err)
+{
+    swm_server *s = conn->server;
+    int64_t deadline = swm_now_us() + c->connect_timeout + c->heartbeat;
+    for (;;) {
+        int64_t left = deadline - swm_now_us();
+        int r;
+        if (monitor_stop(c, s) || s->cancel_check) {
+            conn->broken = 1;
+            swm_error_set(err, SWM_ERR_NETWORK, 0, "Monitoring of %s was stopped", ZSTR_VAL(s->address));
+            return FAILURE;
+        }
+        if (left <= 0) {
+            conn->broken = 1;
+            conn->timed_out = 1;
+            swm_error_set(err, SWM_ERR_TIMEOUT, 0, "Socket timed out while reading from %s", ZSTR_VAL(s->address));
+            return FAILURE;
+        }
+        g_monitor_waits++;
+        r = swm_rt_readable(conn->stream, MIN(left, MONITOR_SLICE));
+        g_monitor_waits--;
+        if (r == 1 || r == -2) return SUCCESS; /* -2: no way to wait here, the read waits */
+        if (r < 0) {
+            conn->broken = 1;
+            swm_error_set(err, SWM_ERR_NETWORK, 0, "Monitoring of %s was stopped", ZSTR_VAL(s->address));
+            return FAILURE;
+        }
+    }
+}
+
+/* sleeps up to us; wake: until a check is wanted */
+static void monitor_sleep(swm_client *c, swm_server *s, int64_t us, zend_bool wake)
+{
+    int64_t end = swm_now_us() + us;
+    for (;;) {
+        int64_t left = end - swm_now_us();
+        if (left <= 0 || monitor_stop(c, s) || (wake && (s->check_now || s->cancel_check))) return;
+        swm_rt_sleep_bg(MIN(left, MONITOR_SLICE));
+    }
+}
+
+/* one awaitable hello. FAILURE: the connection is gone (closed here); stopped: nothing was learned */
+static int awaited_check(swm_client *c, swm_server *s, zend_bool *stopped)
+{
+    swm_conn *m = s->monitor;
+    swm_error err;
+    zval cmd, reply, prev, tv;
+    int ok;
+    int64_t t0 = swm_now_us();
+    zend_bool sdam = has_sdam(c);
+    zend_string *prev_sig = sdam ? server_signature_str(s) : NULL;
+    *stopped = 0;
+    swm_error_init(&err);
+    ZVAL_UNDEF(&reply);
+    ZVAL_UNDEF(&prev);
+    if (sdam) heartbeat_started(c, s, &prev, 1);
+    build_hello(c, &cmd, m->legacy_hello, 0, 0);
+    /* the server wants the counter as a 64-bit integer, which a small PHP int would not be encoded as */
+    {
+        zval *pid = hfind(&s->tv, "processId"), *cnt = hfind(&s->tv, "counter"), n;
+        array_init(&tv);
+        if (pid) { Z_TRY_ADDREF_P(pid); add_assoc_zval(&tv, "processId", pid); }
+        if (cnt && Z_TYPE_P(cnt) == IS_LONG) swm_new_int64(&n, Z_LVAL_P(cnt)); else if (cnt) ZVAL_COPY(&n, cnt); else swm_new_int64(&n, 0);
+        add_assoc_zval(&tv, "counter", &n);
+    }
+    add_assoc_zval(&cmd, "topologyVersion", &tv);
+    add_assoc_long(&cmd, "maxAwaitTimeMS", (zend_long) (c->heartbeat / 1000));
+    conn_set_timeout(m, c->connect_timeout + c->heartbeat);
+    m->awaiting = 1;
+    ok = conn_command(c, m, "admin", &cmd, NULL, &reply, NULL, 0, &err);
+    m->awaiting = 0;
+    zval_ptr_dtor(&cmd);
+    if (ok == SUCCESS && !m->broken) {
+        conn_set_timeout(m, c->connect_timeout);
+    } else {
+        if (s->monitor == m) s->monitor = NULL;
+        conn_close(m);
+        ok = FAILURE;
+        if (monitor_stop(c, s) || s->cancel_check) *stopped = 1;
+    }
+    if (!*stopped) {
+        check_finish(c, s, ok, &reply, &err, t0, -1, prev_sig, &prev, 1);
+        if (!s->removed && !c->closed) discover(c, s);
+        topology_publish(c);
+    }
+    if (prev_sig) zend_string_release(prev_sig);
+    zval_ptr_dtor(&prev);
+    zval_ptr_dtor(&reply);
+    swm_error_clear(&err);
+    return ok;
+}
+
+static void monitor_enter(swm_client *c)
+{
+    c->monitor_tasks++;
+    g_monitor_tasks++;
+}
+
+static void monitor_leave(swm_client *c)
+{
+    c->monitor_tasks--;
+    g_monitor_tasks--;
+}
+
+/* task kind 2 */
+static void stream_monitor(swm_client *c, swm_server *s)
+{
+    zend_bool sleep_first = 0;
+    int64_t last = 0; /* the last regular check */
+    monitor_enter(c);
+    if (!s->rtt_running) {
+        s->rtt_running = 1;
+        if (spawn_task_kind(c, s->address, 3) == FAILURE) s->rtt_running = 0;
+    }
+    while (!monitor_stop(c, s)) {
+        if (s->monitor && Z_TYPE(s->tv) == IS_ARRAY && s->type != SRV_UNKNOWN && !s->cancel_check) {
+            zend_bool stopped;
+            if (awaited_check(c, s, &stopped) == SUCCESS) {
+                if (s->type != SRV_UNKNOWN) continue;
+            } else if (stopped && !s->cancel_check) {
+                break;
+            }
+            /* the streaming hello failed or was cancelled: a regular check at once (server monitoring spec) */
+            sleep_first = 0;
+        }
+        if (sleep_first) {
+            monitor_sleep(c, s, MIN_HEARTBEAT, 0);
+            monitor_sleep(c, s, c->heartbeat - MIN_HEARTBEAT, 1);
+        } else if (last && swm_now_us() - last < MIN_HEARTBEAT) {
+            monitor_sleep(c, s, MIN_HEARTBEAT - (swm_now_us() - last), 0); /* minHeartbeatFrequencyMS */
+        }
+        if (monitor_stop(c, s)) break;
+        s->check_now = 0;
+        s->cancel_check = 0;
+        last = swm_now_us();
+        server_check(c, s);
+        if (!s->removed && !c->closed) discover(c, s);
+        topology_publish(c);
+        sleep_first = s->type == SRV_UNKNOWN || !s->monitor;
+        if (!sleep_first && Z_TYPE(s->tv) != IS_ARRAY) break; /* the server cannot stream (before MongoDB 4.4) */
+    }
+    s->streaming = 0;
+    s->cancel_check = 0;
+    if (s->monitor && (c->closed || s->removed)) { conn_close(s->monitor); s->monitor = NULL; }
+    monitor_leave(c);
+}
+
+/* task kind 3: the round trip time, measured with a plain hello every heartbeatFrequencyMS */
+static void rtt_monitor(swm_client *c, swm_server *s)
+{
+    monitor_enter(c);
+    while (s->streaming && !monitor_stop(c, s)) {
+        swm_error err;
+        zval reply;
+        int64_t rtt = -1;
+        monitor_sleep(c, s, c->heartbeat, 0);
+        if (!s->streaming || monitor_stop(c, s)) break;
+        swm_error_init(&err);
+        ZVAL_UNDEF(&reply);
+        if (!s->rtt_conn) {
+            swm_conn *m = conn_open(c, s, 0, &reply, NULL, &err);
+            if (m) { s->rtt_conn = m; rtt = m->hello_rtt; }
+        } else {
+            zval cmd;
+            int64_t h0 = swm_now_us();
+            build_hello(c, &cmd, s->rtt_conn->legacy_hello, 0, 0);
+            if (conn_command(c, s->rtt_conn, "admin", &cmd, NULL, &reply, NULL, 0, &err) == SUCCESS && !s->rtt_conn->broken) {
+                rtt = swm_now_us() - h0;
+            } else {
+                conn_close(s->rtt_conn);
+                s->rtt_conn = NULL;
+            }
+            zval_ptr_dtor(&cmd);
+        }
+        if (rtt >= 0) {
+            s->rtt = s->rtt == 0 ? rtt : (rtt + 4 * s->rtt) / 5;
+            s->rtt_samples[s->rtt_n++ % 10] = rtt;
+        }
+        zval_ptr_dtor(&reply);
+        swm_error_clear(&err);
+    }
+    if (s->rtt_conn) { conn_close(s->rtt_conn); s->rtt_conn = NULL; }
+    s->rtt_running = 0;
+    monitor_leave(c);
+}
+
+/* after a successful check: a server that can stream gets its monitor task */
+static void maybe_stream(swm_client *c, swm_server *s)
+{
+    if (s->streaming || s->removed || c->closed || !s->monitor || Z_TYPE(s->tv) != IS_ARRAY || s->type == SRV_UNKNOWN) return;
+    if (!can_stream(c) || monitor_stop(c, s)) return;
+    s->streaming = 1;
+    if (spawn_task_kind(c, s->address, 2) == FAILURE) s->streaming = 0;
+}
+
 /* entry point of coroutines spawned by spawn_task() */
 void swm_client_task(zend_long id, zend_string *address, zend_long kind)
 {
     swm_client *c = client_by_id(id);
     if (!c) return;
     swm_client_addref(c);
-    (void) kind;
-    if (!address || ZSTR_LEN(address) == 0) {
+    if (kind == 2 || kind == 3) {
+        swm_server *s = address ? find_server(c, address) : NULL;
+        if (s) {
+            server_addref(s);
+            if (kind == 2) stream_monitor(c, s); else rtt_monitor(c, s);
+            server_release(s);
+        }
+    } else if (!address || ZSTR_LEN(address) == 0) {
         if (!c->closed) topology_scan(c);
         c->bg_scan = 0;
     } else {
@@ -5103,7 +5386,7 @@ static void persist_park(swm_client *c)
             smart_str_free(&b);
             swm_error_clear(&e);
         }
-        if (s->monitor && s->monitor->persist_id && !s->monitor->broken) {
+        if (s->monitor && s->monitor->persist_id && !s->monitor->broken && !s->streaming) { /* else its task has it */
             swm_parked_list *ml = parked_list(c, s, 1, 1);
             swm_conn *mon = s->monitor;
             s->monitor = NULL;
@@ -5405,7 +5688,7 @@ void swm_client_close(swm_client *c)
     for (int i = 0; i < c->nservers; i++) {
         swm_server *s = c->servers[i];
         pool_close(c, s);
-        if (s->monitor) { conn_close(s->monitor); s->monitor = NULL; }
+        if (s->monitor && !s->streaming) { conn_close(s->monitor); s->monitor = NULL; } /* else its task closes it */
     }
 }
 
@@ -5439,7 +5722,7 @@ zend_string *swm_client_redacted_uri(swm_client *c)
     static const char *keep[] = {"appname", "authmechanism", "authsource", "compressors", "connecttimeoutms", "directconnection",
         "heartbeatfrequencyms", "journal", "loadbalanced", "localthresholdms", "maxidletimems", "maxpoolsize",
         "maxstalenessseconds", "maxconnecting", "minpoolsize", "readconcernlevel", "readpreference", "replicaset", "retryreads", "retrywrites",
-        "serverselectiontimeoutms", "sockettimeoutms", "srvmaxhosts", "srvservicename", "ssl", "timeoutms", "tls",
+        "servermonitoringmode", "serverselectiontimeoutms", "sockettimeoutms", "srvmaxhosts", "srvservicename", "ssl", "timeoutms", "tls",
         "tlsallowinvalidcertificates", "tlsallowinvalidhostnames", "tlscafile", "tlsinsecure", "w", "waitqueuetimeoutms",
         "wtimeoutms", "zlibcompressionlevel", NULL};
     smart_str s = {0};
@@ -5491,22 +5774,38 @@ void swm_client_gc(swm_client *c, zend_get_gc_buffer *buf)
     if (Z_TYPE(c->oidc_callback) != IS_UNDEF) zend_get_gc_buffer_add_zval(buf, &c->oidc_callback);
 }
 
-void swm_client_release(swm_client *c)
+/* the last user of the client is gone: the kills of cursors freed while no command could be sent (exit(), an
+ * exception propagating) go out, its idle connections are kept for the next client with the same settings (this
+ * request or a later one, unless it was closed explicitly), and it is closed. FAILURE: what the flush started still
+ * holds it. */
+static int client_abandoned(swm_client *c)
 {
-    if (--c->refcount > 0) return;
-    /* the kills of cursors freed while no command could be sent (exit(), an exception propagating) go out before the
-     * client goes; in shutdown only in blocking mode, where no event loop is needed */
+    uint32_t held = c->refcount;
+    /* in shutdown the kills go out only in blocking mode, where no event loop is needed */
     if (!c->closed && !g_shutting_down && zend_hash_num_elements(Z_ARRVAL(c->kill_queue)) > 0
         && (!(EG(flags) & EG_FLAGS_IN_SHUTDOWN) || swm_rt_current() == SWM_RT_BLOCKING)) {
-        c->refcount = 1;
+        c->refcount++;
         swm_client_bound_io(c);
         flush_kill_queue(c);
-        if (--c->refcount > 0) return; /* still held by what the flush started */
+        if (--c->refcount > held) return FAILURE;
     }
-    /* the last Manager using it is gone: keep its idle connections for the next client with the same settings
-     * (this request or a later one), unless it was closed explicitly */
     persist_park(c);
     swm_client_close(c);
+#ifdef SWM_HAVE_MONGOCRYPT
+    if (c->crypt) { swm_crypt_free(c->crypt); c->crypt = NULL; }
+#endif
+    return SUCCESS;
+}
+
+void swm_client_release(swm_client *c)
+{
+    if (--c->refcount > 0) {
+        /* only its monitor tasks are left: close it now rather than when they notice (connections, libmongocrypt) */
+        if (c->refcount == (uint32_t) c->monitor_tasks && !c->closed) client_abandoned(c);
+        return;
+    }
+    c->refcount = 0;
+    if (client_abandoned(c) == FAILURE) return;
     for (int i = 0; i < g_nclients; i++) {
         if (g_clients[i] == c) { g_clients[i] = g_clients[--g_nclients]; break; }
     }
@@ -5535,9 +5834,6 @@ void swm_client_release(swm_client *c)
     zval_ptr_dtor(&c->topo_published);
     if (c->topo_published_sig) zend_string_release(c->topo_published_sig);
     zval_ptr_dtor(&c->ctx_zv);
-#ifdef SWM_HAVE_MONGOCRYPT
-    if (c->crypt) swm_crypt_free(c->crypt);
-#endif
     efree(c);
 }
 

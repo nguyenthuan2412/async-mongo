@@ -71,9 +71,9 @@ Swoole\Coroutine\run(function () {
             public function serverChanged(M\ServerChangedEvent $e): void { $this->e[] = 'serverChanged'; }
             public function serverClosed(M\ServerClosedEvent $e): void { $this->e[] = 'serverClosed'; }
             public function serverOpening(M\ServerOpeningEvent $e): void { $this->e[] = 'serverOpening'; }
-            public function serverHeartbeatFailed(M\ServerHeartbeatFailedEvent $e): void { $this->e[] = 'hbFailed'; }
-            public function serverHeartbeatStarted(M\ServerHeartbeatStartedEvent $e): void { $this->e[] = 'hbStarted'; }
-            public function serverHeartbeatSucceeded(M\ServerHeartbeatSucceededEvent $e): void { $this->e[] = 'hbSucceeded'; }
+            public function serverHeartbeatFailed(M\ServerHeartbeatFailedEvent $e): void { if (!$e->isAwaited()) $this->e[] = 'hbFailed'; }
+            public function serverHeartbeatStarted(M\ServerHeartbeatStartedEvent $e): void { if (!$e->isAwaited()) $this->e[] = 'hbStarted'; }
+            public function serverHeartbeatSucceeded(M\ServerHeartbeatSucceededEvent $e): void { if (!$e->isAwaited()) $this->e[] = 'hbSucceeded'; }
             public function topologyChanged(M\TopologyChangedEvent $e): void { $this->e[] = 'topologyChanged:' . $e->getNewDescription()->getType(); }
             public function topologyClosed(M\TopologyClosedEvent $e): void { $this->e[] = 'topologyClosed'; }
             public function topologyOpening(M\TopologyOpeningEvent $e): void { $this->e[] = 'topologyOpening'; }
@@ -84,7 +84,8 @@ Swoole\Coroutine\run(function () {
         $m->close();
         // SDAM monitoring spec: the first topology change starts from an empty "Unknown" description (to the initial
         // ReplicaSetNoPrimary, replicaSet is set) and comes before the servers' opening events; closing reports every
-        // server closed and the topology "Unknown"
+        // server closed and the topology "Unknown". The heartbeats of the streaming monitor (a coroutine runtime) are
+        // left out: when they start depends on the scheduler
         ok($sub->e === ['topologyOpening', 'topologyChanged:ReplicaSetNoPrimary', 'serverOpening', 'hbStarted', 'hbSucceeded',
             'serverChanged', 'topologyChanged:ReplicaSetWithPrimary', 'serverClosed', 'topologyChanged:Unknown', 'topologyClosed'], json_encode($sub->e));
     });

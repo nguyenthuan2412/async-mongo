@@ -56,7 +56,7 @@ index fad0cc9..04f1113 100644
      }
  
 diff --git a/tests/UnifiedSpecTests/Context.php b/tests/UnifiedSpecTests/Context.php
-index cf9bda3..caf6066 100644
+index cf9bda3..6e68409 100644
 --- a/tests/UnifiedSpecTests/Context.php
 +++ b/tests/UnifiedSpecTests/Context.php
 @@ -5,13 +5,17 @@ namespace MongoDB\Tests\UnifiedSpecTests;
@@ -272,7 +272,7 @@ index cf9bda3..caf6066 100644
          }
  
          $session = $client->startSession($options);
-@@ -492,6 +511,107 @@ final class Context
+@@ -492,6 +511,91 @@ final class Context
          $this->entityMap->set($id, $database->getGridFSBucket($options), $databaseId);
      }
  
@@ -345,42 +345,26 @@ index cf9bda3..caf6066 100644
 +        return $opts;
 +    }
 +
-+    /* async-mongo: schema 1.26 awaitMinPoolSizeMS: every data-bearing server's pool holds minPoolSize connections */
++    /* async-mongo: schema 1.26 awaitMinPoolSizeMS. There is no pool: every data-bearing server's one connection is
++     * opened by a command before the event observers start, so the test does not see it */
 +    private static function awaitMinPoolSize(Client $client, int $minPoolSize, int $timeoutMS): void
 +    {
 +        $dataBearing = [Server::TYPE_STANDALONE, Server::TYPE_MONGOS, Server::TYPE_RS_PRIMARY, Server::TYPE_RS_SECONDARY, Server::TYPE_LOAD_BALANCER];
-+        $deadline = microtime(true) + $timeoutMS / 1000;
++        if ($minPoolSize < 1) {
++            return;
++        }
 +        $client->getManager()->selectServer(new ReadPreference(ReadPreference::PRIMARY_PREFERRED));
-+        for (;;) {
-+            $missing = [];
-+            foreach ($client->getManager()->getServers() as $server) {
-+                if (! in_array($server->getType(), $dataBearing, true)) {
-+                    continue;
-+                }
-+                $stats = $server->getPoolStats();
-+                if ($stats['available'] + $stats['inUse'] < $minPoolSize) {
-+                    $missing[] = $server->getHost() . ':' . $server->getPort();
-+                    /* blocking mode has no background tasks to populate the pool: a command opens the connection
-+                     * (before the event observers start, so it is not seen by the test) */
-+                    if (SwmThread::runtime() === 'blocking') {
-+                        $server->executeCommand('admin', new Command(['ping' => 1]), ['timeoutMS' => 0]); // not the client's timeoutMS
-+                    }
-+                }
++        foreach ($client->getManager()->getServers() as $server) {
++            if (in_array($server->getType(), $dataBearing, true)) {
++                $server->executeCommand('admin', new Command(['ping' => 1]), ['timeoutMS' => $timeoutMS]); // not the client's timeoutMS
 +            }
-+            if (! $missing) {
-+                return;
-+            }
-+            if (microtime(true) > $deadline) {
-+                Assert::fail(sprintf('Connection pools not populated to minPoolSize=%d within %dms: %s', $minPoolSize, $timeoutMS, implode(', ', $missing)));
-+            }
-+            SwmThread::sleep(0.01, $client);
 +        }
 +    }
 +
      private static function getEnv(string $name): string
      {
          $value = getenv($name);
-@@ -505,13 +625,12 @@ final class Context
+@@ -505,13 +609,12 @@ final class Context
  
      private static function prepareCollectionOrDatabaseOptions(array $options): array
      {
@@ -398,7 +382,7 @@ index cf9bda3..caf6066 100644
      }
  
      private static function prepareBucketOptions(array $options): array
-@@ -531,7 +650,7 @@ final class Context
+@@ -531,7 +634,7 @@ final class Context
  
      private static function prepareSessionOptions(array $options): array
      {
@@ -965,10 +949,10 @@ index 9dff581..3c801a7 100644
      }
  
 diff --git a/tests/UnifiedSpecTests/UnifiedSpecTest.php b/tests/UnifiedSpecTests/UnifiedSpecTest.php
-index a56a862..5c9fdc8 100644
+index a56a862..cdb6f6c 100644
 --- a/tests/UnifiedSpecTests/UnifiedSpecTest.php
 +++ b/tests/UnifiedSpecTests/UnifiedSpecTest.php
-@@ -30,19 +30,22 @@ class UnifiedSpecTest extends FunctionalTestCase
+@@ -30,19 +30,19 @@ class UnifiedSpecTest extends FunctionalTestCase
       * @var array<string, string>
       */
      private static array $incompleteTestGroups = [
@@ -978,9 +962,6 @@ index a56a862..5c9fdc8 100644
 +        'server-discovery-and-monitoring/standalone-logging' => 'async-mongo: log messages are not implemented',
 +        'server-discovery-and-monitoring/sharded-logging' => 'async-mongo: log messages are not implemented',
 +        'server-discovery-and-monitoring/loadbalanced-logging' => 'async-mongo: log messages are not implemented',
-+        // streaming (awaited) heartbeats: single-threaded drivers MUST poll (server monitoring specification)
-+        'server-discovery-and-monitoring/serverMonitoringMode: connect with serverMonitoringMode=auto >=4.4' => 'async-mongo: single-threaded SDAM polls, it never uses the streaming protocol',
-+        'server-discovery-and-monitoring/serverMonitoringMode: connect with serverMonitoringMode=stream >=4.4' => 'async-mongo: single-threaded SDAM polls, it never uses the streaming protocol',
 +        'server-discovery-and-monitoring/interruptInUse' => 'async-mongo: servers are monitored on demand (single-threaded SDAM), there is no background monitor to interrupt connections',
          // Requires afterClusterTime on writes, pending libmongoc support (DRIVERS-3274)
          'causal-consistency/causal consistency write commands include afterClusterTime' => 'afterClusterTime is not sent on writes pending libmongoc support (PHPLIB-1834, DRIVERS-3274)',
@@ -999,7 +980,7 @@ index a56a862..5c9fdc8 100644
          'crud/bypassDocumentValidation' => 'bypassDocumentValidation is handled by libmongoc (PHPLIB-1576)',
          // GridFS download now wraps file IDs in $eq; the upstream specifications do not expect this yet
          'retryable-reads/gridfs-download:' => 'Upstream specifications not yet updated for $eq-wrapped file IDs (PHPLIB-1929)',
-@@ -75,23 +78,20 @@ class UnifiedSpecTest extends FunctionalTestCase
+@@ -75,23 +75,20 @@ class UnifiedSpecTest extends FunctionalTestCase
          'crud/updateMany-rawData' => 'rawData option will not be implemented',
          'crud/updateOne-rawData' => 'rawData option will not be implemented',
          'index-management/index management-rawData' => 'rawData option will not be implemented',
@@ -1029,7 +1010,7 @@ index a56a862..5c9fdc8 100644
          // Requires afterClusterTime on writes in transactions, pending libmongoc support (DRIVERS-3274)
          'transactions/commit: reset session state commit' => 'afterClusterTime is not sent on writes pending libmongoc support (PHPLIB-1834, DRIVERS-3274)',
          'transactions/commit: reset session state abort' => 'afterClusterTime is not sent on writes pending libmongoc support (PHPLIB-1834, DRIVERS-3274)',
-@@ -103,11 +103,7 @@ class UnifiedSpecTest extends FunctionalTestCase
+@@ -103,11 +100,7 @@ class UnifiedSpecTest extends FunctionalTestCase
          'transactions/pin-mongos: remain pinned after non-transient error on commit' => 'Blocked on DRIVERS-2104',
          'transactions/pin-mongos: unpin after transient error within a transaction and commit' => 'isMaster failpoints cannot be disabled',
          // PHPC does not implement CMAP
@@ -1042,7 +1023,7 @@ index a56a862..5c9fdc8 100644
          // libmongoc always adds readConcern to aggregate command
          'index-management/search index operations ignore read and write concern: listSearchIndexes ignores read and write concern' => 'libmongoc appends readConcern to aggregate command',
          // Uses an invalid object name
-@@ -156,6 +152,52 @@ class UnifiedSpecTest extends FunctionalTestCase
+@@ -156,6 +149,55 @@ class UnifiedSpecTest extends FunctionalTestCase
              $this->markTestIncomplete(self::$incompleteLoadBalancerTests[$this->dataDescription()]);
          }
  
@@ -1057,10 +1038,13 @@ index a56a862..5c9fdc8 100644
 +            $this->markTestIncomplete('async-mongo: expects a timeout where no command exceeds timeoutMS under timeoutMode iteration');
 +        }
 +
-+        // async-mongo: the server monitor polls (hello when a check is due), it does not stream: with
-+        // heartbeatFrequencyMS 60000 nothing reports the new primary within the test's 15 seconds of waiting
-+        if ($this->dataDescription() === 'server-discovery-and-monitoring/rediscover-quickly-after-step-down: Rediscover quickly after replSetStepDown') {
-+            $this->markTestIncomplete('async-mongo: polling server monitoring, the streaming protocol is not implemented');
++        // async-mongo: server monitoring streams in the coroutine and fiber runtimes. Blocking mode polls (single-threaded
++        // drivers must), and so does serverMonitoringMode=auto under ReactPHP: no awaited heartbeats, and with
++        // heartbeatFrequencyMS 60000 nothing reports the new primary within the 15 seconds the step down test waits
++        $polls = SwmThread::runtime() === 'blocking' ? '#^server-discovery-and-monitoring/(serverMonitoringMode: connect with serverMonitoringMode=(auto|stream) >=4\.4|rediscover-quickly-after-step-down)#'
++            : (SwmThread::runtime() === 'react' ? '#^server-discovery-and-monitoring/(serverMonitoringMode: connect with serverMonitoringMode=auto >=4\.4|rediscover-quickly-after-step-down)#' : null);
++        if ($polls !== null && preg_match($polls, $this->dataDescription())) {
++            $this->markTestIncomplete('async-mongo: server monitoring polls in ' . SwmThread::runtime() . ' mode');
 +        }
 +
 +        // async-mongo: local runs against a one-member replica set (SWM_RS_SINGLE=1): these need a secondary

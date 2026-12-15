@@ -388,6 +388,7 @@ void swm_rp_to_array(zval *rp, zval *out); /* ReadPreference object -> internal 
 extern zend_class_entry *swm_ce_SDAMSubscriber;
 void swm_new_server_description(zval *out, zend_string *host, zend_long port, const char *type, zval *hello, int64_t last_update, int64_t rtt_ms);
 void swm_new_topology_description(zval *out, const char *type, zval *servers);
+void swm_sdam_event_awaited(zval *ev); /* heartbeat events of a streaming (awaitable) hello */
 /* kind: 0 serverChanged 1 serverOpening 2 serverClosed 3 heartbeatStarted 4 heartbeatSucceeded 5 heartbeatFailed
  *       6 topologyChanged 7 topologyOpening 8 topologyClosed */
 void swm_new_sdam_event(zval *out, int kind, zend_string *host, zend_long port, zval *topology_id, zval *new_desc, zval *prev_desc,
@@ -426,6 +427,9 @@ ssize_t swm_io_write(php_stream *stream, zend_bool *nonblock, const char *buf, s
 php_stream *swm_io_connect(int kind, const char *scheme, const char *host, int port, int64_t timeout_us,
                            php_stream_context *ctx, zend_string **errstr, int *errcode);
 zend_bool swm_rt_polling_connect(int kind);
+int swm_rt_readable(php_stream *stream, int64_t timeout_us);
+void swm_rt_sleep_bg(int64_t us);
+zend_bool swm_rt_others_alive(int monitors, int waits);
 int swm_io_tls_handshake(int kind, php_stream *stream, int64_t timeout_us, zend_string **errstr);
 typedef struct { int error_reporting; size_t mark; } swm_quiet;
 void swm_quiet_minit(void);
