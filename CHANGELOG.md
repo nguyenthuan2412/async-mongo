@@ -325,7 +325,8 @@ total time spent retrying is still what you want.
   - The script counts the connections the server accepted during each run, and fails a run that did not reuse a pool.
   - Java's virtual and platform threads run in separate JVMs. Before, both ran in one JVM, and whichever ran second
     benefited from the JIT work of the first.
-  - New: a table with one client core each.
+  - The main table gives every client one CPU core, the same budget for every driver: PHP's async runtimes and
+    Node.js run on one thread. The two-core table is in `bench/README.md`.
 - The official unified spec tests (mongo-php-library's runner) now run against a three-node replica set **under every
   runtime**: blocking, Swoole, OpenSwoole, Swow, AMPHP and ReactPHP. Each test runs inside the runtime's scheduler.
 - The runner is extended (`testsuite/unified/harness.patch`) with what the official PHP driver cannot run because it

@@ -692,27 +692,27 @@ Connection string options follow the [MongoDB URI specification](https://www.mon
 
 The heavy work runs in C: BSON, sockets, OP_MSG, compression, authentication, bulk splitting, cursors and topology. The embedded PHP layer adds about 1–1.5 µs per operation.
 
-Benchmark of async-mongo 1.1.0 under every supported runtime against the official drivers for Node.js and Java, every driver on a connection pool of 100. Each driver runs in its own Linux container on the same pinned CPU cores, against the same MongoDB 8.3 container. The table shows the median of 5 rounds in ops/s; the ranges are in the details.
+Benchmark of async-mongo 1.1.0 under every supported runtime against the official drivers for Node.js and Java, every driver on a connection pool of 100. **Every client gets one CPU core**: PHP's async runtimes and Node.js run on one thread (one process per core in production), so this compares the drivers on the same CPU budget. Each driver runs in its own Linux container, against the same MongoDB 8.3 container. The table shows the median of 5 rounds in ops/s; the ranges are in the details.
 
 | Workload (ops/s, higher is better) | Swoole | OpenSwoole | Swow | AMPHP | ReactPHP | Node.js 24 | Java 25 (virtual threads) | Java 25 (platform threads) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| findOne, 100 concurrent | 62,544 | 63,114 | 67,426 | 57,267 | 55,400 | 21,248 | 58,495 | 80,107 |
-| insertOne, 100 concurrent | 38,970 | 34,049 | 39,356 | 38,208 | 39,603 | 23,023 | 30,559 | 31,795 |
-| findOne, 100 concurrent, **one core each** | 62,148 | | 66,639 | 57,024 | | 16,225 | 23,168 | 42,694 |
-| findOne with index, sequential | 14,675 | 14,666 | 14,638 | 14,333 | 14,599 | 10,016 | 10,895 | 14,686 |
-| find 100 docs → array | 5,417 | 5,419 | 5,474 | 5,430 | 5,391 | 3,498 | 5,281 | 6,030 |
-| find + iterate 5000 docs | 186 | 191 | 195 | 195 | 200 | 63 | 286 | 287 |
-| insertMany 1000 docs | 239 | 229 | 243 | 237 | 243 | 208 | 174 | 199 |
+| findOne, 100 concurrent | 62,726 | 62,561 | 67,635 | 57,225 | 54,490 | 17,319 | 24,552 | 44,730 |
+| insertOne, 100 concurrent | 41,694 | 43,936 | 43,435 | 42,891 | 41,783 | 20,999 | 30,912 | 36,897 |
+| findOne with index, sequential | 14,791 | 14,475 | 14,627 | 14,274 | 14,498 | 9,579 | 13,110 | 13,893 |
+| find 100 docs → array | 5,338 | 5,440 | 5,422 | 5,358 | 5,371 | 3,336 | 4,302 | 4,456 |
+| find + iterate 5000 docs | 187 | 190 | 197 | 200 | 201 | 46 | 228 | 237 |
+| insertMany 1000 docs | 227 | 238 | 236 | 246 | 279 | 171 | 135 | 114 |
 
 - **Concurrent work:**
-  - Every runtime is 2.6–3.2× Node.js on findOne and 1.5–1.7× on insertOne.
-  - Against Java on 2 cores, Java on platform threads leads on findOne. The PHP runtimes lead on insertOne by median.
-  - Per core (one core for every client), every runtime is clearly ahead of Java: 57k–67k against 42.7k on platform threads and 23.2k on virtual threads.
-- **Sequential operations:** level with Java on platform threads. Java leads when iterating large results, and Node.js is last on the find rows.
-- **Java's virtual threads are slower than its platform threads here,** in every round of concurrent and sequential findOne. Each socket wait costs a virtual thread an unmount, a park and a reschedule; a platform thread just blocks. Virtual threads pay off at thousands of concurrent tasks, not at 100.
+  - On findOne, every runtime is clearly ahead of both Java modes and Node.js: 1.2–1.5× Java on platform threads and 3.1–3.9× Node.js.
+  - On insertOne the runtimes reach 42k–44k, ahead of Java (36.9k on platform threads) and about 2× Node.js.
+- **Sequential operations:**
+  - Ahead of Java and Node.js on find 100 docs and insertMany, and level with or ahead of Java on findOne with index.
+  - Java leads when iterating large results. Node.js is last on the find rows.
+- **Java's virtual threads are slower than its platform threads here.** Each socket wait costs a virtual thread an unmount, a park and a reschedule; a platform thread just blocks. Virtual threads pay off at thousands of concurrent tasks, not at 100.
 - **Among the runtimes:** level on insertOne. On findOne Swow is clearly first.
 
-Details, the one-core table, settings and the scripts to reproduce it are in [bench/README.md](bench/README.md).
+Details, the table with two cores per client (where Java, which uses both cores, leads concurrent findOne), settings and the scripts to reproduce it are in [bench/README.md](bench/README.md).
 
 ## Testing
 
