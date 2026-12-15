@@ -4944,11 +4944,8 @@ static swm_conn *pool_checkout(swm_client *c, swm_server *s, int64_t op_deadline
                 wq_remove(s, &w);
                 s->holder = me;
                 conn = pool_establish(c, s, err);
-                if (!conn) {
-                    s->holder = NULL;
-                    zval_ptr_dtor(&w.parker);
-                    return NULL;
-                }
+                zval_ptr_dtor(&w.parker); /* created if this task waited before the connection went away */
+                if (!conn) s->holder = NULL;
                 return conn;
             }
             /* the connection is in use: by this very task (a command run from a callback, e.g. a subscriber, of a

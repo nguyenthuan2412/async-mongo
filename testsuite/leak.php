@@ -38,6 +38,30 @@ Swoole\Coroutine\run(function () use (&$failed) {
     echo "open server cursors: $open\n";
     $coll->drop();
     $failed = ($m2 - $m1) > 64 * 1024 || $open > 0;
+
+    // A task waits for the connection, the operation using it times out and closes it, the waiting task opens a new
+    // one. 2.0.0 before its release kept the waiting task's wake-up handle (two objects) every time.
+    $wait = function () use ($coll) {
+        for ($i = 0; $i < 100; $i++) {
+            $wg = new Swoole\Coroutine\WaitGroup(2);
+            go(function () use ($coll, $wg) {
+                try { $coll->findOne(['$where' => 'sleep(100) || true'], ['timeoutMS' => 30]); } catch (Throwable) {}
+                $wg->done();
+            });
+            go(function () use ($coll, $wg) { $coll->findOne([]); $wg->done(); });
+            $wg->wait();
+        }
+    };
+    $coll->insertOne(['i' => 1]);
+    $wait();
+    gc_collect_cycles();
+    $id1 = spl_object_id(new stdClass());
+    $wait();
+    gc_collect_cycles();
+    $id2 = spl_object_id(new stdClass());
+    echo "objects kept by 100 waits for a connection that closed: " . ($id2 - $id1) . "\n";
+    $coll->drop();
+    if ($id2 - $id1 > 20) $failed = true;
 });
 
 // A Manager whose subscriber references it back (a service registering itself) is a reference cycle: the cycle
