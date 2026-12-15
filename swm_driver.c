@@ -3423,6 +3423,11 @@ PHP_METHOD(AsyncMongo_Driver_Session, withTransaction)
         if (EG(exception)) {
             zend_object *ex = EG(exception);
             zval exz;
+            /* CSOT: a callback that failed because the shared deadline ran out (a timeout error, or a socket timeout
+             * set to the time left, which fires within a millisecond of the deadline) has no time for another try:
+             * retried, its first operation would fail at once */
+            zend_bool out_of_time = timeout && (instanceof_function(ex->ce, swm_ce_ExecutionTimeoutException)
+                                                || limit - swm_now_us() < 1000);
             GC_ADDREF(ex);
             zend_clear_exception();
             if (s->state == SWM_TXN_STARTING || s->state == SWM_TXN_IN_PROGRESS) {
@@ -3435,7 +3440,7 @@ PHP_METHOD(AsyncMongo_Driver_Session, withTransaction)
             }
             zval_ptr_dtor(&result);
             if (exception_has_label(ex, "TransientTransactionError")) {
-                if (swm_now_us() < limit) {
+                if (!out_of_time && swm_now_us() < limit) {
                     OBJ_RELEASE(ex);
                     continue;
                 }

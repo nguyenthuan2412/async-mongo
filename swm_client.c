@@ -6532,7 +6532,8 @@ static int execute_inner(swm_client *c, zend_string *db, zval *cmd, swm_exec_opt
             /* CSOT: the reply cannot arrive in time, the command is not sent */
             pool_checkin(c, s, conn);
             conn = NULL;
-            swm_error_set(err, SWM_ERR_SERVER, 50, "Operation exceeded the timeoutMS limit: the remaining time is below the server's round trip time");
+            swm_error_set(err, SWM_ERR_SERVER, 50, "Operation exceeded the timeoutMS limit: the remaining time (%lld ms) is below the server's round trip time (%lld ms)",
+                          (long long) ((deadline - swm_now_us()) / 1000), (long long) (server_min_rtt(s) / 1000));
         } else if (conn && sess && sess->snapshot && s->max_wire < 13) {
             /* sessions spec: snapshot reads need MongoDB 5.0, a client error before anything is sent */
             pool_checkin(c, s, conn);

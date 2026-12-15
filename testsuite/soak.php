@@ -36,8 +36,10 @@ function fds(): int
 
 $rt->main(function () use ($rt, $uri, $seconds, $tasks, $name) {
     $sep = str_contains($uri, '?') ? '&' : '?';
-    $client = new Client($uri . $sep . "appName=swm-soak");
-    $admin = new Client($uri);
+    // heartbeats every second: the monitoring connections (the round trip time one opens after a heartbeat when the
+    // servers are streamed) are all open before the warm-up ends, and so counted in its descriptors
+    $client = new Client($uri . $sep . "appName=swm-soak&heartbeatFrequencyMS=1000");
+    $admin = new Client($uri . $sep . 'heartbeatFrequencyMS=1000');
     $coll = $client->selectCollection('swm_soak', 'items');
     $coll->drop();
     $coll->createIndex(['k' => 1], ['unique' => true, 'sparse' => true]);
