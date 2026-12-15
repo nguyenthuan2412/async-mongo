@@ -13,18 +13,18 @@ CLIENT_CPUS=${CLIENT_CPUS:-4-5}
 OUT=${OUT:-results}
 NET=amb-net
 MONGO=amb-mongo
-DRIVERS=${DRIVERS:-"swoole openswoole swow amp react blocking node java"}
+DRIVERS=${DRIVERS:-"swoole openswoole swow amp react blocking node java javapt"}
 URI="mongodb://$MONGO:27017/?replicaSet=rb"
 ENVS="-e BENCH_URI=$URI -e BENCH_N=${BENCH_N:-5000} -e BENCH_CONC=${BENCH_CONC:-100} -e BENCH_WARMUP=${BENCH_WARMUP:-10000}"
 mkdir -p "$OUT"
 
-docker build -q -t amb-php -f php.Dockerfile ../.. > /dev/null
+docker build -q -t amb-php --build-arg PHP_VERSION=${PHP_VERSION:-8.5} -f php.Dockerfile ../.. > /dev/null
 docker build -q -t amb-node -f node.Dockerfile ../node > /dev/null
 docker build -q -t amb-java -f java.Dockerfile ../java > /dev/null
 
 docker network inspect $NET > /dev/null 2>&1 || docker network create $NET > /dev/null
 if ! docker inspect $MONGO > /dev/null 2>&1; then
-  docker run -d --name $MONGO --network $NET --memory 1g --cpuset-cpus $MONGO_CPUS ${MONGO_IMAGE:-mongo:7} \
+  docker run -d --name $MONGO --network $NET --memory 1g --cpuset-cpus $MONGO_CPUS ${MONGO_IMAGE:-mongo:8} \
     mongod --replSet rb --bind_ip_all --wiredTigerCacheSizeGB 0.25 > /dev/null
   until docker exec $MONGO mongosh --quiet --eval "try { quit(rs.status().myState === 1 ? 0 : 1) } catch (e) { rs.initiate({_id:'rb',members:[{_id:0,host:'$MONGO:27017'}]}); quit(1) }" > /dev/null 2>&1; do sleep 1; done
 fi
@@ -35,6 +35,7 @@ JIT="-d opcache.enable_cli=1 -d opcache.jit=tracing -d opcache.jit_buffer_size=1
 run_one() {
   # flush the previous driver's writes and let the server go idle
   $PHP_RUN -e BENCH_SETTLE=${BENCH_SETTLE:-5} amb-php php settle.php
+  c0=$(conns)
   case $1 in
     swoole)     $PHP_RUN -e BENCH_RUNTIME=swoole amb-php php -d extension=swoole $JIT -d async_mongo.runtime=swoole bench.php ;;
     openswoole) $PHP_RUN -e BENCH_RUNTIME=openswoole amb-php php -d extension=openswoole $JIT -d async_mongo.runtime=openswoole bench.php ;;
@@ -43,17 +44,22 @@ run_one() {
     react)      $PHP_RUN -e BENCH_RUNTIME=react -e BENCH_VENDOR=/opt/fiber/vendor/autoload.php amb-php php $JIT -d async_mongo.runtime=react bench.php ;;
     blocking)   $PHP_RUN -e BENCH_RUNTIME=blocking amb-php php $JIT -d async_mongo.runtime=blocking bench.php ;;
     node)       $CLIENT --memory 768m amb-node ;;
-    java)       $CLIENT --memory 1200m -e BENCH_JAVA_ORDER=$([ $(( $2 % 2 )) = 0 ] && echo pt || echo vt) amb-java -XX:UseSVE=0 \
+    java|javapt) $CLIENT --memory 1200m -e BENCH_JAVA_MODE=$([ "$1" = javapt ] && echo pt || echo vt) amb-java -XX:UseSVE=0 \
                   -Xms768m -Xmx768m -XX:+UseParallelGC -XX:+AlwaysPreTouch -cp "bench-java-1.jar:lib/*" Bench ;;
   esac > "$OUT/$1.$2.json"
+  # connections the server accepted during the run (minus the one of the mongosh reading the counter), monitoring
+  # included: every driver must reuse a pool of at most BENCH_CONC connections, not open one per operation
+  c1=$(conns)
   verify "$1"
+  echo "$(( c1 - c0 - 1 ))" > "$OUT/$1.$2.conns"
+  [ $(( c1 - c0 - 1 )) -le $(( ${BENCH_CONC:-100} + 10 )) ] || { echo "$1: $(( c1 - c0 - 1 )) connections opened, no pool?" >&2; exit 1; }
 }
-# every run must leave exactly the documents its workload writes (sequential 5000 + insertMany 20 x 1000 + concurrent 4 x N;
-# Java runs the concurrent insert twice: virtual and platform threads)
+conns() { docker exec $MONGO mongosh --quiet --eval "db.serverStatus().connections.totalCreated"; }
+# every run must leave exactly the documents its workload writes (sequential 5000 + insertMany 20 x 1000 + concurrent 4 x N)
 verify() {
   n=${BENCH_N:-5000}
-  case $1 in node) c=node ;; java) c=java ;; *) c=php ;; esac
-  want=$(( n + 20000 + 4 * n )); [ "$1" = java ] && want=$(( want + 4 * n ))
+  case $1 in node) c=node ;; java|javapt) c=java ;; *) c=php ;; esac
+  want=$(( n + 20000 + 4 * n ))
   got=$(docker exec $MONGO mongosh --quiet --eval "db.getSiblingDB('bench').$c.countDocuments()")
   [ "$got" = "$want" ] || { echo "$1: $got documents in bench.$c, expected $want" >&2; exit 1; }
 }
@@ -70,4 +76,5 @@ for d in $DRIVERS; do
 done
 php report.php "$OUT" $DRIVERS
 php ../compare.php "Swoole=$OUT/swoole.json" "OpenSwoole=$OUT/openswoole.json" "Swow=$OUT/swow.json" "AMPHP=$OUT/amp.json" \
-  "ReactPHP=$OUT/react.json" "blocking=$OUT/blocking.json" "Node.js=$OUT/node.json" "Java=$OUT/java.json"
+  "ReactPHP=$OUT/react.json" "blocking=$OUT/blocking.json" "Node.js=$OUT/node.json" "Java VT=$OUT/java.json" "Java PT=$OUT/javapt.json"
+for d in $DRIVERS; do printf '%s connections opened per run: %s\n' "$d" "$(cat "$OUT"/$d.[0-9]*.conns | tr '\n' ' ')"; done

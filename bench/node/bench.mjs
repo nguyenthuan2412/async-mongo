@@ -14,8 +14,9 @@ const col = client.db('bench').collection('node');
 await col.drop().catch(() => {});
 const warm = client.db('bench').collection('warmup_node');
 await warm.drop().catch(() => {});
-for (let i = 0, W = +(process.env.BENCH_WARMUP || 2000); i < W; i++) { await warm.insertOne(doc(i)); await warm.findOne({ i }); }
-await warm.drop();
+const W = +(process.env.BENCH_WARMUP || 2000);
+const CN = N * 4;
+for (let i = 0; i < W; i++) { await warm.insertOne(doc(i)); await warm.findOne({ i }); }
 const results = [];
 
 async function bench(name, ops, fn) {
@@ -27,7 +28,21 @@ async function bench(name, ops, fn) {
   const p = (q) => lat.length ? lat[Math.min(lat.length - 1, Math.floor(lat.length * q))].toFixed(3) : '-';
   results.push({ name, ops, ms, opsSec: ops / ms * 1000, p50: p(0.5), p99: p(0.99) });
 }
+// CONC workers take the next of CN operations until none is left
+async function concurrent(name, op) {
+  await bench(name, CN, async (lat) => {
+    let next = 0;
+    await Promise.all(Array.from({ length: CONC }, async () => { while (next < CN) { const i = next++; await timed(lat, () => op(i)); } }));
+  });
+}
 const timed = async (lat, f) => { const t = process.hrtime.bigint(); await f(); lat.push(Number(process.hrtime.bigint() - t) / 1e6); };
+
+// warm-up, the same in every driver: sequential, then concurrent (which also fills the pool to CONC connections)
+await warm.createIndex({ i: 1 });
+await concurrent('warm', (i) => warm.insertOne(doc(W + i)));
+await concurrent('warm', (i) => warm.findOne({ i }));
+results.length = 0;
+await warm.drop();
 
 await bench('insertOne (sequential)', N, async (lat) => { for (let i = 0; i < N; i++) await timed(lat, () => col.insertOne(doc(i))); });
 await bench('findOne by field (sequential)', N, async (lat) => { for (let i = 0; i < N; i++) await timed(lat, () => col.findOne({ i })); });
@@ -38,14 +53,7 @@ await bench('find 100 docs toArray', 500, async (lat) => { for (let k = 0; k < 5
 await bench('find all 5000 docs (iterate)', 20, async (lat) => { for (let k = 0; k < 20; k++) await timed(lat, async () => { let n = 0; for await (const d of col.find({})) n++; }); });
 await bench('insertMany 1000 docs', 20, async (lat) => { for (let k = 0; k < 20; k++) await timed(lat, () => col.insertMany(Array.from({ length: 1000 }, (_, j) => doc(100000 + k * 1000 + j)))); });
 await bench('aggregate $group', 200, async (lat) => { for (let k = 0; k < 200; k++) await timed(lat, () => col.aggregate([{ $match: { age: { $lt: 50 } } }, { $group: { _id: '$active', n: { $sum: 1 }, avg: { $avg: '$score' } } }]).toArray()); });
-const CN = N * 4;
-await bench(`findOne concurrent x${CONC}`, CN, async (lat) => {
-  let next = 0;
-  await Promise.all(Array.from({ length: CONC }, async () => { while (next < CN) { const i = next++; await timed(lat, () => col.findOne({ i: i % N })); } }));
-});
-await bench(`insertOne concurrent x${CONC}`, CN, async (lat) => {
-  let next = 0;
-  await Promise.all(Array.from({ length: CONC }, async () => { while (next < CN) { const i = next++; await timed(lat, () => col.insertOne(doc(200000 + i))); } }));
-});
+await concurrent(`findOne concurrent x${CONC}`, (i) => col.findOne({ i: i % N }));
+await concurrent(`insertOne concurrent x${CONC}`, (i) => col.insertOne(doc(200000 + i)));
 await client.close();
 console.log(JSON.stringify(results));

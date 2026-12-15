@@ -692,23 +692,27 @@ Tham số trong connection string theo [đặc tả URI của MongoDB](https://w
 
 Phần nặng đều chạy bằng C: BSON, socket, OP_MSG, nén, xác thực, chia batch cho bulk, cursor và topology. Tầng PHP nhúng chỉ tốn khoảng 1–1,5 µs mỗi thao tác.
 
-Benchmark async-mongo trên mọi runtime được hỗ trợ, so với driver chính thức của Node.js và Java. Mỗi driver chạy trong Linux container riêng, trên cùng các nhân CPU được gán cố định, với cùng một container MongoDB. Bảng ghi trung vị của 5 vòng, đơn vị ops/s; khoảng dao động nằm trong phần chi tiết.
+Benchmark async-mongo 1.1.0 trên mọi runtime được hỗ trợ, so với driver chính thức của Node.js và Java; driver nào cũng dùng connection pool 100. Mỗi driver chạy trong Linux container riêng, trên cùng các nhân CPU được gán cố định, với cùng một container MongoDB 8.3. Bảng ghi trung vị của 5 vòng, đơn vị ops/s; khoảng dao động nằm trong phần chi tiết.
 
-| Workload (ops/s, càng cao càng tốt) | Swoole | OpenSwoole | Swow | AMPHP | ReactPHP | Node.js 22 | Java 25 (virtual thread) | Java 25 (platform thread) |
+| Workload (ops/s, càng cao càng tốt) | Swoole | OpenSwoole | Swow | AMPHP | ReactPHP | Node.js 24 | Java 25 (virtual thread) | Java 25 (platform thread) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| findOne, 100 đồng thời | 57,562 | 53,017 | 67,508 | 51,372 | 46,481 | 13,684 | 54,081 | 63,624 |
-| insertOne, 100 đồng thời | 29,826 | 29,172 | 29,700 | 29,058 | 29,172 | 16,311 | 21,933 | 22,625 |
-| findOne có index, tuần tự | 11,194 | 11,785 | 11,793 | 11,784 | 11,600 | 8,556 | 11,136 | |
-| find 100 doc → mảng | 3,589 | 3,993 | 3,983 | 4,927 | 4,722 | 2,890 | 4,056 | |
-| find + duyệt 5000 doc | 183 | 177 | 189 | 181 | 192 | 52 | 200 | |
-| insertMany 1000 doc | 171 | 172 | 176 | 174 | 181 | 120 | 100 | |
+| findOne, 100 đồng thời | 62,544 | 63,114 | 67,426 | 57,267 | 55,400 | 21,248 | 58,495 | 80,107 |
+| insertOne, 100 đồng thời | 38,970 | 34,049 | 39,356 | 38,208 | 39,603 | 23,023 | 30,559 | 31,795 |
+| findOne, 100 đồng thời, **mỗi bên một nhân** | 62,148 | | 66,639 | 57,024 | | 16,225 | 23,168 | 42,694 |
+| findOne có index, tuần tự | 14,675 | 14,666 | 14,638 | 14,333 | 14,599 | 10,016 | 10,895 | 14,686 |
+| find 100 doc → mảng | 5,417 | 5,419 | 5,474 | 5,430 | 5,391 | 3,498 | 5,281 | 6,030 |
+| find + duyệt 5000 doc | 186 | 191 | 195 | 195 | 200 | 63 | 286 | 287 |
+| insertMany 1000 doc | 239 | 229 | 243 | 237 | 243 | 208 | 174 | 199 |
 
-- **Chạy đồng thời:** runtime nào cũng gấp 3,4–4,9 lần Node.js ở findOne và 1,8 lần ở insertOne.
-- **So với Java:** ngang ở findOne (Java dao động từ 44k đến 76k), nhỉnh hơn theo trung vị ở insertOne.
-- **Thao tác tuần tự:** ngang Java; Node.js chậm hơn, rõ nhất khi duyệt kết quả lớn.
-- **Giữa các runtime:** ngang nhau, trừ findOne đồng thời, nơi Swow đứng đầu rõ ràng.
+- **Chạy đồng thời:**
+  - Runtime nào cũng gấp 2,6–3,2 lần Node.js ở findOne và 1,5–1,7 lần ở insertOne.
+  - So với Java trên 2 nhân, Java dùng platform thread dẫn đầu ở findOne. Các runtime PHP dẫn đầu theo trung vị ở insertOne.
+  - Tính trên mỗi nhân (mỗi client một nhân), mọi runtime đều nhanh hơn rõ ràng Java: 57k–67k so với 42,7k khi dùng platform thread và 23,2k khi dùng virtual thread.
+- **Thao tác tuần tự:** ngang Java dùng platform thread. Java dẫn đầu khi duyệt kết quả lớn, còn Node.js đứng cuối ở các dòng find.
+- **Ở đây, virtual thread của Java chậm hơn platform thread** ở mọi vòng, cả với findOne đồng thời lẫn tuần tự. Mỗi lần chờ socket, virtual thread phải rời carrier, park rồi được xếp lịch lại; platform thread thì chỉ block. Virtual thread có lợi khi có hàng nghìn tác vụ đồng thời, không phải ở mức 100.
+- **Giữa các runtime:** ngang nhau ở insertOne. Ở findOne, Swow rõ ràng đứng đầu.
 
-Chi tiết cấu hình và script để tự chạy lại nằm trong [bench/README.vi.md](bench/README.vi.md).
+Chi tiết, bảng một nhân, cấu hình và script để tự chạy lại nằm trong [bench/README.vi.md](bench/README.vi.md).
 
 ## Test
 

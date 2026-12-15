@@ -1,5 +1,5 @@
 // Same workload as bench/bench.php and bench/node/bench.mjs, with the official sync Java driver.
-// The concurrent part runs twice: on virtual threads and on a pool of platform threads.
+// BENCH_JAVA_MODE picks virtual threads (vt, default) or platform threads (pt): run.sh runs each in its own JVM.
 import com.mongodb.client.*;
 import com.mongodb.client.model.*;
 import org.bson.Document;
@@ -58,17 +58,37 @@ public class Bench {
     interface IntOp { void run(int i) throws Exception; }
 
     public static void main(String[] args) throws Exception {
+        // BENCH_JAVA_MODE=vt: the whole benchmark runs on virtual threads (sequential rows in one virtual thread, the
+        // concurrent rows on a virtual thread per task); pt: on platform threads (the concurrent rows on a fixed pool of
+        // BENCH_CONC threads). One mode per JVM, so neither mode runs on code the JIT compiled for the other
+        boolean vt = !"pt".equals(System.getenv("BENCH_JAVA_MODE"));
+        if (!vt) { run(false); return; }
+        Throwable[] err = new Throwable[1];
+        Thread t = Thread.ofVirtual().start(() -> { try { run(true); } catch (Throwable e) { err[0] = e; } });
+        t.join();
+        if (err[0] != null) throw new RuntimeException(err[0]);
+    }
+
+    static void run(boolean vt) throws Exception {
         String uri = Optional.ofNullable(System.getenv("BENCH_URI")).orElse("mongodb://127.0.0.1:27119/?replicaSet=rs0");
         int N = Integer.parseInt(Optional.ofNullable(System.getenv("BENCH_N")).orElse("5000"));
         int CONC = Integer.parseInt(Optional.ofNullable(System.getenv("BENCH_CONC")).orElse("100"));
         int WARM = Integer.parseInt(Optional.ofNullable(System.getenv("BENCH_WARMUP")).orElse("2000"));
+        int CN = N * 4;
         String sep = uri.contains("?") ? "&" : "?";
-        try (MongoClient client = MongoClients.create(uri + sep + "maxPoolSize=" + CONC)) {
+        try (MongoClient client = MongoClients.create(uri + sep + "maxPoolSize=" + CONC);
+             ExecutorService ex = vt ? Executors.newVirtualThreadPerTaskExecutor() : Executors.newFixedThreadPool(CONC)) {
             MongoCollection<Document> col = client.getDatabase("bench").getCollection("java");
             col.drop();
+            // warm-up, the same in every driver: sequential, then concurrent (which also fills the pool to BENCH_CONC
+            // connections), then nothing measured runs on a cold pool or cold code
             MongoCollection<Document> warm = client.getDatabase("bench").getCollection("warmup_java");
             warm.drop();
             for (int i = 0; i < WARM; i++) { warm.insertOne(doc(i)); warm.find(Filters.eq("i", i)).first(); }
+            warm.createIndex(Indexes.ascending("i"));
+            concurrent("warm", CN, CONC, ex, i -> warm.insertOne(doc(WARM + i)));
+            concurrent("warm", CN, CONC, ex, i -> warm.find(Filters.eq("i", i)).first());
+            results.clear();
             warm.drop();
 
             bench("insertOne (sequential)", N, lat -> { for (int i = 0; i < N; i++) { final int k = i; timed(lat, () -> col.insertOne(doc(k))); } });
@@ -88,32 +108,8 @@ public class Bench {
             List<Bson> pipeline = List.of(Aggregates.match(Filters.lt("age", 50)),
                 Aggregates.group("$active", Accumulators.sum("n", 1), Accumulators.avg("avg", "$score")));
             bench("aggregate $group", 200, lat -> { for (int k = 0; k < 200; k++) timed(lat, () -> col.aggregate(pipeline).into(new ArrayList<>())); });
-
-            int CN = N * 4;
-            try (ExecutorService vt = Executors.newVirtualThreadPerTaskExecutor();
-                 ExecutorService pt = Executors.newFixedThreadPool(CONC)) {
-                // warm both executors the same way first (unmeasured, into the warm-up collection), so neither
-                // mode runs on code the JIT compiled while the other one was measured
-                MongoCollection<Document> w2 = client.getDatabase("bench").getCollection("warmup2_java");
-                // two full passes each, alternating: the JIT keeps optimizing the driver's concurrent paths well past
-                // a single pass (a single shorter pass left whichever mode ran second ~10-20% faster)
-                for (int pass = 0; pass < 2; pass++) {
-                    for (ExecutorService ex : List.of(vt, pt)) {
-                        concurrent("warm", CN, CONC, ex, i -> col.find(Filters.eq("i", i % N)).first());
-                        concurrent("warm", CN, CONC, ex, i -> w2.insertOne(doc(i)));
-                    }
-                }
-                results.removeIf(r -> "warm".equals(r.get("name")));
-                w2.drop();
-                // BENCH_JAVA_ORDER=pt runs the platform threads first (run.sh alternates it every round)
-                boolean ptFirst = "pt".equals(System.getenv("BENCH_JAVA_ORDER"));
-                for (ExecutorService ex : ptFirst ? List.of(pt, vt) : List.of(vt, pt)) {
-                    String sfx = ex == pt ? " (platform threads)" : "";
-                    int base = ex == pt ? 400000 : 200000;
-                    concurrent("findOne concurrent x" + CONC + sfx, CN, CONC, ex, i -> col.find(Filters.eq("i", i % N)).first());
-                    concurrent("insertOne concurrent x" + CONC + sfx, CN, CONC, ex, i -> col.insertOne(doc(base + i)));
-                }
-            }
+            concurrent("findOne concurrent x" + CONC, CN, CONC, ex, i -> col.find(Filters.eq("i", i % N)).first());
+            concurrent("insertOne concurrent x" + CONC, CN, CONC, ex, i -> col.insertOne(doc(200000 + i)));
         }
         StringBuilder sb = new StringBuilder("[");
         for (Map<String, Object> r : results) {

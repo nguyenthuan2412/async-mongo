@@ -318,6 +318,14 @@ total time spent retrying is still what you want.
 
 ### Tests
 
+- Benchmark (`bench/docker/run.sh`), rerun for this release on PHP 8.5, MongoDB 8.3, Node.js 24 with driver 7.10 and
+  Java 25 with driver 5.17:
+  - Every driver gets the same unmeasured warm-up, which also fills its connection pool. Before, only Java warmed up
+    its concurrent paths.
+  - The script counts the connections the server accepted during each run, and fails a run that did not reuse a pool.
+  - Java's virtual and platform threads run in separate JVMs. Before, both ran in one JVM, and whichever ran second
+    benefited from the JIT work of the first.
+  - New: a table with one client core each.
 - The official unified spec tests (mongo-php-library's runner) now run against a three-node replica set **under every
   runtime**: blocking, Swoole, OpenSwoole, Swow, AMPHP and ReactPHP. Each test runs inside the runtime's scheduler.
 - The runner is extended (`testsuite/unified/harness.patch`) with what the official PHP driver cannot run because it

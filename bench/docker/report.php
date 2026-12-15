@@ -14,14 +14,12 @@ foreach ($drivers as $d) {
         foreach (json_decode(file_get_contents($f), true) as $r) {
             $name = $r['name'];
             $col = $d;
-            if (str_ends_with($name, ' (platform threads)')) { $name = substr($name, 0, -strlen(' (platform threads)')); $col = 'javapt'; }
             $order[$name] = true;
             $runs[$name][$col][] = $r['opsSec'];
         }
     }
 }
 $cols = $drivers;
-if (in_array('java', $drivers, true)) $cols[] = 'javapt';
 $med = function (array $v) { sort($v); $n = count($v); return $n % 2 ? $v[intdiv($n, 2)] : ($v[$n / 2 - 1] + $v[$n / 2]) / 2; };
 $fmt = fn (float $v) => $v >= 1000 ? number_format($v / 1000, 1) . 'k' : number_format($v);
 $rounds = max(array_map(fn ($c) => max(array_map('count', $c)), $runs));

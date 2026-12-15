@@ -1,5 +1,5 @@
 # Node.js benchmark image (official mongodb driver). Build context: bench/node.
-FROM node:22-slim
+FROM node:24-slim
 WORKDIR /b
 COPY package.json package-lock.json ./
 RUN npm ci --silent --omit=dev

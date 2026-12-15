@@ -1,0 +1,71 @@
+round 1/3: swoole swow amp node java javapt 
+  swoole
+  swow
+  amp
+  node
+  java
+  javapt
+round 2/3: swow amp node java javapt swoole 
+  swow
+  amp
+  node
+  java
+  javapt
+  swoole
+round 3/3: amp node java javapt swoole swow 
+  amp
+  node
+  java
+  javapt
+  swoole
+  swow
+Median of 3 rounds, ops/s (min–max of the rounds below each median):
+
+| Workload | Swoole | Swow | AMPHP | Node.js | Java VT | Java PT |
+|---|---:|---:|---:|---:|---:|---:|
+| insertOne (sequential) | 4,106<br><sub>4.0k–4.5k</sub> | 4,524<br><sub>3.8k–4.6k</sub> | 4,141<br><sub>3.6k–4.4k</sub> | 3,558<br><sub>3.4k–3.9k</sub> | 3,581<br><sub>3.3k–4.1k</sub> | 3,304<br><sub>2.7k–3.6k</sub> |
+| findOne by field (sequential) | 2,941<br><sub>2.9k–3.0k</sub> | 2,969<br><sub>2.4k–3.0k</sub> | 2,940<br><sub>2.7k–3.1k</sub> | 2,726<br><sub>2.6k–2.8k</sub> | 2,765<br><sub>2.7k–2.9k</sub> | 2,730<br><sub>2.7k–2.8k</sub> |
+| findOne indexed (sequential) | 14,348<br><sub>14.2k–14.4k</sub> | 14,207<br><sub>13.9k–14.7k</sub> | 14,059<br><sub>13.3k–14.5k</sub> | 9,413<br><sub>9.4k–9.5k</sub> | 12,923<br><sub>12.6k–13.1k</sub> | 14,353<br><sub>10.5k–14.6k</sub> |
+| updateOne indexed (sequential) | 1,986<br><sub>985–2.4k</sub> | 2,360<br><sub>2.1k–2.6k</sub> | 2,385<br><sub>552–2.4k</sub> | 2,121<br><sub>2.1k–2.2k</sub> | 1,545<br><sub>1.4k–1.8k</sub> | 1,121<br><sub>973–2.0k</sub> |
+| find 100 docs toArray | 5,452<br><sub>3.5k–5.5k</sub> | 5,462<br><sub>5.4k–5.5k</sub> | 5,204<br><sub>4.9k–5.3k</sub> | 3,280<br><sub>3.3k–3.4k</sub> | 3,055<br><sub>2.9k–4.4k</sub> | 3,139<br><sub>2.4k–4.8k</sub> |
+| find all 5000 docs (iterate) | 183<br><sub>141–184</sub> | 197<br><sub>178–198</sub> | 195<br><sub>190–195</sub> | 45<br><sub>43–45</sub> | 212<br><sub>190–277</sub> | 223<br><sub>78–247</sub> |
+| insertMany 1000 docs | 198<br><sub>192–229</sub> | 218<br><sub>217–244</sub> | 211<br><sub>199–232</sub> | 169<br><sub>158–171</sub> | 127<br><sub>111–136</sub> | 99<br><sub>78–100</sub> |
+| aggregate $group | 244<br><sub>242–250</sub> | 252<br><sub>238–254</sub> | 241<br><sub>239–249</sub> | 236<br><sub>229–238</sub> | 229<br><sub>225–234</sub> | 222<br><sub>172–227</sub> |
+| findOne concurrent x100 | 62,148<br><sub>60.7k–62.2k</sub> | **66,639**<br><sub>63.9k–67.4k</sub> | 57,024<br><sub>51.1k–57.1k</sub> | 16,225<br><sub>16.0k–16.5k</sub> | 23,168<br><sub>19.5k–25.0k</sub> | 42,694<br><sub>40.6k–43.9k</sub> |
+| insertOne concurrent x100 | 39,421<br><sub>37.8k–40.8k</sub> | 38,981<br><sub>38.7k–40.5k</sub> | 38,632<br><sub>33.2k–38.8k</sub> | 19,562<br><sub>17.5k–21.0k</sub> | 27,605<br><sub>25.6k–31.1k</sub> | 28,682<br><sub>25.7k–33.8k</sub> |
+PHP Warning:  file_get_contents(../results-2026-12-v1.1-1core/openswoole.json): Failed to open stream: No such file or directory in /Users/thuanvp012/Documents/Code/mongo-swoole/bench/compare.php on line 16
+
+Warning: file_get_contents(../results-2026-12-v1.1-1core/openswoole.json): Failed to open stream: No such file or directory in /Users/thuanvp012/Documents/Code/mongo-swoole/bench/compare.php on line 16
+PHP Warning:  foreach() argument must be of type array|object, null given in /Users/thuanvp012/Documents/Code/mongo-swoole/bench/compare.php on line 16
+
+Warning: foreach() argument must be of type array|object, null given in /Users/thuanvp012/Documents/Code/mongo-swoole/bench/compare.php on line 16
+PHP Warning:  file_get_contents(../results-2026-12-v1.1-1core/react.json): Failed to open stream: No such file or directory in /Users/thuanvp012/Documents/Code/mongo-swoole/bench/compare.php on line 16
+
+Warning: file_get_contents(../results-2026-12-v1.1-1core/react.json): Failed to open stream: No such file or directory in /Users/thuanvp012/Documents/Code/mongo-swoole/bench/compare.php on line 16
+PHP Warning:  foreach() argument must be of type array|object, null given in /Users/thuanvp012/Documents/Code/mongo-swoole/bench/compare.php on line 16
+
+Warning: foreach() argument must be of type array|object, null given in /Users/thuanvp012/Documents/Code/mongo-swoole/bench/compare.php on line 16
+PHP Warning:  file_get_contents(../results-2026-12-v1.1-1core/blocking.json): Failed to open stream: No such file or directory in /Users/thuanvp012/Documents/Code/mongo-swoole/bench/compare.php on line 16
+
+Warning: file_get_contents(../results-2026-12-v1.1-1core/blocking.json): Failed to open stream: No such file or directory in /Users/thuanvp012/Documents/Code/mongo-swoole/bench/compare.php on line 16
+PHP Warning:  foreach() argument must be of type array|object, null given in /Users/thuanvp012/Documents/Code/mongo-swoole/bench/compare.php on line 16
+
+Warning: foreach() argument must be of type array|object, null given in /Users/thuanvp012/Documents/Code/mongo-swoole/bench/compare.php on line 16
+| Workload | Swoole ops/s | OpenSwoole ops/s | Swow ops/s | AMPHP ops/s | ReactPHP ops/s | blocking ops/s | Node.js ops/s | Java VT ops/s | Java PT ops/s | Swoole p50 / p99 ms | OpenSwoole p50 / p99 ms | Swow p50 / p99 ms | AMPHP p50 / p99 ms | ReactPHP p50 / p99 ms | blocking p50 / p99 ms | Node.js p50 / p99 ms | Java VT p50 / p99 ms | Java PT p50 / p99 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| insertOne (sequential) | 4,106 | – | **4,524** | 4,141 | – | – | 3,558 | 3,581 | 3,304 | 0.168 / 1.184 | – | 0.166 / 0.725 | 0.172 / 1.464 | – | – | 0.205 / 1.336 | 0.186 / 1.497 | 0.185 / 1.816 |
+| findOne by field (sequential) | 2,941 | – | **2,969** | 2,940 | – | – | 2,726 | 2,765 | 2,730 | 0.340 / 0.607 | – | 0.336 / 0.634 | 0.336 / 0.687 | – | – | 0.364 / 0.620 | 0.353 / 0.616 | 0.344 / 1.283 |
+| findOne indexed (sequential) | 14,348 | – | 14,207 | 14,059 | – | – | 9,413 | 12,923 | **14,353** | 0.070 / 0.081 | – | 0.069 / 0.094 | 0.072 / 0.086 | – | – | 0.100 / 0.133 | 0.076 / 0.094 | 0.069 / 0.086 |
+| updateOne indexed (sequential) | 1,986 | – | 2,360 | **2,385** | – | – | 2,121 | 1,545 | 1,121 | 0.219 / 2.794 | – | 0.213 / 1.857 | 0.226 / 1.695 | – | – | 0.260 / 2.050 | 0.430 / 2.585 | 0.907 / 3.781 |
+| find 100 docs toArray | 5,452 | – | **5,462** | 5,204 | – | – | 3,280 | 3,055 | 3,139 | 0.181 / 0.218 | – | 0.180 / 0.210 | 0.189 / 0.252 | – | – | 0.278 / 0.878 | 0.158 / 3.540 | 0.221 / 2.623 |
+| find all 5000 docs (iterate) | 183 | – | 197 | 195 | – | – | 45 | 212 | **223** | 5.307 / 9.445 | – | 4.904 / 7.789 | 4.999 / 7.702 | – | – | 24.674 / 41.379 | 3.450 / 15.408 | 3.730 / 12.581 |
+| insertMany 1000 docs | 198 | – | **218** | 211 | – | – | 169 | 127 | 99 | 4.967 / 6.910 | – | 4.036 / 11.962 | 4.070 / 13.345 | – | – | 5.404 / 12.421 | 5.879 / 30.803 | 8.942 / 32.802 |
+| aggregate $group | 244 | – | **252** | 241 | – | – | 236 | 229 | 222 | 3.956 / 4.977 | – | 3.932 / 5.259 | 3.923 / 7.442 | – | – | 4.135 / 7.327 | 4.021 / 11.213 | 3.998 / 12.074 |
+| findOne concurrent x100 | 62,148 | – | **66,639** | 57,024 | – | – | 16,225 | 23,168 | 42,694 | 1.587 / 1.858 | – | 1.472 / 1.953 | 1.731 / 2.547 | – | – | 5.086 / 20.250 | 4.993 / 12.803 | 2.093 / 10.546 |
+| insertOne concurrent x100 | **39,421** | – | 38,981 | 38,632 | – | – | 19,562 | 27,605 | 28,682 | 2.314 / 6.145 | – | 2.329 / 7.046 | 2.402 / 7.631 | – | – | 4.195 / 15.347 | 2.821 / 9.018 | 2.937 / 10.556 |
+swoole connections opened per run: 107 107 107 
+swow connections opened per run: 107 107 107 
+amp connections opened per run: 107 107 107 
+node connections opened per run: 108 108 108 
+java connections opened per run: 108 108 108 
+javapt connections opened per run: 108 108 108 
